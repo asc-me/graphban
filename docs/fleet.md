@@ -662,6 +662,19 @@ gbfleet service install --name target-moved -- \
     --project <id> --on target-moved
 ```
 
+### The spec reviewer (`--on spec-review`, GRPH-P165)
+
+`gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec
+waiting for its security review: the spec's `security review` setting is required and no review
+is recorded on its newest version (`GET /api/specs/reviews/waiting?project_id=`). Each child
+runs on a review-only seat and a key limited to that one spec (GRPH-3467), so it can read and
+record that one review and do nothing else. A spec whose reviewer is still running is not
+started again. A reviewer that ends without recording a review leaves its spec waiting, and the
+watcher does not start another for the same spec version for 30 minutes. A child is stopped
+after 30 minutes. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
+command is the `claude` adapter, and any other needs a command after `--` with `{prompt}`,
+`{mcp_config}`, `{seat_file}` and `{slug}`.
+
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
 *Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the

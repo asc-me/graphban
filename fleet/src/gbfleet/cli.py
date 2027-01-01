@@ -521,7 +521,9 @@ def build_parser() -> argparse.ArgumentParser:
              "arbiter, on a key limited to the question, for each question already handed to "
              "a person while the project's arbiter switch is on (GRPH-3110); target-moved "
              "fetches each contribution target branch at most every 30 minutes and records "
-             "how far behind and whether a trial merge conflicts (GRPH-3561)")
+             "how far behind and whether a trial merge conflicts (GRPH-3561); spec-review starts a "
+             "reviewer, on a key limited to one spec, for each spec waiting for its security "
+             "review (GRPH-3468)")
     until.add_argument(
         "--all-projects", action="store_true",
         help="with --on ruling-wanted only: one watcher for every project on the server. It "
@@ -1450,8 +1452,9 @@ def _watch(args, api_key: str) -> int:
     if args.on == watcher_mod.REVIEW_READY:
         return _watch_reviews(args, api_key, directory, gate, paused, announce)
     # The arbiter's watcher also retires the seat of a refused arbiter key (GRPH-3214).
-    tools = watcher_mod.WATCHER_TOOLS | (watcher_mod.ARBITER_TOOLS
-                                         if args.on == watcher_mod.RULING_WANTED else frozenset())
+    tools = watcher_mod.WATCHER_TOOLS | (
+        watcher_mod.ARBITER_TOOLS
+        if args.on in (watcher_mod.RULING_WANTED, watcher_mod.SPEC_REVIEW) else frozenset())
     client = Graphban(base_url=args.server, api_key=api_key, allowed=tools,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1511,6 +1514,43 @@ def _watch(args, api_key: str) -> int:
     elif args.on == watcher_mod.TARGET_MOVED:
         # No child: the standing watcher only fetches and records target movement each cycle.
         start = lambda rec: None  # noqa: E731
+    elif args.on == watcher_mod.SPEC_REVIEW:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the specs waiting for "
+                  "a review are per project", file=sys.stderr)
+            return 2
+        # GRPH-3468. The arbiter's model and command rules: `--adapter vendor:model` as given,
+        # otherwise `--request TIER` through a `--tier` lane or the vendor's model for it.
+        lane = (args.adapter if ":" in args.adapter and not args.request
+                else watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                                 args.request or watcher_mod.UNSTICK_TIER))
+        model = lane.partition(":")[2] or lane
+        scommand: list[str] | None = None
+        if not template and lane.partition(":")[0] not in watcher_mod.GRANT_VENDORS:
+            client.close()
+            print(f"gbfleet until --on {args.on}: adapter {lane.partition(':')[0]!r} has no "
+                  "default reviewer command that can be limited to the reviewer's tools (it "
+                  f"knows {', '.join(sorted(watcher_mod.GRANT_VENDORS))}); pass the command "
+                  "after `--`, with {prompt}, {mcp_config} and {seat_file}", file=sys.stderr)
+            return 2
+        if not template:
+            try:
+                scommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        sminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
+                                     worktree=str(args.repo))
+
+        def start(slug: str, version: str):
+            code, seat_id, key = sminter.spec_review_credentials(slug, project=args.project)
+            client.post_seat_launch(code, {})  # the child's host is this machine
+            return watcher_mod.spawn_spec_review(
+                template, directory, slug, version, scommand, code=code, seat_id=seat_id,
+                key=key, server=args.server, watcher_key=api_key, adapter=lane, model=model)
+        view = watcher_mod.SpecReviewServerView(client, project=args.project)
     elif args.on == watcher_mod.RULING_WANTED:
         if not args.project:
             client.close()
@@ -1563,7 +1603,7 @@ def _watch(args, api_key: str) -> int:
             label=f"gbfleet until --on {args.on} ({args.adapter})")
         start = lambda rec: watcher_mod.spawn_drain(  # noqa: E731
             argv, directory, rec, args.on)
-    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED):
+    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED, watcher_mod.SPEC_REVIEW):
         view = watcher_mod.ServerView(client)
     def target_cycle():
         return watcher_mod.target_report_cycle(
