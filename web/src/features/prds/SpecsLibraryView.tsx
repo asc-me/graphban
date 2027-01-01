@@ -370,8 +370,9 @@ function LibraryBody({
         )}
         {prds.length > 0 && (
           <Group heading="PRDs">
+            <PrdSortControl sort={sort} onSort={onSort} />
             <div role="grid" aria-label="PRDs" aria-rowcount={prds.length + 1} className="space-y-1.5">
-              <PrdHeader sort={sort} onSort={onSort} />
+              <PrdHeader sort={sort} />
               {prds.map((p) => (
                 <PrdRow
                   key={p.id}
@@ -652,33 +653,51 @@ function Title({ children }: { children: React.ReactNode }) {
   return <span className="min-w-0 flex-1 truncate text-[13.5px] text-fg-2">{children}</span>;
 }
 
-/** The PRD columns, shared by the header and every row so they line up. */
+/**
+ * The PRD columns, shared by the header and every row so they line up (GRPH-3646): every
+ * column but the title is a fixed width, so no row sizes one from its own content and the
+ * title takes what is left. Below 768px each row is a small card instead (the header is
+ * hidden): ID, status and Open; the title, which wraps; then version, hash and sync.
+ */
 const PRD_COLS =
-  "grid grid-cols-[5.5rem_minmax(0,1fr)_3.5rem_minmax(9rem,auto)_5.5rem_6.5rem_3.5rem] items-center gap-x-3";
+  "grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-x-2 gap-y-1.5 " +
+  "md:grid-cols-[5rem_minmax(0,1fr)_3rem_9rem_5rem_6rem_3rem] md:gap-y-0";
+const CELL_ID = "max-md:col-start-1 max-md:row-start-1";
+const CELL_STATUS = "max-md:col-start-2 max-md:row-start-1";
+const CELL_OPEN = "max-md:col-start-3 max-md:row-start-1";
+const CELL_TITLE = "max-md:col-span-3 max-md:row-start-2";
+const CELL_VERSION = "max-md:col-start-1 max-md:row-start-3";
+const CELL_HASH = "max-md:col-start-2 max-md:row-start-3";
+const CELL_SYNC = "max-md:col-start-3 max-md:row-start-3";
 
-function PrdHeader({ sort, onSort }: { sort: PrdSort; onSort: (s: PrdSort) => void }) {
+function PrdSortControl({ sort, onSort }: { sort: PrdSort; onSort: (s: PrdSort) => void }) {
   const next: PrdSort = sort === "updated" ? "id" : "updated";
+  return (
+    <div className="mb-1 flex justify-end">
+      <button
+        type="button"
+        data-testid="prd-sort"
+        aria-label={`Sorted by ${SORT_LABEL[sort]}. Sort by ${SORT_LABEL[next]}`}
+        onClick={() => onSort(next)}
+        className="whitespace-nowrap rounded px-1 font-mono text-[10px] text-muted hover:text-fg-2"
+      >
+        Sorted by {SORT_LABEL[sort]} {sort === "updated" ? "\u2193" : "\u2191"}
+      </button>
+    </div>
+  );
+}
+
+function PrdHeader({ sort }: { sort: PrdSort }) {
   return (
     <div
       role="row"
       data-testid="prd-header"
-      className={cn(PRD_COLS, "px-3 pb-0.5 font-mono text-[10px] uppercase tracking-wide text-faint")}
+      className={cn(PRD_COLS, "px-3 pb-0.5 font-mono text-[10px] uppercase tracking-wide text-faint max-md:hidden")}
     >
       <span role="columnheader" aria-sort={sort === "id" ? "ascending" : "none"}>
         ID
       </span>
-      <span role="columnheader" className="flex items-center gap-2 normal-case tracking-normal">
-        <span className="uppercase tracking-wide">Title</span>
-        <button
-          type="button"
-          data-testid="prd-sort"
-          aria-label={`Sorted by ${SORT_LABEL[sort]}. Sort by ${SORT_LABEL[next]}`}
-          onClick={() => onSort(next)}
-          className="rounded px-1 text-muted hover:text-fg-2"
-        >
-          Sorted by {SORT_LABEL[sort]} {sort === "updated" ? "\u2193" : "\u2191"}
-        </button>
-      </span>
+      <span role="columnheader">Title</span>
       <span role="columnheader">Ver</span>
       <span role="columnheader">Hash</span>
       <span role="columnheader">Status</span>
@@ -694,7 +713,7 @@ function PrdHeader({ sort, onSort }: { sort: PrdSort; onSort: (s: PrdSort) => vo
 function PrdHashes({ prd }: { prd: SpecLibraryPrd }) {
   if (!prd.baseline_hash) {
     return (
-      <span className="flex flex-wrap items-center gap-x-2">
+      <span className="flex flex-col items-start gap-y-0.5">
         <HashChip label="live" hash={prd.content_hash} />
         <span data-testid="no-baseline" className="font-mono text-[10.5px] text-faint">
           no baseline
@@ -706,7 +725,7 @@ function PrdHashes({ prd }: { prd: SpecLibraryPrd }) {
     return <HashChip label="baseline" hash={prd.baseline_hash} />;
   }
   return (
-    <span className="flex flex-wrap items-center gap-x-2">
+    <span className="flex flex-col items-start gap-y-0.5">
       <HashChip label="baseline" hash={prd.baseline_hash} />
       <HashChip label="live" hash={prd.content_hash} />
       <span data-testid="hash-changed" className="font-mono text-[10px] uppercase tracking-wide text-st-review">
@@ -752,10 +771,10 @@ function PrdRow({
         selected ? SELECTED_ROW : "border-control bg-surface-2 hover:border-control-hover",
       )}
     >
-      <span role="gridcell">
+      <span role="gridcell" className={CELL_ID}>
         <Id title={prd.id} />
       </span>
-      <span role="gridcell" className="min-w-0 truncate text-[13.5px] text-fg-2">
+      <span role="gridcell" className={cn("min-w-0 text-[13.5px] text-fg-2 md:truncate", CELL_TITLE)}>
         {prd.title}
         {references > 0 && (
           <span data-testid={`row-refs-${prd.id}`} className="ml-2 font-mono text-[10px] text-muted-2">
@@ -763,19 +782,19 @@ function PrdRow({
           </span>
         )}
       </span>
-      <span role="gridcell" className="font-mono text-[10px] text-muted-2">
+      <span role="gridcell" className={cn("font-mono text-[10px] text-muted-2", CELL_VERSION)}>
         {prd.version}
       </span>
-      <span role="gridcell">
+      <span role="gridcell" className={cn("min-w-0", CELL_HASH)}>
         <PrdHashes prd={prd} />
       </span>
-      <span role="gridcell" className="font-mono text-[10px] uppercase tracking-wide" style={{ color: meta.color }}>
+      <span role="gridcell" className={cn("font-mono text-[10px] uppercase tracking-wide", CELL_STATUS)} style={{ color: meta.color }}>
         {meta.label}
       </span>
-      <span role="gridcell" data-testid={`row-sync-${prd.id}`} className={"font-mono text-[10px] " + sync.className}>
+      <span role="gridcell" data-testid={`row-sync-${prd.id}`} className={cn("font-mono text-[10px] max-md:text-right", sync.className, CELL_SYNC)}>
         {sync.label}
       </span>
-      <span role="gridcell" className="text-right">
+      <span role="gridcell" className={cn("text-right", CELL_OPEN)}>
         {conflict ? (
           <button
             type="button"

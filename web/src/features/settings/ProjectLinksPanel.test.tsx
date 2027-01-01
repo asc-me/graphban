@@ -7,6 +7,7 @@ import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import { ProjectProvider } from "@/features/ProjectContext";
+import { directionWord } from "@/features/settings/ProjectLinksPanel";
 import { SettingsView } from "@/features/settings/SettingsView";
 import type { ProjectLinkView } from "@/lib/api";
 import { settingsPath } from "@/lib/routes";
@@ -248,4 +249,62 @@ it("shows a waiting request with Accept and Decline to the owner only, and \"wai
 
   const other = screen.getByRole("listitem", { name: "incoming Old (OLD)" });
   expect(within(other).queryByRole("button", { name: "Accept" })).toBeNull();
+});
+
+it.each(["out", "in"] as const)(
+  "keeps Remove and the contract on an %s link made before owners were asked (GRPH-3645)",
+  async (direction) => {
+    const old = row({
+      id: "pjl_early", direction,
+      from_project_id: direction === "out" ? "core" : "ledger",
+      to_project_id: direction === "out" ? "other" : "core",
+      consent: "live", made_before_owners_asked: true, contract_spec_ids: ["DOC-9"],
+    });
+    projectLinks.mockResolvedValue({ results: [old] });
+    renderSettings();
+
+    const item = await screen.findByRole("listitem", {
+      name: direction === "out" ? "outgoing Other (OTHR)" : "incoming Ledger (LEDG)",
+    });
+    expect(within(item).getByText("live — made before owners were asked")).toBeInTheDocument();
+    expect(within(item).getByRole("button", { name: `Remove ${directionWord(direction)} link` })).toBeInTheDocument();
+    expect(within(item).getByRole("link", { name: "Read the contract" }))
+      .toHaveAttribute("href", "/prds/contracts/pjl_early");
+  },
+);
+
+it("names the other project as the one gaining access on incoming links that can be accepted (GRPH-3645)", async () => {
+  const ask = row({
+    id: "pjl_ask", direction: "in", from_project_id: "ledger", to_project_id: "core",
+    consent: "requested", filing: "the link from ledger to core is waiting for the owner of core",
+    can_answer: true,
+  });
+  const early = row({
+    id: "pjl_early", direction: "in", from_project_id: "old", to_project_id: "core",
+    consent: "live", made_before_owners_asked: true, can_answer: true,
+  });
+  projectLinks.mockResolvedValue({ results: [ask, early] });
+  renderSettings();
+
+  for (const other of ["Ledger (LEDG)", "Old (OLD)"]) {
+    const item = await screen.findByRole("listitem", { name: `incoming ${other}` });
+    expect(within(item).getByRole("button", { name: "Accept" })).toBeInTheDocument();
+    expect(item).toHaveTextContent(
+      `Accepting lets ${other}'s agents read this project, file items here, and make their own items wait on ours.`,
+    );
+    expect(item).not.toHaveTextContent("An outgoing link lets this project's agents");
+  }
+});
+
+it.each([
+  ["waiting", { consent: "requested", filing: "waiting for the owner of other" }],
+  ["declined", { consent: "declined", filing: "the link was declined" }],
+  ["removed", { consent: "live", removed_at: "2026-12-10T08:00:00+00:00", filing: "the link is gone" }],
+] as const)("shows no Remove button on a %s link (GRPH-3645)", async (_name, over) => {
+  projectLinks.mockResolvedValue({
+    results: [row({ id: "pjl_dead", direction: "out", made_before_owners_asked: false, ...over })],
+  });
+  renderSettings();
+  const item = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  expect(within(item).queryByRole("button", { name: /Remove/ })).toBeNull();
 });
