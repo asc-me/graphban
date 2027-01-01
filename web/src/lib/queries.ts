@@ -1798,6 +1798,24 @@ export function useSetContribution(projectId: string, repo: string) {
   });
 }
 
+/** The review-key level and counts (GRPH-3504). */
+export function useReviewKey(projectId: string) {
+  return useQuery({
+    queryKey: ["review-key", projectId] as const,
+    queryFn: () => api.reviewKey(projectId),
+    enabled: !!projectId,
+  });
+}
+
+/** Switch the review-key level; owner or admin only. */
+export function useSetReviewKey(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (level: "advise" | "enforce") => api.setReviewKey(projectId, level),
+    onSuccess: (saved) => qc.setQueryData(["review-key", projectId], saved),
+  });
+}
+
 export function useGitops(projectId: string) {
   return useQuery({
     queryKey: keys.gitops(projectId),

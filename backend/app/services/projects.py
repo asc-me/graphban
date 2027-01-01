@@ -882,6 +882,27 @@ def set_watcher_opt_in_on_approval(db: Session, project: Project, on: bool | Non
     return True
 
 
+def set_review_key_rule(db: Session, project: Project, level: str, *, actor) -> bool:
+    """Set the project's review-key level, `advise` or `enforce` (GRPH-3504). Returns whether
+    it changed. Owner/admin, and a person, is the caller's check (the REST route). An item
+    already in review keeps its place: nothing here touches items, the rule is read when a
+    reviewer claims or signs off."""
+    from app.services import events as events_svc
+    from app.services.fleet import REVIEW_KEY_RULE_LEVELS
+
+    if level not in REVIEW_KEY_RULE_LEVELS:
+        raise ValueError("review_key_rule must be advise or enforce")
+    if project.review_key_rule == level:
+        return False
+    before = project.review_key_rule
+    project.review_key_rule = level
+    db.commit()
+    events_svc.record_user(db, actor, action="review_key_rule", target_type="project",
+                           target_id=project.id, project_id=project.id,
+                           meta={"from": before, "to": level, "by": actor.id})
+    return True
+
+
 # ---- delete (GRPH-2421) ----------------------------------------------------------------------
 
 # Foreign keys into `projects` that point at ANOTHER project's row from a row that is not the
