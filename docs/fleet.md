@@ -662,6 +662,8 @@ gbfleet service install --name target-moved -- \
     --project <id> --on target-moved
 ```
 
+When that trial merge is clean, the same watcher opens one pull request in this repository, on a branch named `gbfleet/target-update-` plus the target commit, and merges it with a merge commit only after this repository's CI has passed on that commit. Where the repository has no CI, it runs the project's stored test command instead, and leaves the pull request for a person when no command is stored either. A stored command does not stand in for CI that is present. The command runs the target's new code as the watcher's user, in a temporary checkout of the update commit, and it does not receive the watcher's server keys or GitHub or GitLab tokens.
+
 ### The spec reviewer (`--on spec-review`, GRPH-P165)
 
 `gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec

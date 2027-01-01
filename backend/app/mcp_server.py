@@ -2022,7 +2022,6 @@ _OUTPUT_SCHEMAS: dict[str, dict] = {
             "widen_hint": _STR,
             "empty": {"type": "boolean"},
             "gitops": {"type": "object"},
-            "test_command": {"type": ["string", "null"]},
         },
     },
     "list_projects": {
@@ -4305,7 +4304,9 @@ def tool_get_context(call: ToolCall) -> Any:
         "contributions": stored,
         # GRPH-3562, P170. The command a project with no CI declared (Project.no_ci,
         # GRPH-3052), so the target-moved watcher can run it for a clean update. None
-        # when the project has CI or no command is stored.
+        # when the project has CI or no command is stored. Reply-only, like
+        # `release_channel`: declaring it on the output schema puts the manifest over
+        # its ceiling, and every key would pay for a field only that watcher reads.
         "test_command": rule_toggles_svc.no_ci_command(db, pid) if pid else None,
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),

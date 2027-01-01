@@ -1111,9 +1111,41 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     return ([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []), ""
 
 
+#: What an open-PR listing is asked for. `baseRefName` and `isCrossRepository` are how a
+#: caller tells a PR this repository opened from one a fork opened with the same words
+#: (GRPH-3562). A row that does not carry them cannot make that call.
+_OPEN_PR_FIELDS = (
+    "number,url,headRefName,headRefOid,baseRefName,isCrossRepository,"
+    "isDraft,title,body,labels"
+)
+
+
+def open_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
+    """`(rows, why unread)`.
+
+    `rows` is None when the listing was not read. That is not "no pulls". `open_prs`
+    collapses None to [] for a caller that only narrows what it shows, and a caller
+    that would open a PR because the list is empty has to use this instead: a failed
+    read and an empty repository are the same list there (GRPH-3562).
+    """
+    try:
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, "open", _OPEN_PR_FIELDS, 200, run=_run)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"the open PR listing could not be read: {exc}"[:200]
+    if rows is None:
+        return None, (line or "the open PR listing could not be read")[:200]
+    return rows, ""
+
+
 def open_prs(repo: Path) -> list[dict]:
     """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
-    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    rows, _why = open_prs_read(repo)
+    return rows or []
 
 
 def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
@@ -1123,8 +1155,7 @@ def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
     out that nothing needs to change. [] when no open listing is stored."""
     from . import github_budget
 
-    rows, version = github_budget.stored(
-        repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    rows, version = github_budget.stored(repo, "open", _OPEN_PR_FIELDS)
     return rows or [], version
 
 

@@ -968,13 +968,15 @@ def commit_merge(repo_path: Path | str, tree: str, ours_ref: str, target_ref: st
 # A trial merge with no conflict (or conflicts whose target version is exactly what we sent)
 # becomes one update PR in our repository, on a branch named for the target commit. At most
 # one update PR is open at a time: a restart continues with it, and a target that moved adds
-# its commits to that PR and tests the new head again. The PR is merged with a real merge
-# commit only after tests pass (the repository's CI, or the project's no-CI test command);
-# with neither, or when auto-merge is off, it waits for a person.
+# its commits to that PR and tests the new head again. The open listing has to be read
+# before a new PR is opened; an unreadable list is not "none". The PR is merged with a
+# real merge commit only after tests pass — the repository's CI when it has any, otherwise
+# the project's test command. With neither, or when auto-merge is off, it waits for a person.
 
 #: Prefix for an update PR's branch. The first one is named for the target commit.
 UPDATE_BRANCH_PREFIX = "gbfleet/target-update-"
-#: Hidden marker in the PR body, so a restarted watcher finds the open update PR again.
+#: Hidden marker kept in the PR body. It is public text in this repository and is not
+#: how a restarted watcher finds the PR: a fork can copy it onto a branch named `main`.
 UPDATE_MARKER = "<!-- gbfleet:target-update -->"
 #: How long the project's test command may run on the watcher's machine.
 UPDATE_TEST_TIMEOUT = 3600.0
@@ -1041,26 +1043,42 @@ def _is_ancestor(repo_path: Path | str, ancestor: str, descendant: str) -> bool 
     return None
 
 
-def find_open_update_pr(repo_path: Path | str) -> dict | None:
-    """The open update PR for this repository, or None when there is none.
+def _is_our_update_pr(row: dict, integration_branch: str) -> bool:
+    """A PR this repository opened for an update of `integration_branch`.
 
-    Identified by the hidden marker in the body or the update branch prefix, so a restarted
-    watcher continues with the same PR instead of opening a second.
+    All three have to hold. `isCrossRepository` is false only when the listing said so:
+    a missing or unreadable value is not ours. The base is the integration branch. The
+    head branch carries `UPDATE_BRANCH_PREFIX`. The body marker is not one of them.
+    """
+    if row.get("isCrossRepository") is not False:
+        return False
+    branch = str(row.get("headRefName") or "")
+    if not branch.startswith(UPDATE_BRANCH_PREFIX):
+        return False
+    base = str(row.get("baseRefName") or "").strip()
+    return bool(integration_branch) and base == integration_branch
+
+
+def find_open_update_pr(repo_path: Path | str,
+                        integration_branch: str) -> tuple[dict | None, str]:
+    """`(pr, why the listing was not read)`.
+
+    `(None, "")` is a listing that was read and holds no update PR of ours. `(None, reason)`
+    is a listing that was not read: that is not "there is no update PR", and the caller
+    opens nothing.
     """
     from . import propose as propose_mod
 
     try:
-        rows = propose_mod.open_prs(repo_path)
-    except Exception:  # noqa: BLE001 — an unreadable list is not "open a sibling"
-        return None
-    for row in rows or []:
-        if not isinstance(row, dict):
-            continue
-        body = str(row.get("body") or "")
-        branch = str(row.get("headRefName") or "")
-        if UPDATE_MARKER in body or branch.startswith(UPDATE_BRANCH_PREFIX):
-            return row
-    return None
+        rows, why = propose_mod.open_prs_read(repo_path)
+    except Exception as exc:  # noqa: BLE001 — an unreadable list is not "open a sibling"
+        return None, f"the open PR listing could not be read: {type(exc).__name__}"
+    if rows is None:
+        return None, why or "the open PR listing could not be read"
+    for row in rows:
+        if isinstance(row, dict) and _is_our_update_pr(row, integration_branch):
+            return row, ""
+    return None, ""
 
 
 def _fetch_update_head(repo_path: Path | str, branch: str, pr_head: str) -> str:
@@ -1078,8 +1096,17 @@ def _fetch_update_head(repo_path: Path | str, branch: str, pr_head: str) -> str:
 
 def _push_update_branch(repo_path: Path | str, head: str, branch: str,
                         timeout: float = 120.0) -> tuple[bool, str]:
+    """Push `head` to `refs/heads/<branch>` on origin.
+
+    Refuses any branch that does not start with `UPDATE_BRANCH_PREFIX`. A lookup that
+    picked the integration branch, or a fork's branch of that name, must not be able to
+    move it (GRPH-3562).
+    """
     from .worktree import git_env
 
+    branch = str(branch or "")
+    if not branch.startswith(UPDATE_BRANCH_PREFIX):
+        return False, "refusing to push a branch that is not an update branch"
     try:
         done = _git(
             repo_path, "push", "--quiet", "origin", f"{head}:refs/heads/{branch}",
@@ -1093,13 +1120,39 @@ def _push_update_branch(repo_path: Path | str, head: str, branch: str,
     return True, ""
 
 
+#: Names the test command must not see, on top of the `GBFLEET_` / `GRAPHBAN_` / `GBAN_`
+#: prefixes. `SERVICE_ONLY_ENV` is included by the prefix and named again so a future
+#: service variable that does not use it is still dropped.
+_UPDATE_TEST_SECRET_PREFIXES = ("GBFLEET_", "GRAPHBAN_", "GBAN_")
+_UPDATE_TEST_SECRET_NAMES = frozenset({"GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN"})
+
+
+def update_test_environment(base: dict[str, str] | None = None) -> dict[str, str]:
+    """The environment the project's test command runs in.
+
+    The command runs the target's code as the watcher's user, so it keeps PATH and HOME
+    and loses the watcher's server keys and forge tokens.
+    """
+    import os
+
+    from .spawn import SERVICE_ONLY_ENV
+
+    source = os.environ if base is None else base
+    drop = _UPDATE_TEST_SECRET_NAMES | set(SERVICE_ONLY_ENV)
+    return {
+        key: value for key, value in source.items()
+        if key not in drop and not key.startswith(_UPDATE_TEST_SECRET_PREFIXES)
+    }
+
+
 def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
                      timeout: float = UPDATE_TEST_TIMEOUT) -> dict:
     """Run the project's test command on `commit` in a temporary detached worktree.
 
-    The checkout's own branch is never moved. Returns `{ran, passed, returncode, detail}`;
-    `passed` is False when the command failed or could not run, never a guess from a clean
-    worktree.
+    The checkout's own branch is never moved. The command gets `update_test_environment`,
+    not this process's environment: the code under test was just fetched from a repository
+    we do not control. Returns `{ran, passed, returncode, detail}`; `passed` is False when
+    the command failed or could not run, never a guess from a clean worktree.
     """
     import shutil
     import tempfile
@@ -1125,6 +1178,7 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
             done = subprocess.run(  # nosec B602 — the project's stored test command is a shell command
                 command, shell=True, cwd=str(work), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
+                env=update_test_environment(),
             )
         except subprocess.TimeoutExpired:
             return {"ran": True, "passed": False, "returncode": -1,
@@ -1216,7 +1270,9 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                              reason=f"integration branch {integration_branch!r} is not fetched")
 
-    existing = find_open_update_pr(repo_path)
+    existing, unread = find_open_update_pr(repo_path, integration_branch)
+    if unread:
+        return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit, reason=unread)
     url = ""
     branch = ""
     base_ref = integration_ref
@@ -1288,34 +1344,23 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  reason=f"update PR was not opened: {opened.reason}")
         url = opened.url
 
-    # Determine the test result for THIS head: the project's no-CI test command runs on the
-    # watcher's machine; without one the repository's own CI is read for this exact head.
+    # The stored command is the suite only where the repository has no CI. A command that
+    # passes does not override a red, pending or third-party result, and it is not run
+    # when CI has already spoken for this head.
     command = (project_test_command(client) if test_command is None
                else str(test_command or "").strip())
     auto_merge = bool(setting.get("auto_merge"))
-    ci_state = ""
+    try:
+        ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, branch)
+    except Exception:  # noqa: BLE001 — unreadable CI is not a pass and not "no CI"
+        ci_state, ci_head, failing = "unknown", "", ""
+    same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
+    # `unknown` is no checks, or a rollup that could not be read. A named state means CI
+    # is present, including a result recorded against another head and a rollup with no head.
+    ci_present = ci_state in ("green", "red", "external", "pending")
     tests_passed: bool | None = None
     waiting_person = False
-    if command:
-        result = run_update_tests(repo_path, head, command, timeout=test_timeout)
-        if not result["ran"]:
-            tests_passed = None
-            tests_text = f"`{command}` could not run: {result['detail']}"
-            status_reason = tests_text
-        elif result["passed"]:
-            tests_passed = True
-            tests_text = f"`{command}` passed"
-            status_reason = ""
-        else:
-            tests_passed = False
-            tests_text = f"`{command}` failed (exit {result['returncode']})"
-            status_reason = tests_text
-    else:
-        try:
-            ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, branch)
-        except Exception:  # noqa: BLE001 — unreadable CI is not a pass
-            ci_state, ci_head, failing = "unknown", "", ""
-        same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
+    if ci_present:
         if ci_state == "green" and same_head:
             tests_passed = True
             tests_text = "repository CI passed"
@@ -1332,19 +1377,33 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = None
             tests_text = "waiting for repository CI on the new head"
             status_reason = tests_text
-        elif ci_state == "pending":
+        else:
             tests_passed = None
             tests_text = "waiting for repository CI"
             status_reason = tests_text
-        else:
+    elif command:
+        result = run_update_tests(repo_path, head, command, timeout=test_timeout)
+        if not result["ran"]:
             tests_passed = None
-            tests_text = "no CI and no test command; waiting for a person"
+            tests_text = f"`{command}` could not run: {result['detail']}"
             status_reason = tests_text
+        elif result["passed"]:
+            tests_passed = True
+            tests_text = f"`{command}` passed"
+            status_reason = ""
+        else:
+            tests_passed = False
+            tests_text = f"`{command}` failed (exit {result['returncode']})"
+            status_reason = tests_text
+    else:
+        tests_passed = None
+        tests_text = "no CI and no test command; waiting for a person"
+        status_reason = tests_text
 
     if tests_passed is True and not auto_merge:
         waiting_person = True
         status_reason = "tests passed; waiting for a person to merge"
-    elif not command and ci_state == "unknown":
+    elif not ci_present and not command:
         waiting_person = True
         status_reason = "no CI and no test command; waiting for a person"
     elif tests_passed is None and not auto_merge:
