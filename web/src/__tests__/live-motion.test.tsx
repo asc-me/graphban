@@ -83,17 +83,27 @@ function roomWith(specs: TicketSpec[]): LiveRoom {
   };
 }
 
-function renderRooms(rooms: LiveRoom[], over: Partial<Parameters<typeof Rooms>[0]> = {}) {
-  return render(
+function MotionRooms({ rooms, stale, onTicket }: Pick<Parameters<typeof Rooms>[0], "rooms" | "stale" | "onTicket">) {
+  return (
     <Rooms
       rooms={rooms}
+      visibleRooms={rooms}
+      roomReads={new Map()}
       initialView="stage"
       hidden={new Set()}
+      solo={null}
+      stale={stale}
+      onSelectProject={vi.fn()}
+      onSoloChange={vi.fn()}
       onHide={vi.fn()}
       onShow={vi.fn()}
-      {...over}
-    />,
+      onTicket={onTicket}
+    />
   );
+}
+
+function renderRooms(rooms: LiveRoom[]) {
+  return render(<MotionRooms rooms={rooms} />);
 }
 
 function ticketEl(roomName: string, id: string): HTMLElement {
@@ -134,15 +144,11 @@ describe("Room movement (GRPH-3520)", () => {
       { id: "CORE-2", stage: "plan", held: false },
     ])]);
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([
           { id: "CORE-1", stage: "review" },
           { id: "CORE-2", stage: "build", held: false },
         ])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     for (const [id, stage] of [["CORE-1", "review"], ["CORE-2", "build"]] as const) {
@@ -156,15 +162,11 @@ describe("Room movement (GRPH-3520)", () => {
     }
     // The next poll reports the same stages: no travel class and no ring.
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([
           { id: "CORE-1", stage: "review" },
           { id: "CORE-2", stage: "build", held: false },
         ])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     await waitFor(() => {
@@ -181,12 +183,8 @@ describe("Room movement (GRPH-3520)", () => {
     setReducedMotion(false);
     const view = renderRooms([roomWith([{ id: "CORE-1", stage: "build" }])]);
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([{ id: "CORE-1", stage: "merge" }])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     const line = await screen.findByTestId("room-latest-change");
@@ -201,12 +199,8 @@ describe("Room movement (GRPH-3520)", () => {
     setReducedMotion(false);
     const view = renderRooms([roomWith([{ id: "CORE-1", stage: "review", bounces: 0 }])]);
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([{ id: "CORE-1", stage: "build", bounces: 1 }])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     const line = await screen.findByTestId("room-latest-change");
@@ -221,12 +215,8 @@ describe("Room movement (GRPH-3520)", () => {
     setReducedMotion(false);
     const view = renderRooms([roomWith([{ id: "CORE-1", stage: "review", escalated: false }])]);
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([{ id: "CORE-1", stage: "review", escalated: true }])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     const line = await screen.findByTestId("room-latest-change");
@@ -239,12 +229,8 @@ describe("Room movement (GRPH-3520)", () => {
     setReducedMotion(true);
     const view = renderRooms([roomWith([{ id: "CORE-1", stage: "build" }])]);
     view.rerender(
-      <Rooms
+      <MotionRooms
         rooms={[roomWith([{ id: "CORE-1", stage: "review" }])]}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
       />,
     );
     await waitFor(() => expect(stageOf("CORE-1")).toBe("review"));
@@ -263,23 +249,9 @@ describe("Room movement (GRPH-3520)", () => {
     setReducedMotion(false);
     const stale = new Set(["core"]);
     const renderStale = (stage: LiveStage) => (
-      <Rooms
-        rooms={[roomWith([{ id: "CORE-1", stage }])]}
-        initialView="stage"
-        hidden={new Set()}
-        stale={stale}
-        onHide={vi.fn()}
-        onShow={vi.fn()}
-      />
+      <MotionRooms rooms={[roomWith([{ id: "CORE-1", stage }])]} stale={stale} />
     );
-    const view = render(<Rooms
-      rooms={[roomWith([{ id: "CORE-1", stage: "build" }])]}
-      initialView="stage"
-      hidden={new Set()}
-      stale={stale}
-      onHide={vi.fn()}
-      onShow={vi.fn()}
-    />);
+    const view = render(renderStale("build"));
     view.rerender(renderStale("review"));
     await waitFor(() => expect(stageOf("CORE-1")).toBe("review"));
     const room = screen.getByRole("region", { name: "Room Core" });
@@ -438,12 +410,8 @@ function TravelHarness({ phase }: { phase: "review" | "build" | "merge" }) {
   return (
     <div>
       <span data-testid="travel-clicks">{clicks}</span>
-      <Rooms
+      <MotionRooms
         rooms={kept.current.rooms}
-        initialView="stage"
-        hidden={new Set()}
-        onHide={() => {}}
-        onShow={() => {}}
         onTicket={() => setClicks((n) => n + 1)}
       />
     </div>
