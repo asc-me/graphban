@@ -11,8 +11,8 @@ import { ProjectProvider } from "@/features/ProjectContext";
 import {
   CONTRIBUTION_METHODS,
   ContributionPanel,
-  WATCHER_COMMAND,
   contributionPaths,
+  watcherCommand,
 } from "@/features/settings/ContributionPanel";
 import type { ContributionSetting, ContributionWrite, Project } from "@/lib/types";
 
@@ -82,6 +82,7 @@ beforeEach(() => {
       target_checked_at: prev?.target_checked_at ?? null,
       target_can_open_pr: prev?.target_can_open_pr,
       branches: prev?.branches,
+      last_look: prev?.last_look,
     });
     byRepo[body.repo] = saved;
     return saved;
@@ -246,11 +247,91 @@ it("with no watcher reporting, says so, names the command, and never shows the t
   expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(
     "No watcher has reported for this repository's target yet.",
   );
-  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(WATCHER_COMMAND);
+  const command = watcherCommand("core", window.location.origin);
+  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(command);
+  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(
+    "from the repository's checkout",
+  );
+  expect(command).toContain(
+    "gban fleet service install --name target-moved -- --repo .",
+  );
+  expect(command).toContain("--on target-moved");
+  expect(command).toContain("--server");
+  expect(command).toContain(window.location.origin);
+  expect(command).toContain("--project core");
+  expect(command).not.toContain("gbfleet until");
   expect(watcher.getByTestId("contribution-can-read")).toHaveTextContent("not reported");
   expect(watcher.getByTestId("contribution-can-open-pr")).toHaveTextContent("not reported");
   expect(watcher.getByTestId("contribution-can-read")).not.toHaveTextContent(/readable/i);
   expect(watcher.getByTestId("contribution-can-open-pr")).not.toHaveTextContent(/\byes\b/i);
+  // Nobody has looked at the target yet: say so and show no number.
+  expect(watcher.getByTestId("contribution-look-none")).toHaveTextContent("No look at the target yet");
+  expect(watcher.queryByTestId("contribution-look-behind")).not.toBeInTheDocument();
+});
+
+it("shows commits behind, whether an update would conflict, and when the watcher looked", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "trunk",
+      target_state: "readable",
+      target_checked_at: "2027-01-01T12:00:00+00:00",
+      last_look: {
+        target_repo: "github.com/upstream/project",
+        target_branch: "trunk",
+        looked_at: "2027-01-01T12:00:00+00:00",
+        failed: false,
+        behind: 3007,
+        conflict: true,
+        conflict_count: 3,
+        target_commit: "abc123",
+        reason: "",
+      },
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  expect(await block.findByTestId("contribution-look-behind")).toHaveTextContent("3007");
+  expect(block.getByTestId("contribution-look-conflict")).toHaveTextContent(
+    "would conflict in 3 files",
+  );
+  expect(block.getByTestId("contribution-look")).toHaveTextContent("Looked");
+  expect(block.getByTestId("contribution-look").querySelector("time")).toHaveAttribute(
+    "dateTime",
+    "2027-01-01T12:00:00+00:00",
+  );
+});
+
+it("shows a failed look as failed with its time and never as zero commits behind", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "trunk",
+      target_state: "readable",
+      target_checked_at: "2027-01-01T12:00:00+00:00",
+      last_look: {
+        target_repo: "github.com/upstream/project",
+        target_branch: "trunk",
+        looked_at: "2027-01-01T12:30:00+00:00",
+        failed: true,
+        behind: null,
+        conflict: null,
+        conflict_count: null,
+        target_commit: "",
+        reason: "target fetch failed",
+      },
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  const failed = await block.findByTestId("contribution-look-failed");
+  expect(failed).toHaveTextContent("Last look failed");
+  expect(failed).toHaveTextContent("target fetch failed");
+  expect(failed.querySelector("time")).toHaveAttribute("dateTime", "2027-01-01T12:30:00+00:00");
+  expect(block.queryByTestId("contribution-look-behind")).not.toBeInTheDocument();
+  expect(failed).not.toHaveTextContent(/0 commits behind/);
 });
 
 it("lists target branches with merge counts and picks one", async () => {
