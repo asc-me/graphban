@@ -464,12 +464,16 @@ def _rollup(repo, sha: str, run: Run, timeout: float
             return None, statuses, False
     got_runs = _json(runs)
     got_status = None if statuses_unread else _json(statuses)
-    out: list[dict] = []
-    if isinstance(got_runs, dict):
-        out.extend(_check_run(r) for r in got_runs.get("check_runs") or []
-                   if isinstance(r, dict))
-    if isinstance(got_status, dict):
-        out.extend(_status(s) for s in got_status.get("statuses") or [] if isinstance(s, dict))
+    check_runs = got_runs.get("check_runs") if isinstance(got_runs, dict) else None
+    commit_statuses = got_status.get("statuses") if isinstance(got_status, dict) else None
+    if statuses_unread:
+        commit_statuses = []
+    if not isinstance(check_runs, list) or not all(isinstance(r, dict) for r in check_runs):
+        return None, _failed("could not read check runs"), False
+    if not isinstance(commit_statuses, list) or not all(isinstance(s, dict) for s in commit_statuses):
+        return None, _failed("could not read commit statuses"), False
+    out = [_check_run(r) for r in check_runs]
+    out.extend(_status(s) for s in commit_statuses)
     kept, failed = _deciding_checks(repo, sha, out, run, timeout)
     if kept is None and failed is not None:
         return None, failed, False

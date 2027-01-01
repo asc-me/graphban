@@ -1411,16 +1411,14 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                else str(test_command or "").strip())
     auto_merge = setting.get("auto_merge") is True
     try:
-        ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url)
+        ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
     except Exception:  # noqa: BLE001 — unreadable CI is not a pass and not "no CI"
         ci_state, ci_head, failing = "unknown", "", ""
     same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
-    # `unknown` is no checks, or a rollup that could not be read. A named state means CI
-    # is present, including a result recorded against another head and a rollup with no head.
-    ci_present = ci_state in ("green", "red", "external", "pending")
+    no_ci = ci_state == "no_checks" and same_head
     tests_passed: bool | None = None
     waiting_person = False
-    if ci_present:
+    if not no_ci:
         if ci_state == "green" and same_head:
             tests_passed = True
             tests_text = "repository CI passed"
@@ -1433,7 +1431,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"repository CI passed, but {failing or 'a check'} failed"
             status_reason = tests_text
-        elif ci_state in ("green", "red", "external") and ci_head and not same_head:
+        elif ci_state == "unknown":
+            tests_text = "could not read repository CI; waiting for a successful read"
+            status_reason = tests_text
+        elif ci_head and not same_head:
             tests_passed = None
             tests_text = "waiting for repository CI on the new head"
             status_reason = tests_text
@@ -1463,7 +1464,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     if tests_passed is True and not auto_merge:
         waiting_person = True
         status_reason = "tests passed; waiting for a person to merge"
-    elif not ci_present and not command:
+    elif no_ci and not command:
         waiting_person = True
         status_reason = "no CI and no test command; waiting for a person"
     elif tests_passed is None and not auto_merge:

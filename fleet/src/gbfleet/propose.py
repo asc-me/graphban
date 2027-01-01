@@ -608,7 +608,7 @@ def required_contexts(repo: Path, base: str) -> set[str] | None:
     return names
 
 
-def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
+def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str, str, str]:
     """(state, head, failing_job) for `branch`'s PR — the one reading of its check rollup.
 
     state is `green` (every check passed), `pending` (no repo-CI failure, some still
@@ -617,7 +617,8 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     statuses or other non-required checks — `failing_job` names those; GRPH-1757), or
     `unknown`: no `gh`, no PR, an unreadable answer, or a PR with NO checks. No checks is
     unknown rather than pending (GRPH-1392): a repo without CI would otherwise wait on it
-    forever.
+    forever. With `for_update`, only a successfully read empty rollup returns `no_checks`.
+    The watcher needs that distinction before it can run a local command instead of CI.
 
     `external` is not green. `ci_green` stays false while a third-party check is red.
     `ci_rollup.required_note` is "" after a read that could see the required set, and
@@ -642,17 +643,19 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
         data = json.loads(done.stdout or "{}")
     except ValueError:
         return "unknown", "", ""
+    if not isinstance(data, dict):
+        return "unknown", "", ""
     head = str(data.get("headRefOid") or "")
-    rollup = data.get("statusCheckRollup") or []
+    rollup = data.get("statusCheckRollup")
     statuses_note = str(data.get("statusesUnread") or "").strip()
     if statuses_note:
         ci_rollup.statuses_note = statuses_note
-    if not head or not isinstance(rollup, list):
+    if not head or not isinstance(rollup, list) or (for_update and statuses_note):
         return "unknown", head, ""
     # No checks is unknown, not pending (GRPH-1392), unless the empty list is an
     # unread status rollup that still has to be compared with the required set.
     if not rollup and not statuses_note:
-        return "unknown", head, ""
+        return ("no_checks" if for_update else "unknown"), head, ""
     actions_failed: list[str] = []
     actions_running = False
     external_failed: list[str] = []

@@ -1183,7 +1183,7 @@ class _FakeUpdatePRs:
         self.proposed: list[dict] = []
         self.edits: list[dict] = []
         self.merged: list[dict] = []
-        self.ci: tuple[str, str, str] = ("unknown", "", "")
+        self.ci: tuple[str, str, str] | None = None
         # Non-empty: the open listing was not read. `open_prs` still returns [], which is
         # what the real function does on a failed read; `open_prs_read` says so.
         self.listing_error = ""
@@ -1216,7 +1216,7 @@ class _FakeUpdatePRs:
         url = f"https://github.com/acme/app/pull/{len(self.prs) + 1}"
         row = {
             "number": len(self.prs) + 1, "url": url, "headRefName": branch,
-            "headRefOid": str(kw.get("head") or ""), "body": str(kw.get("body") or ""),
+            "headRefOid": self._remote_head(branch), "body": str(kw.get("body") or ""),
             "baseRefName": base, "isCrossRepository": False,
             "isDraft": bool(kw.get("draft", True)), "state": "OPEN",
         }
@@ -1251,8 +1251,8 @@ class _FakeUpdatePRs:
         return propose_mod.Merged(item=item_id, selector=selector, url=row["url"],
                                   commit="mergedsha", ok=True, checked=("merged",))
 
-    def ci_rollup(self, repo, branch):
-        return self.ci
+    def ci_rollup(self, repo, branch, **kw):
+        return self.ci or ("no_checks", self.prs[-1]["headRefOid"], "")
 
     def install(self, monkeypatch, *, real_proposal=False):
         from gbfleet import propose as propose_mod
@@ -1287,10 +1287,21 @@ def _fork_setting(**overrides) -> dict:
 
 
 def test_a_clean_update_merges_one_pr_when_tests_pass(monkeypatch, tmp_path):
-    from gbfleet import propose as propose_mod  # noqa: F401
+    from gbfleet import propose as propose_mod
 
     fork, target, origin = _update_repos(tmp_path)
+    rollup = propose_mod.ci_rollup
     fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(propose_mod, "ci_rollup", rollup)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+
+    def read_empty(repo, selector, fields):
+        pr = fake.prs[0]
+        assert selector == pr["url"]
+        data = {"headRefOid": pr["headRefOid"], "statusCheckRollup": []}
+        return subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+    monkeypatch.setattr(propose_mod, "_pr_view", read_empty)
     look = _clean_look(monkeypatch, fork, target)
     assert look.failed is False and look.conflict is False and look.behind == 1
 
@@ -1396,11 +1407,47 @@ def test_the_update_test_command_cannot_see_server_keys_and_keeps_path_and_home(
     assert result["passed"] is True, result["detail"]
 
 
+@pytest.mark.parametrize("response", [
+    None, {}, {"statusCheckRollup": None}, {"statusCheckRollup": {}},
+    {"statusCheckRollup": [], "statusesUnread": "commit statuses could not be read"},
+    {"statusCheckRollup": [], "headRefOid": "a" * 40},
+])
+def test_unverified_ci_never_runs_the_local_command(monkeypatch, tmp_path, response):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    rollup = propose_mod.ci_rollup
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    monkeypatch.setattr(propose_mod, "ci_rollup", rollup)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "required_contexts", lambda *args: set())
+
+    def read(repo, selector, fields):
+        if response is None:
+            return subprocess.CompletedProcess([], 1, "", "CI read failed")
+        data = {"headRefOid": fake.prs[0]["headRefOid"], **response}
+        return subprocess.CompletedProcess([], 0, json.dumps(data), "")
+
+    monkeypatch.setattr(propose_mod, "_pr_view", read)
+    monkeypatch.setattr(upstream_sync, "run_update_tests", lambda *a, **kw: pytest.fail(
+        "a local command ran without a verified empty rollup"))
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=_clean_look(monkeypatch, fork, target), test_command="exit 0",
+        log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_WAITING_TESTS
+    assert outcome.tests_passed is None and not fake.merged
+    assert fake.prs[0]["state"] == "OPEN"
+    assert "exit 0 passed" not in fake.prs[0]["body"]
+    if response is None:
+        assert "could not read repository CI" in fake.prs[0]["body"]
+
+
 def test_a_clean_update_with_no_ci_and_no_test_command_waits_for_a_person(
         monkeypatch, tmp_path):
     fork, target, origin = _update_repos(tmp_path)
     fake = _FakeUpdatePRs(origin).install(monkeypatch)
-    fake.ci = ("unknown", "", "")
     look = _clean_look(monkeypatch, fork, target)
 
     outcome = upstream_sync.clean_update(
@@ -1420,7 +1467,6 @@ def test_an_unreadable_listing_does_not_open_a_second_update_pr(monkeypatch, tmp
     """A failed open-PR read is not "no update PR". The waiting PR stays the only one."""
     fork, target, origin = _update_repos(tmp_path)
     fake = _FakeUpdatePRs(origin).install(monkeypatch)
-    fake.ci = ("unknown", "", "")
     look = _clean_look(monkeypatch, fork, target)
     first = upstream_sync.clean_update(
         None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
@@ -1448,7 +1494,7 @@ def test_an_unreadable_listing_does_not_open_a_second_update_pr(monkeypatch, tmp
 
 
 def _ci_for_open_head(fake, state, failing=""):
-    def rollup(_repo, _branch):
+    def rollup(_repo, _branch, **kw):
         head = fake.prs[-1]["headRefOid"] if fake.prs else ""
         return (state, head, failing)
     return rollup
