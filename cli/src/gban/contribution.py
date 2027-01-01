@@ -488,6 +488,31 @@ def _integration_label(branch: str, source: str) -> str:
     return f"integration branch {branch} (repository default branch)"
 
 
+def last_look_text(look: dict | None) -> str:
+    """What the watcher's last look said (GRPH-3720): commits behind, conflict and time.
+
+    No look yet says so. A failed look names its time and fixed reason and never a
+    commits-behind number (unknown is not zero).
+    """
+    if not isinstance(look, dict):
+        return "no look at the target yet"
+    looked_at = str(look.get("looked_at") or "")
+    if look.get("failed"):
+        reason = str(look.get("reason") or "").strip()
+        tail = f" ({reason})" if reason else ""
+        return f"failed at {looked_at}{tail}; commits behind unknown"
+    behind = look.get("behind")
+    conflict = look.get("conflict")
+    if conflict is True:
+        count = look.get("conflict_count")
+        merge = f"update would conflict in {count} file{'s' if count != 1 else ''}"
+    elif conflict is False:
+        merge = "update would merge cleanly"
+    else:
+        merge = "trial merge not checked"
+    return f"{behind} commits behind, {merge}; looked at {looked_at}"
+
+
 def divergence(origin: str, target: str, target_branch: str, *, branch: str,
                cwd=None, runner=None) -> dict:
     """How far `branch` is from the target branch. Unknown stays unknown, never zero."""
@@ -516,7 +541,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
     setting = rows[0] if rows else {
         "repo": repo, "method": "own", "target_repo": None, "target_branch": None,
         "auto_merge": False, "never_sent_paths": [], "target_state": "unknown",
-        "target_checked_at": None,
+        "target_checked_at": None, "last_look": None,
     }
     method = str(setting.get("method") or "own")
     target_repo = setting.get("target_repo")
@@ -559,6 +584,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
         out_mod.Detail("Target", target),
         out_mod.Detail("Target read", state_text),
         out_mod.Detail("Divergence", distance_text),
+        out_mod.Detail("Last look", last_look_text(setting.get("last_look"))),
         out_mod.Detail("Auto merge", "yes" if setting.get("auto_merge") else "no"),
     ]
     if never_sent:

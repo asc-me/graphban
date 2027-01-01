@@ -72,6 +72,7 @@ def test_no_row_reads_as_own(db):
         "target_checked_at": None,
         "target_can_open_pr": None,
         "branches": [],
+        "last_look": None,
     }
 
 
@@ -246,7 +247,7 @@ def test_a_target_report_records_state_and_time_without_a_login(db):
     assert saved["target_checked_at"] == later.isoformat()
     assert set(saved) == {"repo", "method", "target_repo", "target_branch", "auto_merge",
                           "never_sent_paths", "target_state", "target_checked_at",
-                          "target_can_open_pr", "branches"}
+                          "target_can_open_pr", "branches", "last_look"}
     assert saved["target_can_open_pr"] is None
     assert saved["branches"] == []
 
@@ -322,6 +323,7 @@ def test_for_agent_reads_the_setting_and_reports_an_unreadable_target(db):
         "target_checked_at": None,
         "target_can_open_pr": None,
         "branches": [],
+        "last_look": None,
     }
     contrib.set_contribution(
         db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
@@ -473,3 +475,156 @@ def test_the_new_migration_follows_its_previous_revision():
     script = ScriptDirectory(str(_BACKEND / "alembic"))
     revision = script.get_revision(_branch_migration().revision)
     assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+# ---- Last look at the target branch (GRPH-3720) ---------------------------------------------
+
+def _look_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_last_look.py")
+    spec = importlib.util.spec_from_file_location("mig_last_look", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_look_records_behind_conflict_and_target_commit(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk", looked_at=at,
+        failed=False, behind=7, conflict=True, conflict_count=2,
+        target_commit="abc123",
+    )
+    assert saved["last_look"] == {
+        "target_repo": TARGET,
+        "target_branch": "trunk",
+        "looked_at": at.isoformat(),
+        "failed": False,
+        "behind": 7,
+        "conflict": True,
+        "conflict_count": 2,
+        "target_commit": "abc123",
+        "reason": "",
+    }
+    again = contrib.read(db, "core", REPO)
+    assert again["last_look"]["behind"] == 7
+
+
+def test_a_failed_look_has_no_number_and_needs_a_fixed_phase(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=True, reason="target fetch failed",
+    )
+    assert saved["last_look"]["failed"] is True
+    assert saved["last_look"]["behind"] is None
+    assert saved["last_look"]["conflict"] is None
+    assert saved["last_look"]["reason"] == "target fetch failed"
+    # A failed look never carries a commits-behind number.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            failed=True, behind=0, reason="target fetch failed",
+        )
+    # Git's own output is not a fixed phrase.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            failed=True, reason="fatal: could not read from remote",
+        )
+    # A successful look needs a real commit count, never unknown as zero.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk", failed=False)
+
+
+def test_a_look_at_another_target_or_branch_is_refused(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=False, behind=1, conflict=False)
+    with pytest.raises(Validation) as target_error:
+        contrib.record_look(
+            db, "core", REPO, target_repo="github.com/other/place",
+            target_branch="trunk", failed=False, behind=2, conflict=False)
+    assert "other/place" in str(target_error.value)
+    with pytest.raises(Validation) as branch_error:
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="develop",
+            failed=False, behind=2, conflict=False)
+    assert "develop" in str(branch_error.value)
+    assert contrib.read(db, "core", REPO)["last_look"]["behind"] == 1
+
+
+def test_a_look_accepts_the_resolved_default_branch_when_none_is_stored(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=False, behind=0, conflict=False)
+    assert saved["last_look"]["target_branch"] == "trunk"
+    assert saved["last_look"]["behind"] == 0
+
+
+def test_changing_method_target_or_branch_clears_the_last_look(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+
+    def looked(method="fork", target=TARGET, branch="trunk"):
+        contrib.set_contribution(
+            db, "core", REPO, method=method, target_repo=target, target_branch=branch)
+        saved = contrib.record_look(
+            db, "core", REPO, target_repo=target or REPO, target_branch=branch,
+            failed=False, behind=3, conflict=False)
+        assert saved["last_look"] is not None
+
+    looked()
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo=TARGET, target_branch="trunk")
+    assert saved["last_look"] is None
+
+    looked(method="follow")
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="trunk")
+    assert saved["last_look"] is None
+
+    contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="trunk")
+    contrib.record_look(
+        db, "core", REPO, target_repo="github.com/other/place", target_branch="trunk",
+        failed=False, behind=3, conflict=False)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="main")
+    assert saved["last_look"] is None
+
+
+def test_a_look_needs_a_stored_target(db):
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, failed=False, behind=0, conflict=False)
+    contrib.set_contribution(db, "core", REPO, method="own")
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, failed=False, behind=0, conflict=False)
+
+
+def test_the_last_look_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY)"))
+    mod = _look_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert "last_look" in cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert "last_look" not in cols
+    assert mod.down_revision == "0382"

@@ -6579,6 +6579,11 @@ class RepoContribution(Base):
     #: (GRPH-3717). Empty until a watcher reports; cleared when the target changes.
     branches: Mapped[list] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]")
+    #: The watcher's last look at the target branch (GRPH-3720): when it looked, whether
+    #: it failed, commits behind, trial-merge conflict and its file count, target commit
+    #: and a fixed failure phrase when failed. None until a watcher reports a look;
+    #: cleared when the method, target or target branch changes.
+    last_look: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
 class ArbiterWatcherReport(Base):

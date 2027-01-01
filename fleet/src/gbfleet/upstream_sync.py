@@ -143,6 +143,27 @@ _INTEGRATION_REF = "refs/gbfleet/integration/{branch}"
 #: row keeps a target (the settings page keeps one on purpose).
 TRACKED_METHODS = ("fork", "follow", "shared")
 
+#: Short fixed phrases a failed look may report to the server (GRPH-3720). Git's own output
+#: stays on this machine, so the wire carries one of these and never `detail`.
+LOOK_FAIL_NO_INTEGRATION = "no integration branch"
+LOOK_FAIL_INTEGRATION_FETCH = "integration fetch failed"
+LOOK_FAIL_INTEGRATION_UNREADABLE = "integration branch unreadable"
+LOOK_FAIL_TARGET_FETCH = "target fetch failed"
+LOOK_FAIL_TARGET_COMMIT = "target commit unreadable"
+LOOK_FAIL_COMMIT_COUNT = "commit count failed"
+LOOK_FAIL_NO_TARGET_BRANCH = "no target branch"
+LOOK_FAIL_GENERIC = "look failed"
+LOOK_FAIL_REASONS = (
+    LOOK_FAIL_NO_INTEGRATION,
+    LOOK_FAIL_INTEGRATION_FETCH,
+    LOOK_FAIL_INTEGRATION_UNREADABLE,
+    LOOK_FAIL_TARGET_FETCH,
+    LOOK_FAIL_TARGET_COMMIT,
+    LOOK_FAIL_COMMIT_COUNT,
+    LOOK_FAIL_NO_TARGET_BRANCH,
+    LOOK_FAIL_GENERIC,
+)
+
 
 def tracks_target(setting: dict) -> bool:
     """Whether a contribution setting's method has a target branch to follow."""
@@ -168,6 +189,7 @@ class TargetLook:
     conflict_files: tuple[str, ...] = ()
     target_commit: str = ""
     detail: str = ""
+    reason: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -182,7 +204,37 @@ class TargetLook:
             "conflict_files": list(self.conflict_files),
             "target_commit": self.target_commit,
             "detail": self.detail,
+            "reason": self.reason,
         }
+
+
+def look_report_payload(look: TargetLook) -> dict:
+    """The safe wire shape of one look for `POST .../contributions/look-report`.
+
+    Carries only the fixed fields the server stores: when it looked, whether it failed,
+    commits behind, whether a trial merge conflicts and how many files, the target commit
+    and a short fixed failure phrase. `detail`, `conflict_files` paths, Git output, file
+    contents and the GitHub login stay on this machine.
+    """
+    conflict = look.conflict
+    if conflict is True:
+        count = len(look.conflict_files)
+    elif conflict is False:
+        count = 0
+    else:
+        count = None
+    return {
+        "repo": look.repo,
+        "target_repo": look.target_repo,
+        "target_branch": look.target_branch,
+        "looked_at": look.looked_at,
+        "failed": bool(look.failed),
+        "behind": None if look.failed else look.behind,
+        "conflict": None if look.failed else conflict,
+        "conflict_count": None if look.failed else count,
+        "target_commit": look.target_commit,
+        "reason": (look.reason or LOOK_FAIL_GENERIC) if look.failed else "",
+    }
 
 
 def _target_url(target_repo: str) -> str:
@@ -300,29 +352,32 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
     """
     looked_at = _stamp()
 
-    def unknown(detail: str) -> TargetLook:
+    def unknown(detail: str, reason: str) -> TargetLook:
         return TargetLook(
             repo=repo, target_repo=target_repo, target_branch=target_branch,
             integration_branch=integration_branch, looked_at=looked_at, failed=True,
-            behind=None, conflict=None, detail=detail,
+            behind=None, conflict=None, detail=detail, reason=reason,
         )
 
     if not (integration_branch or "").strip():
-        return unknown("no integration branch to compare against")
+        return unknown("no integration branch to compare against", LOOK_FAIL_NO_INTEGRATION)
     ok, integration_ref, detail = fetch_integration(
         repo_path, integration_branch, timeout=timeout)
     if not ok:
-        return unknown(f"integration fetch failed: {detail}")
+        return unknown(f"integration fetch failed: {detail}", LOOK_FAIL_INTEGRATION_FETCH)
     integration_sha = _commit(repo_path, integration_ref)
     if not integration_sha:
-        return unknown(f"integration branch {integration_branch!r} could not be read after fetch")
+        return unknown(
+            f"integration branch {integration_branch!r} could not be read after fetch",
+            LOOK_FAIL_INTEGRATION_UNREADABLE,
+        )
 
     ok, ref, detail = fetch_target(repo_path, target_repo, target_branch, timeout=timeout)
     if not ok:
-        return unknown(f"fetch failed: {detail}")
+        return unknown(f"fetch failed: {detail}", LOOK_FAIL_TARGET_FETCH)
     target_commit = _commit(repo_path, ref)
     if not target_commit:
-        return unknown("the fetched target commit cannot be read")
+        return unknown("the fetched target commit cannot be read", LOOK_FAIL_TARGET_COMMIT)
 
     behind = _count_between(repo_path, integration_sha, target_commit)
     if behind is None:
@@ -330,7 +385,7 @@ def look_at_target(repo_path: Path | str, *, repo: str, target_repo: str,
             repo=repo, target_repo=target_repo, target_branch=target_branch,
             integration_branch=integration_branch, looked_at=looked_at, failed=True,
             behind=None, conflict=None, target_commit=target_commit,
-            detail="could not count commits behind",
+            detail="could not count commits behind", reason=LOOK_FAIL_COMMIT_COUNT,
         )
 
     files = _conflicted_paths(repo_path, integration_sha, target_commit)
@@ -722,6 +777,7 @@ def integration_branch_for(client, repo_path: Path | str) -> str:
 def notice_targets(client, *, repo: Path | str, directory: Path | str,
                    project_id: str = "", log=print,
                    on_read: Callable[[str, dict, TargetReading], None] | None = None,
+                   on_look: Callable[[str, dict, TargetLook], None] | None = None,
                    now: datetime | None = None) -> list[TargetLook]:
     """One `--on target-moved` noticing pass over the checkout's contribution settings.
 
@@ -729,7 +785,8 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
     when it looked, commits behind and whether a trial merge conflicts; a failed fetch is
     recorded as a failed look with its time and unknown (None) behind, never zero. Returns
     the looks actually taken in this pass. The watcher reports readability through
-    `on_read` only when a look is due, using the same read that resolves a missing branch.
+    `on_read` only when a look is due, using the same read that resolves a missing branch;
+    each look, successful or failed, is handed to `on_look` so it can be sent to the server.
     """
     origin = local_origin(repo)
     if not origin:
@@ -774,11 +831,13 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
             look = TargetLook(
                 repo=origin, target_repo=str(target), target_branch="",
                 integration_branch="", looked_at=current.isoformat(), failed=True,
-                detail="no target branch to fetch",
+                detail="no target branch to fetch", reason=LOOK_FAIL_NO_TARGET_BRANCH,
             )
             save_look(directory, look, key_branch=configured_branch)
             log(f"watcher: {describe_look(look)}")
             looks.append(look)
+            if on_look is not None:
+                on_look(project, setting, look)
             continue
         if not integration:
             integration = integration_branch_for(client, repo)
@@ -789,6 +848,8 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
         save_look(directory, look, key_branch=configured_branch)
         log(f"watcher: {describe_look(look)}")
         looks.append(look)
+        if on_look is not None:
+            on_look(project, setting, look)
     return looks
 
 
