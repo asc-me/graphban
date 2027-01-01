@@ -958,6 +958,60 @@ def report_contribution_target(
     return saved
 
 
+class ContributionLookReport(BaseModel):
+    """The watcher's last look at a target branch (GRPH-3720, P170).
+
+    The body names the target and branch it looked at, when, whether it failed, commits
+    behind, whether a trial merge conflicts and how many files, the target commit and a
+    short fixed failure phrase. Git's own output, file contents and the GitHub login are
+    never sent.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    target_branch: str = ""
+    looked_at: datetime | None = None
+    failed: bool
+    behind: int | None = Field(default=None, ge=0)
+    conflict: bool | None = None
+    conflict_count: int | None = Field(default=None, ge=0)
+    target_commit: str = ""
+    reason: str = ""
+
+
+@router.post("/{project_id}/contributions/look-report")
+def report_contribution_look(
+    project_id: str,
+    body: ContributionLookReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """A watcher reports its last look at a repository's target branch (GRPH-3720).
+
+    A look at a target or branch that is not the stored one is 422 and leaves the stored
+    look as it was. A failed look carries its time and a short fixed phrase, never a
+    commits-behind number. An API key with write reach for the project may report, as may
+    a signed-in writer. The reply is the stored setting.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_look(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            target_branch=body.target_branch, looked_at=body.looked_at,
+            failed=body.failed, behind=body.behind, conflict=body.conflict,
+            conflict_count=body.conflict_count, target_commit=body.target_commit,
+            reason=body.reason,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 @router.get("/{project_id}/areas")
 def get_areas(project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):

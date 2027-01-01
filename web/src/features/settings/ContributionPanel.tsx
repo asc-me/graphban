@@ -8,6 +8,7 @@ import { errorDetail } from "@/lib/errors";
 import { relTime } from "@/lib/relTime";
 import { useContribution, useSetContribution } from "@/lib/queries";
 import type {
+  ContributionLastLook,
   ContributionMethod,
   ContributionSetting,
   ContributionWrite,
@@ -36,7 +37,21 @@ export const CONTRIBUTION_METHODS: { value: ContributionMethod; label: string; h
   },
 ];
 
-export const WATCHER_COMMAND = "gbfleet until --on target-moved";
+/** The command that installs the standing watcher for this project (GRPH-3720).
+ * `until --on target-moved` takes one pass and exits, so the service form is the one
+ * that keeps looking; it is run from the repository's checkout. `gban` supplies the
+ * stored key and resolves a relative `--repo` to an absolute path before it forwards
+ * the arguments. The service refuses a relative path: the unit runs under the
+ * supervisor, whose working directory is not this checkout. `--server` is required
+ * and is the server this page was served from; the project id is the active project. */
+export function watcherCommand(projectId: string, server: string): string {
+  const base = (server || "").replace(/\/+$/, "");
+  return (
+    `gban fleet service install --name target-moved -- --repo .` +
+    (base ? ` --server ${base}` : "") +
+    ` --project ${projectId} --on target-moved`
+  );
+}
 
 /** Split the paths-never-sent field into the server's list: one per line or comma separated. */
 export function contributionPaths(raw: string): string[] {
@@ -104,6 +119,53 @@ function prFact(value: boolean | null | undefined): "yes" | "no" | "not checked"
   if (value === true) return "yes";
   if (value === false) return "no";
   return "not checked";
+}
+
+/** The watcher's last look at the target (GRPH-3720): commits behind, whether a trial
+ * update would conflict and when it looked. A failed look says so with its time and a
+ * fixed reason and shows no number; no look yet says so. */
+function LastLook({ look }: { look: ContributionLastLook | null | undefined }) {
+  if (!look) {
+    return (
+      <p className="text-body text-faint" data-testid="contribution-look-none">
+        No look at the target yet.
+      </p>
+    );
+  }
+  if (look.failed) {
+    return (
+      <p className="text-body text-fg-2" data-testid="contribution-look-failed">
+        Last look failed at{" "}
+        <time dateTime={look.looked_at} title={look.looked_at}>
+          {relTime(look.looked_at)}
+        </time>
+        {look.reason ? ` (${look.reason})` : ""}. Commits behind unknown.
+      </p>
+    );
+  }
+  const count = look.conflict_count ?? 0;
+  const conflictText =
+    look.conflict === true
+      ? `would conflict in ${count} file${count === 1 ? "" : "s"}`
+      : look.conflict === false
+        ? "would merge cleanly"
+        : "was not checked";
+  return (
+    <div data-testid="contribution-look">
+      <p className="text-body text-fg-2" data-testid="contribution-look-behind">
+        Commits behind: <strong>{look.behind ?? "unknown"}</strong>
+      </p>
+      <p className="text-body text-fg-2" data-testid="contribution-look-conflict">
+        Trial update: <strong>{conflictText}</strong>
+      </p>
+      <p className="mt-1 text-[12px] text-faint">
+        Looked{" "}
+        <time dateTime={look.looked_at} title={look.looked_at}>
+          {relTime(look.looked_at)}
+        </time>
+      </p>
+    </div>
+  );
 }
 
 /** Settings → Project → Where work goes (GRPH-3559, P170). One block per project repository.
@@ -206,6 +268,8 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
   const showPr =
     (savedMethod === "fork" || savedMethod === "shared") && draftMethod !== "follow";
   const sharedTarget = draftMethod === "shared";
+  const server = typeof window !== "undefined" ? window.location.origin : "";
+  const command = watcherCommand(projectId, server);
 
   function update(patch: Partial<Draft>) {
     const next = { ...current!, ...patch };
@@ -417,8 +481,8 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
           ) : (
             <>
               <p className="text-body text-fg-2" data-testid="contribution-no-watcher">
-                No watcher has reported for this repository&apos;s target yet. Start one with{" "}
-                <code>{WATCHER_COMMAND}</code>.
+                No watcher has reported for this repository&apos;s target yet. Start one from the
+                repository&apos;s checkout with <code>{command}</code>.
               </p>
               <p className="text-body text-fg-2" data-testid="contribution-can-read">
                 Watcher can read target: <strong>not reported</strong>
@@ -430,6 +494,10 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
               )}
             </>
           )}
+          <div className="mt-2 border-t border-line-2 pt-2" data-testid="contribution-last-look">
+            <div className="mb-1 text-[12px] font-medium text-fg-2">Target update</div>
+            <LastLook look={setting.last_look ?? null} />
+          </div>
         </div>
       )}
 

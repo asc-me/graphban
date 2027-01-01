@@ -410,8 +410,14 @@ def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limit
               clock: Callable[[], float], sleep: Callable[[float], None], cut: Callable[..., object],
               stop: Callable[..., object], reap: Callable[..., object]) -> Result:
     from ..spawn import LaunchFailed
+    from . import review as review_mod
 
     started = clock()
+    # The machine that runs the bench is often not the one that harvested: fetch what the
+    # clone lacks. A commit that cannot be had is the harness's failure, not the model's.
+    missing = review_mod.ensure_task_commits(repo, task)
+    if missing:
+        return Result(task.id, "harness_error", missing[:200])
     try:
         tree = cut(task)
     except Exception as exc:  # noqa: BLE001 - a plumbing failure is an outcome, not a crash
@@ -471,6 +477,9 @@ def _run_review(task: Task, code: str, *, repo: Path, scratch, start: Start, lim
     from . import review as review_mod
 
     started = clock()
+    missing = review_mod.ensure_task_commits(repo, task)
+    if missing:
+        return Result(task.id, "harness_error", missing[:200])
     try:
         pre = review_mod.preflight(repo, task)
     except Exception as exc:  # noqa: BLE001

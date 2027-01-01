@@ -2627,10 +2627,18 @@ def target_report_cycle(client: Graphban, *, repo: Path | str,
         except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
             log(f"watcher: its target read did not report ({exc})")
 
+    def report_look(project: str, setting: dict, look: upstream_sync.TargetLook) -> None:
+        try:
+            payload = upstream_sync.look_report_payload(look)
+            client.post_look_report(project_id=project, **payload)
+        except Exception as exc:  # noqa: BLE001 — a failed report does not stop noticing
+            log(f"watcher: its target look did not report ({exc})")
+
     where = Path(directory) if directory is not None else state_dir(TARGET_MOVED)
     try:
         upstream_sync.notice_targets(client, repo=repo, directory=where,
-                                     project_id=project_id, log=log, on_read=report)
+                                     project_id=project_id, log=log, on_read=report,
+                                     on_look=report_look)
     except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
         log(f"watcher: its target notice did not report ({exc})")
     return saved
