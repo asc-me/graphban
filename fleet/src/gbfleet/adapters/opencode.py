@@ -1,0 +1,236 @@
+"""OpenCode (`opencode run`). Verified by running it on macOS, 2026-12-31.
+
+One harness in front of any provider the operator configured, so a model is always
+`provider/model` (`openai/gpt-x`, or a custom OpenAI-compatible provider's own id).
+
+**Headless shape.** `opencode run --standalone --auto --format json`, instruction on stdin.
+`--standalone` runs a private server: without it the child is a client of the operator's
+background service, which was started with a different environment and config. `--auto`
+approves permission prompts, which nobody is there to answer.
+
+**The seat is a private temp file named by `OPENCODE_CONFIG`.** `mcp.servers.<name>` with
+`type: remote`, `url`, `headers`; the key arrived as `X-API-Key` at a dummy server.
+
+**Three other places add MCP servers to a child**, each measured against a second dummy
+server, and there is no allowlist flag:
+
+1. the project's `opencode.json`: dropped by `OPENCODE_DISABLE_PROJECT_CONFIG=1`. That also
+   drops the project's `AGENTS.md` (measured), so the seat file names it in `instructions`.
+2. the global config: its servers are turned off by name in the seat file, which ranks
+   above it. The names come from `opencode debug config`, OpenCode's own reading of its
+   config, so comments and the older `mcp.<name>` shape are its problem and not ours.
+3. `OPENCODE_CONFIG_CONTENT`, which ranks ABOVE the seat file: turning a server off there by
+   name did nothing. The child gets that variable with `mcp` removed.
+
+Providers in the global config and in `OPENCODE_CONFIG_CONTENT` are kept. They are why
+somebody picks this harness, and an isolated config directory would lose them.
+
+A config that cannot be read refuses the spawn, when the vendor is resolved and again at
+each launch, because a drain resolves once and launches for hours: "no servers found" and
+"could not look" are different answers, and the second one hands a child somebody's mail.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+from ..seat import Seat
+from ..spawn import Launch
+from ..worktree import Worktree
+from . import Adapter, AdapterUnavailable, Support, Tuning, default_exit_meaning
+
+#: Inline config. It outranks the file `OPENCODE_CONFIG` names.
+INLINE = "OPENCODE_CONFIG_CONTENT"
+CONFIG_TIMEOUT = 30
+
+
+def inline_without_mcp(text: str) -> str:
+    """`OPENCODE_CONFIG_CONTENT` with every MCP server removed and the rest kept.
+
+    Raises when it is not a JSON object: it may hold servers, and it cannot be passed on
+    unread. The message never quotes the value, which can hold an API key.
+    """
+    if not text.strip():
+        return ""
+    try:
+        config = json.loads(text)
+    except ValueError:
+        config = None
+    if not isinstance(config, dict):
+        raise AdapterUnavailable(
+            f"adapter 'opencode': {INLINE} is not a plain JSON object, so its MCP servers "
+            "cannot be removed for the child. Fix or unset it.")
+    config.pop("mcp", None)
+    return json.dumps(config)
+
+
+def server_names(documents: object) -> set[str]:
+    """The MCP server names in `opencode debug config` output."""
+    names: set[str] = set()
+    for document in documents if isinstance(documents, list) else []:
+        info = document.get("info") if isinstance(document, dict) else None
+        mcp = info.get("mcp") if isinstance(info, dict) else None
+        servers = mcp.get("servers") if isinstance(mcp, dict) else None
+        if isinstance(servers, dict):
+            names |= {str(name) for name in servers}
+    return names
+
+
+def operator_servers(binary: Path) -> set[str] | None:
+    """The MCP servers a child would inherit, or None when OpenCode did not say."""
+    env = {**os.environ, "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+           INLINE: inline_without_mcp(os.environ.get(INLINE, ""))}
+    if not env[INLINE]:
+        del env[INLINE]
+    try:
+        done = subprocess.run([str(binary), "debug", "config", "--standalone"], env=env,
+                              capture_output=True, text=True, timeout=CONFIG_TIMEOUT, check=False)
+        documents = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    return server_names(documents) if done.returncode == 0 and isinstance(documents, list) else None
+
+
+def required_servers(binary: Path) -> set[str]:
+    """`operator_servers`, refusing when OpenCode did not say."""
+    servers = operator_servers(binary)
+    if servers is None:
+        raise AdapterUnavailable(
+            f"adapter 'opencode': `{binary} debug config` could not be read, so the MCP "
+            "servers a child would inherit are unknown. Refusing to spawn.")
+    return servers
+
+
+def project_instructions(tree: Path) -> list[str]:
+    """The project's own agent guide, `AGENTS.md` before `CLAUDE.md` as OpenCode picks it."""
+    for name in ("AGENTS.md", "CLAUDE.md"):
+        if (tree / name).is_file():
+            return [str(tree / name)]
+    return []
+
+
+def _events(stdout: str) -> list[dict]:
+    found = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict):
+            found.append(event)
+    return found
+
+
+class OpenCode(Adapter):
+    name = "opencode"
+    vendor = "opencode"
+    binary = "opencode"
+    support = Support(minimum=(2, 6), maximum=(3, 0), verified_against="2.7.0")
+    notes = (
+        "Any provider the operator configured; the model is `provider/model`. Instruction on "
+        "stdin; the seat is a private file named by OPENCODE_CONFIG. No MCP allowlist flag: "
+        "the operator's servers are turned off by name, and removed from "
+        "OPENCODE_CONFIG_CONTENT, which outranks the seat file."
+    )
+
+    def seat_path(self, worktree: Path) -> Path:
+        # OPENCODE_CONFIG takes a path, so the credential never enters the project directory.
+        handle = tempfile.NamedTemporaryFile(prefix="gbfleet-opencode-", suffix=".json", delete=False)
+        handle.close()
+        return Path(handle.name)
+
+    def model_argv(self, model: str) -> list[str]:
+        return ["-m", model] if model else []
+
+    def known_models(self, binary: Path) -> frozenset[str] | None:
+        """`opencode models`: one `provider/model` per line, for the providers signed in here."""
+        from . import _run_version
+
+        lines = _run_version(binary, ("models", "--standalone")).splitlines()
+        return frozenset(x.strip() for x in lines if "/" in x and " " not in x.strip()) or None
+
+    def check_catalog(self, binary: Path, model: str, tuning: Tuning | None = None) -> str:
+        required_servers(binary)
+        return super().check_catalog(binary, model, tuning)
+
+    def seat_config(self, seat: Seat, inherited: set[str] | None = None) -> dict:
+        servers: dict[str, dict] = {}
+        for name in sorted(inherited or ()):
+            # The type and command are placeholders the schema wants; it is never started.
+            servers[name] = {"type": "local", "command": ["true"], "disabled": True}
+        for name, spec in seat.mcp_config()["mcpServers"].items():
+            if "url" in spec:
+                servers[name] = {"type": "remote", "url": spec["url"], "oauth": False,
+                                 "headers": dict(spec.get("headers") or {})}
+            else:
+                servers[name] = {"type": "local",
+                                 "command": [spec["command"], *(spec.get("args") or [])],
+                                 "environment": dict(spec.get("env") or {})}
+        return {"$schema": "https://opencode.ai/config.json", "mcp": {"servers": servers}}
+
+    @staticmethod
+    def result_facts(stdout: str) -> dict:
+        """Sum `part.tokens` over the `step_finish` events; one event is one turn.
+
+        `input` excludes cache reads and writes (measured: 249 beside a cache read of 11264),
+        so both are added back. `reasoning` is reported beside `output` and is billed output.
+        A turn without both an input and an output count is not counted, and no such turn at
+        all is {}, never zero. No event names the model that answered.
+        """
+        tokens_in = tokens_out = turns = 0
+        for event in _events(stdout):
+            part = event.get("part")
+            tokens = part.get("tokens") if isinstance(part, dict) else None
+            if event.get("type") != "step_finish" or not isinstance(tokens, dict):
+                continue
+            if not isinstance(tokens.get("input"), int) or not isinstance(tokens.get("output"), int):
+                continue
+            cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
+            turns += 1
+            tokens_in += sum(int(n or 0) for n in (tokens.get("input"), cache.get("read"), cache.get("write")))
+            tokens_out += sum(int(n or 0) for n in (tokens.get("output"), tokens.get("reasoning")))
+        return {"tokens_in": tokens_in, "tokens_out": tokens_out, "turns_used": turns} if turns else {}
+
+    def exit_detail(self, code: int, stdout: str) -> str:
+        """The last `error` event: `provider.no-route: Model unavailable: ...` on exit 1."""
+        for event in reversed(_events(stdout)):
+            error = event.get("error")
+            if event.get("type") == "error" and isinstance(error, dict):
+                return ": ".join(str(error[k]) for k in ("type", "message") if error.get(k))[:300]
+        return ""
+
+    def exit_meaning(self, code: int) -> str:
+        if code == 1:
+            return "could not run (exit 1: the JSON `error` event says why)"
+        return default_exit_meaning(code)
+
+    def launch(
+        self, seat: Seat, tree: Worktree, instruction_file: Path, binary: Path,
+        model: str = "", tuning: Tuning | None = None, *,
+        debug_file: Path | None = None,
+    ) -> Launch:
+        # Both can refuse, so both run before the seat file exists.
+        inherited = required_servers(binary)
+        inline = inline_without_mcp(os.environ.get(INLINE, ""))
+        seat_file = self.seat_path(tree.path)
+        env = {"OPENCODE_CONFIG": str(seat_file), "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+        if inline:
+            env[INLINE] = inline
+        config = self.seat_config(seat, inherited)
+        config["instructions"] = project_instructions(tree.path)
+        return Launch(
+            adapter=self.name,
+            model=model,
+            argv=[str(binary), "run", "--standalone", "--auto", "--format", "json",
+                  *self.model_argv(model)],
+            seat_path=seat_file,
+            debug_path=debug_file,
+            config=config,
+            instruction="",
+            stdin_file=instruction_file,
+            env=env,
+        )

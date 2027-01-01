@@ -83,3 +83,63 @@ def test_bad_lines_are_problems_with_line_numbers_and_never_refuse(client, auth,
     assert "%% boundary nope" in stored.json()["body"]
     d = dg.read_diagram(HEAD + "a-->b\n%% link a > b: transit=tls\n")
     assert d.links[("a", "b")] == {"transit": "tls"}
+
+
+# GRPH-3547: unprotected and local counts on labelled crossings.
+THREE = (HEAD + "gw[Gateway]\na[A]\nb[B]\nc[C]\n"
+         "gw --> a\ngw --> b\ngw --> c\n"
+         "%% group edge \"Edge\": gw\n%% boundary edge\n"
+         "%% link gw > a: auth=session, transit=none\n"
+         "%% link gw > b: auth=token, transit=local\n"
+         "%% link gw > c: auth=session, transit=tls\n")
+
+
+def test_three_labelled_crossings_count_unprotected_and_local(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, THREE)
+    got = ev.labels(db, pid)
+    counts = got["counts"]
+    assert counts["labelled"] == 3
+    assert counts["unprotected"] == 1
+    assert counts["local"] == 1
+    named_unprotected = [c["connection"] for c in got["crossings"] if c["unprotected"]]
+    named_local = [c["connection"] for c in got["crossings"] if c["local"]]
+    assert named_unprotected == ["auth-flow:gw > a"]
+    assert named_local == ["auth-flow:gw > b"]
+    assert counts["unprotected"] == len(named_unprotected)
+    assert counts["local"] == len(named_local)
+    sent = ev.labels_sent(db, pid)
+    assert sent["labelled"] == 3 and sent["unprotected"] == 1 and sent["local"] == 1
+    assert "auth-flow" not in str(sent) and "gw > a" not in str(sent)
+
+
+def test_auth_none_with_tls_adds_nothing_to_unprotected_or_local(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, BASE + "%% link browser > api: auth=none, transit=tls\n")
+    counts = ev.labels(db, pid)["counts"]
+    assert counts["labelled"] == 1
+    assert counts["unprotected"] == 0 and counts["local"] == 0
+
+
+def test_a_crossing_with_one_label_is_in_neither_unprotected_nor_local(db, pid, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, BASE + "%% link browser > api: transit=none\n")
+    got = ev.labels(db, pid)
+    assert got["counts"]["crossings_unlabelled"] == 1
+    assert got["counts"]["unprotected"] == 0 and got["counts"]["local"] == 0
+    assert got["crossings"][0]["unprotected"] is False
+    assert got["crossings"][0]["local"] is False
+
+
+def test_labels_route_names_unprotected_and_local_crossings(client, auth, pid, db, monkeypatch):
+    _map(monkeypatch)
+    _spec(db, pid, THREE)
+    reply = client.get("/api/specs/labels", params={"project_id": pid}, headers=auth)
+    assert reply.status_code == 200, reply.text
+    body = reply.json()
+    assert body["counts"]["labelled"] == 3
+    assert body["counts"]["unprotected"] == 1 and body["counts"]["local"] == 1
+    unprotected = [c["connection"] for c in body["crossings"] if c["unprotected"]]
+    local = [c["connection"] for c in body["crossings"] if c["local"]]
+    assert unprotected == ["auth-flow:gw > a"]
+    assert local == ["auth-flow:gw > b"]

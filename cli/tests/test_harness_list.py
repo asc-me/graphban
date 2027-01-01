@@ -90,7 +90,8 @@ def test_list_prints_installed_first_then_the_install_command_and_the_tier(
 
     assert code == 0
     assert _names(out) == [
-        "claude", "codex", "agy", "cursor-agent", "dsh", "gbagent", "grok", "qwen-code"]
+        "claude", "codex", "agy", "cursor-agent", "dsh", "gbagent", "grok", "opencode",
+        "qwen-code"]
     assert _line(out, "claude") == (
         "claude  9.9.9  available  tested 2023-11-14T22:13:20+00:00  "
         "cheap · claude:sonnet, frontier · claude:opus")
@@ -115,7 +116,7 @@ def test_an_unread_tier_map_is_not_a_harness_that_serves_nothing(home, monkeypat
 
     assert code == 0
     assert "serves no tier" not in out
-    assert out.count("tier map not read") == 8
+    assert out.count("tier map not read") == 9
     assert "UNKNOWN" in out
     assert "no server configured" in out
     assert "(no server configured)" in out
@@ -151,7 +152,7 @@ def test_an_empty_tier_map_says_serves_no_tier(home, monkeypatch, capsys):
 
     assert code == 0
     assert "tier map not read" not in out
-    assert out.count("serves no tier") == 8
+    assert out.count("serves no tier") == 9
     assert "UNKNOWN" not in out
 
 

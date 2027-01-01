@@ -130,6 +130,7 @@ without stopping the other.
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
 | `agy` | `1.3.5` | 1.3 – 2.0 | workspace `.agents/mcp_config.json`; entry must be `serverUrl` (not `url` / `httpUrl`) | stdin — do **not** pass `--print`, it swallows the next argv token as the prompt | **yes** — `.agents/mcp_config.json` |
 | `dsh` | `0.2.0-rc.2` | 0.2 – 0.3 | `--patch <path>` Cordis YAML overlay (`@deepseek-ai/dsh-mcp-client`, `transport: streamable-http`, `url` + `headers`); `DSH_PERMISSION_MODE=danger-full-access` | stdin | **no** — private temp file |
+| `opencode` | `opencode v2.7.0` | 2.6 – 3.0 | a private file named by `OPENCODE_CONFIG` (`mcp.servers.<name>`, `type: remote`, `headers`); see [`opencode`](#opencode--measured-on-270-2026-12-31-grph-3550) | stdin | **no** — private temp file |
 | `codex` | `codex-cli 0.174.0` (`--version`; the `exec` banner says `OpenAI Codex v0.174.0`) | 0.174 – 1.0 | no file: `-c mcp_servers.<name>.url=...` and `-c mcp_servers.<name>.env_http_headers={ X-API-Key = "<VAR>" }`, the value in the child's environment; `--ignore-user-config --disable apps` | stdin — `codex exec ... -` (there is no `--prompt-file`) | **no** — a credential-free record in a private temp file; codex reads nothing from it |
 
 Every row above was read off a binary that was actually run on macOS. `codex` was the last,
@@ -201,6 +202,7 @@ Omit it and the argv is byte-identical to before this existed.
 | `gbagent` | `--model <model>` | **when an endpoint is configured.** `gbagent models` asks it what it serves; with no `GBAGENT_BASE_URL` there is nothing to ask and the model passes through |
 | `qwen-code` | `-m <model>` | **no.** No listing flag, and worse than unchecked: `-m bogus-model-name` ran the configured default (`qwen3.7-plus`) with no warning anywhere (measured 2026-09-05 on 0.23.0). A free sign-in ignores `-m` entirely and records a fixed model (measured 2026-12-17: `-m qwen4-max` recorded `qwen3.7-plus` in `~/.qwen/usage/token-usage-*.jsonl`). Check with `gbfleet doctor --adapter qwen-code --model <m>`; that file's `model` field is what ran. An API-key provider honors `-m`. A named model for this vendor is a claim the binary will not enforce |
 | `agy` | `--model <model>` | **yes.** `agy --output-format json models` enumerated `gemini-3.8-flash-high`, `gemini-3.8-flash-medium`, `gemini-3.8-flash-low`, `claude-sonnet-4-6`, `claude-opus-4-6-thinking`, `gpt-oss-120b-medium` on the machine this was written on; agy 1.5.25 lists only `gemini-4-hydrogen-{low,medium,high,xhigh}`, so the packaged rows name `gemini-4-hydrogen-high` (cheap) and `gemini-4-hydrogen-xhigh` (frontier) (GRPH-2295). A name the listing does not contain is refused at `resolve`, because the binary itself refuses it before a turn |
+| `opencode` | `-m <provider/model>` | **yes.** `opencode models` lists every model of every provider configured on the machine, custom providers included. An empty list passes through |
 | `codex` | `-m <model>` | **yes.** `codex debug models` prints the catalog as JSON and every `slug` in it counts, hidden ones included. An unknown `-m` gets through startup and then fails the turn (`model is not supported`, exit 1), so it is refused at `resolve` |
 | `dsh` | no `--model` flag; the adapter writes `agent-default-model` into the `--patch` overlay (`provider: deepseek-account`, named model or `deepseek-flash`) | **no.** `--model` is `unknown option`; `dsh models` boots a profile named `models`. A named model is passed through UNCHECKED |
 
@@ -265,6 +267,7 @@ for cheap reasoning and pay for expensive: the setting evaporates, the bill does
 | `qwen-code` | `--turns <n>` (spelled `--max-session-turns` on the binary) | n/a — a count, not a name |
 | `agy` | `--effort <low\|medium\|high\|xhigh\|max>` | **yes** — `--help` enumerates the set, and `--effort bogus` names it in the error |
 | `dsh` | none | n/a; either knob is refused |
+| `opencode` | none | n/a; either knob is refused |
 | `codex` | `-c model_reasoning_effort="<level>"` (a config value; `codex exec --help` has no effort flag) | **yes, against two lists** — see [`codex`](#codex--measured-on-01740-2026-12-08-grph-2324) |
 
 **Both exist because a spawned child is unattended.** An overloaded model on an interactive
@@ -498,6 +501,7 @@ and the drain that holds it, not only a log line (GRPH-2753).
 | `grok` | **yes** (GRPH-2308, GRPH-2787) | `--output-format json`: one pretty-printed result object at exit, or, when the run failed, one line `{"type":"error",...}` that still carries the whole run's `usage` |
 | `qwen-code` | yes (GRPH-982, GRPH-2715) | `-o json` stream; when that stream has no usage, the sum of `~/.qwen/usage` for the one session whose chat file was written during the attempt. A stream that has usage wins |
 | `cursor-agent` | no | — |
+| `opencode` | yes (GRPH-3550) | `--format json`: every `step_finish` carries `part.tokens`. `tokens_in` is `input` plus cache reads and writes (`input` excludes them) and `tokens_out` is `output` plus `reasoning`. No model is named in the stream |
 | `codex` | **yes** (GRPH-2341) | `--json`: every `turn.completed` carries `usage`. `tokens_in` is `input_tokens` (`cached_input_tokens` is a subset of it) and `tokens_out` is `output_tokens` (`reasoning_output_tokens` is a subset of it), summed over the turns. No model is named in the stream |
 
 Measured 2026-12-07. `claude 2.1.339`, `claude --print --output-format json --model sonnet`:
@@ -1085,6 +1089,7 @@ not assumed, and the answers differ enough that the gaps matter more than the co
 | `cursor-agent` | **none** | output sampling only |
 | `gbagent` | **none** | output sampling only |
 | `dsh` | **none** | output sampling only |
+| `opencode` | **none** used | output sampling only |
 | `codex` | **none** in `codex exec --help` | output sampling only |
 
 `cursor-agent` has `--output-format stream-json` and `--stream-partial-output`, which
@@ -1122,6 +1127,21 @@ legitimately silent — `gbagent`'s `run_tests` timeout alone is 1800s — and f
 are buffered, so output arrives in bursts with real gaps between them. `--quiet-after`
 sets when it is *reported* (default 300s), and `Limits.disowned_after` remains the only
 thing that stops a child on silence, at 1800s and for the server-side signal only.
+
+## `opencode` — measured on 2.7.0, 2026-12-31 (GRPH-3550)
+
+OpenCode runs any provider the operator configured, so `--adapter opencode:openscale/deepseek/deepseek-v4.1-flash`
+names the provider and the model. Providers are read from `~/.config/opencode` and from
+`OPENCODE_CONFIG_CONTENT`. A drain run by `gban fleet service` does not have a variable that
+was exported in one terminal, so a provider it needs belongs in the config file, with the
+key as `{env:NAME}` or stored by `opencode auth login`.
+
+There is no MCP allowlist flag. The adapter turns the operator's global servers off by name in
+the seat file, ignores the project's config (its `AGENTS.md` is still read), and removes `mcp` from `OPENCODE_CONFIG_CONTENT`,
+which outranks the seat file. Settings an administrator manages outrank all of these and are
+not changed. If `opencode debug config` cannot be read, the spawn is refused.
+
+The binary can update itself between spawns. The version is checked at each one.
 
 ## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 
