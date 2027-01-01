@@ -83,8 +83,10 @@ class RunScore:
     #: share of scored build tasks at check_green; None when n is 0.
     score: float | None
     f1: float | None
+    #: review tasks with at least one bounce; the sample floor counts these, not bounce runs.
     f1_n: int
     f2: float | None
+    #: planted review tasks with at least one counted run; the floor counts these, not runs.
     f2_n: int
     cells: tuple[Cell, ...] = ()
     not_covered: tuple[NotCovered, ...] = ()
@@ -134,10 +136,6 @@ def _sum(values: Iterable[int | float | None]):
     return sum(got) if got else None
 
 
-def _cell(key: str, n: int, hits: int, *, family: bool = False) -> Cell:
-    return Cell(key, n, n < FLOOR, hits / n if n else None, family, runs=n, passes=hits)
-
-
 def _runs_cell(key: str, rs: list[TaskOutcome], hit, *, family: bool = False) -> Cell:
     """A cell over runs: `n` counts the tasks, the value is passes over runs."""
     per_task: dict[str, list[bool]] = defaultdict(list)
@@ -155,6 +153,28 @@ def _mixed(rs: list[TaskOutcome]) -> int:
     for r in rs:
         per_task[r.task_id].append(r.outcome == "check_green")
     return sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
+
+
+def _review_cell(key: str, population: list[TaskOutcome], counted: list[TaskOutcome],
+                 hit) -> Cell:
+    """F1 / F2 over review runs: `n` counts the tasks, the value is hits over runs.
+
+    Mixed looks at every counted run of those tasks, not only the F1 or F2 subset: a
+    planted task that bounced twice and signed off once has agreeing bounce runs and
+    still disagreed with itself.
+    """
+    per_task: dict[str, list[bool]] = defaultdict(list)
+    for r in population:
+        per_task[r.task_id].append(bool(hit(r)))
+    n = len(per_task)
+    passes = sum(sum(v) for v in per_task.values())
+    by_task: dict[str, list[bool]] = defaultdict(list)
+    for r in counted:
+        if r.task_id in per_task:
+            by_task[r.task_id].append(r.outcome == r.expect)
+    mixed = sum(1 for v in by_task.values() if 0 < sum(v) < len(v))
+    return Cell(key, n, n < FLOOR, passes / len(population) if population else None,
+                runs=len(population), passes=passes, mixed=mixed)
 
 
 def score_run(
@@ -190,9 +210,9 @@ def score_run(
         if leaf not in covered:
             continue
         if leaf == "F1":
-            cell = _cell("F1", len(bounces), f1_hits)
+            cell = _review_cell("F1", bounces, reviews, lambda r: r.expect == "bounce")
         elif leaf == "F2":
-            cell = _cell("F2", len(planted), f2_hits)
+            cell = _review_cell("F2", planted, reviews, lambda r: r.outcome == "bounce")
         else:
             rs = [r for r in by_leaf.get(leaf, []) if _leaf_scored(r, leaf)]
             cell = _runs_cell(leaf, rs, lambda r, leaf=leaf: _correct(r, leaf))
@@ -215,8 +235,10 @@ def score_run(
         n=len({r.task_id for r in builds}), excluded=excluded, green=green,
         runs=len(builds), mixed=_mixed(builds),
         score=green / len(builds) if builds else None,
-        f1=f1_hits / len(bounces) if bounces else None, f1_n=len(bounces),
-        f2=f2_hits / len(planted) if planted else None, f2_n=len(planted),
+        f1=f1_hits / len(bounces) if bounces else None,
+        f1_n=len({r.task_id for r in bounces}),
+        f2=f2_hits / len(planted) if planted else None,
+        f2_n=len({r.task_id for r in planted}),
         cells=tuple(cells), not_covered=not_covered,
         tokens=_sum(r.tokens for r in recs), wall_seconds=_sum(r.wall_seconds for r in recs),
         by_outcome=dict(by_outcome),

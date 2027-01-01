@@ -600,10 +600,10 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
              reap: Callable[..., object] = lambda tree: None, wave: str = "bench",
              repo_for: Callable[[Task], Path] | None = None,
              read_verdict: ReadVerdict | None = None, repeats: int = 1) -> dict:
-    """Open the run, work each task `repeats` times, post the results. Returns the posted record.
+    """Open one bench run per repeat, work each task, post the results as one record.
 
-    Each repeat is its own seat and scratch item on the server, named `<task id>#r<n>` there
-    (the first run keeps the plain id); the posted outcome carries the task's own id and `run`.
+    Each repeat opens its own scratch project and key, so a later run cannot read an earlier
+    run's tickets. The posted outcome carries the task's own id and `run`.
 
     `repo_for(task)` names the repository a task's branch and check live in (the template's
     fixture for template tasks, the user's repo for repo-suite ones); without it, `repo`.
@@ -639,53 +639,55 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
     # The server stores at most 32 characters; a longer label refused the whole run (GRPH-2276).
     harness = plan.adapter.split(":")[0]
     repeats = max(1, int(repeats))
-    slots = [(p, r) for r in range(1, repeats + 1) for p in plan.tasks]
-
-    def vid(task_id: str, r: int) -> str:
-        return task_id if r == 1 else f"{task_id}#r{r}"
-
-    body = {"vendor": model_company(harness, plan.model) or harness, "model": plan.model,
-            "binary_version": fit_version(binary_version),
-            "suite_id": plan.suite_id, "suite_version": plan.suite_version,
-            "tasks": [{"id": vid(p.task.id, r), "title": p.task.title, "description": p.task.description,
-                       "touchpoints": list(p.task.touchpoints),
-                       **({"kind": "review", "ref": p.task.ref, "expect": p.task.expect,
-                           "description": review_mod.review_description(p.task),
-                           "pr": review_mod.bench_pr(plan.suite_id, vid(p.task.id, r))}
-                          if p.task.kind == "review" else {})} for p, r in slots]}
+    ident = {"vendor": model_company(harness, plan.model) or harness, "model": plan.model,
+             "binary_version": fit_version(binary_version),
+             "suite_id": plan.suite_id, "suite_version": plan.suite_version}
+    task_rows = [{"id": p.task.id, "title": p.task.title, "description": p.task.description,
+                  "touchpoints": list(p.task.touchpoints),
+                  **({"kind": "review", "ref": p.task.ref, "expect": p.task.expect,
+                      "description": review_mod.review_description(p.task),
+                      "pr": review_mod.bench_pr(plan.suite_id, p.task.id)}
+                     if p.task.kind == "review" else {})} for p in plan.tasks]
     results: list[Result] = []
-    run_id = None
-    run: dict | None = None
-    try:
-        run = client.open_bench_run(body)
-    except Exception as exc:  # noqa: BLE001 - no seats: every task is plumbing, not a miss
-        results = [Result(p.task.id, "harness_error", f"seat acquisition failed: {str(exc)[:200]}", run=r)
-                   for p, r in slots]
-    else:
+    run_ids: list[str] = []
+    for r in range(1, repeats + 1):
+        body = {**ident, "tasks": task_rows}
+        run: dict | None = None
+        try:
+            run = client.open_bench_run(body)
+        except Exception as exc:  # noqa: BLE001 - no seats: every task is plumbing, not a miss
+            results.extend(Result(p.task.id, "harness_error",
+                                  f"seat acquisition failed: {str(exc)[:200]}", run=r)
+                           for p in plan.tasks)
+            continue
         run_id = run.get("id")
-    if run is not None and scratch_credential(run) is None:
-        # Never fall back to the source key: the child would fail to register in the scratch
-        # project and the run would read as a fleet of no-shows instead of plumbing.
-        results = [Result(p.task.id, "harness_error", NO_SCRATCH_KEY, run=r) for p, r in slots]
-    elif run is not None:
+        if run_id:
+            run_ids.append(run_id)
+        if scratch_credential(run) is None:
+            # Never fall back to the source key: the child would fail to register in the scratch
+            # project and the run would read as a fleet of no-shows instead of plumbing.
+            results.extend(Result(p.task.id, "harness_error", NO_SCRATCH_KEY, run=r)
+                           for p in plan.tasks)
+            continue
         rows = {s["task_id"]: s for s in run.get("seats", [])}
         seats = {tid: s.get("enrolment_code") for tid, s in rows.items()}
         review_items = {tid: s["item_id"] for tid, s in rows.items()
                         if s.get("kind") == "review" and s.get("item_id")}
         scratch = open_scratch(run)
 
-        def fresh_seat(task_id: str) -> str | None:
+        def fresh_seat(task_id: str, rid=run_id) -> str | None:
             """A seat minted as the task starts: the ones from open_run age out (GRPH-1888)."""
             try:
-                return client.bench_task_seat(run_id, task_id).get("enrolment_code")
+                return client.bench_task_seat(rid, task_id).get("enrolment_code")
             except Exception:  # noqa: BLE001 - fall back to the seat from open_run
                 return None
 
-        for p, r in slots:
-            seat_id = vid(p.task.id, r)
+        for p in plan.tasks:
+            seat_id = p.task.id
             code = fresh_seat(seat_id) or seats.get(seat_id)
             if not code:
-                results.append(Result(p.task.id, "harness_error", "no seat issued for this task", run=r))
+                results.append(Result(p.task.id, "harness_error", "no seat issued for this task",
+                                      run=r))
                 continue
             task_repo = repo_for(p.task) if repo_for else repo
             task_start = _reseating(start, lambda tid=seat_id: fresh_seat(tid))
@@ -705,17 +707,18 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
     by_id = {p.task.id: p.task for p in plan.tasks}
     from .. import __version__ as gbfleet_version
 
-    post = {**{k: body[k] for k in ("vendor", "model", "binary_version", "suite_id", "suite_version")},
-            "adapter": plan.adapter.split(":")[0], "gbfleet_version": gbfleet_version,
-            "outcomes": [{"task_id": r.task_id, "run": r.run, "outcome": r.outcome,
-                          "capabilities": list(by_id[r.task_id].capabilities),
-                          "tokens": r.tokens, "wall_seconds": r.wall_seconds,
-                          **({"kind": "review", "expect": by_id[r.task_id].expect}
-                             if by_id[r.task_id].kind == "review" else {}),
-                          **({"leaves": r.leaves} if r.leaves is not None else {})}
-                         for r in results]}
-    if run_id:
-        post["run_id"] = run_id
+    post = {**ident, "adapter": plan.adapter.split(":")[0], "gbfleet_version": gbfleet_version,
+            "outcomes": [{"task_id": rec.task_id, "run": rec.run, "outcome": rec.outcome,
+                          "capabilities": list(by_id[rec.task_id].capabilities),
+                          "tokens": rec.tokens, "wall_seconds": rec.wall_seconds,
+                          **({"kind": "review", "expect": by_id[rec.task_id].expect}
+                             if by_id[rec.task_id].kind == "review" else {}),
+                          **({"leaves": rec.leaves} if rec.leaves is not None else {})}
+                         for rec in results]}
+    if run_ids:
+        post["run_id"] = run_ids[0]
+        if len(run_ids) > 1:
+            post["run_ids"] = run_ids
     if plan.planned is not None:
         post["planned"] = plan.planned
     if plan.quick:

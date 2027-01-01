@@ -67,16 +67,23 @@ def task(repo, tid="t1", band="S"):
 class FakeServer:
     def __init__(self, tasks, fail_open=False):
         self.tasks, self.fail_open, self.posted, self.opened = tasks, fail_open, None, None
+        self.opens = []
 
     def open_bench_run(self, body):
         self.opened = body
+        self.opens.append(body)
         if self.fail_open:
             raise ObservationRefused("/api/bench/runs: HTTP 500")
         # The server's seat rows (GRPH-1878): a review task comes back on a review seat.
+        n = len(self.opens)
         kinds = {t["id"]: t.get("kind", "build") for t in body.get("tasks", [])}
-        return {"id": "bnr_1", "project_id": "scratch", "api_key": "scratch-key",
-                "seats": [{"task_id": t, "enrolment_code": f"C-{t}", "item_id": f"I-{t}",
-                           "kind": kinds.get(t, "build")} for t in self.tasks]}
+        ids = [t["id"] for t in body.get("tasks", [])] or list(self.tasks)
+        return {"id": "bnr_1" if n == 1 else f"bnr_{n}",
+                "project_id": "scratch" if n == 1 else f"scratch-{n}",
+                "api_key": "scratch-key" if n == 1 else f"scratch-key-{n}",
+                "seats": [{"task_id": t, "enrolment_code": f"C-{t}" if n == 1 else f"C{n}-{t}",
+                           "item_id": f"I-{t}" if n == 1 else f"I{n}-{t}",
+                           "kind": kinds.get(t, "build")} for t in ids]}
 
     def post_bench_result(self, body):
         self.posted = body
@@ -145,10 +152,11 @@ def test_e2e_two_tasks_outcomes_match_the_fake_adapter(repo, tmp_path):
 
 
 def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):
-    server = FakeServer(["good", "idle", "good#r2", "idle#r2", "good#r3", "idle#r3"])
+    server = FakeServer(["good", "idle"])
     tasks = [task(repo, "good"), task(repo, "idle")]
     plan = R.build_plan(tasks, adapter="fake:m", model="m", suite_id="s", suite_version="1")
     made = []
+    scratches = []
 
     def cut(t):
         wt = tmp_path / f"wt-{len(made)}"
@@ -167,13 +175,50 @@ def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):
                         "commit", "-q", "--allow-empty-message", "-m", "salvage"], check=False)
         git(repo, "worktree", "remove", "--force", str(tree.path))
 
-    R.run_plan(plan, repo=repo, client=server, open_scratch=lambda run: None, start=start, cut=cut,
+    def open_scratch(run):
+        scratches.append((run["project_id"], run["api_key"]))
+        return run
+
+    R.run_plan(plan, repo=repo, client=server, open_scratch=open_scratch, start=start, cut=cut,
                limits=SimpleNamespace(child_wall_clock=60.0), reap=reap, repeats=3)
-    assert [t["id"] for t in server.opened["tasks"]] == [
-        "good", "idle", "good#r2", "idle#r2", "good#r3", "idle#r3"]
+    assert len(server.opens) == 3
+    assert all([t["id"] for t in body["tasks"]] == ["good", "idle"] for body in server.opens)
+    assert scratches == [("scratch", "scratch-key"), ("scratch-2", "scratch-key-2"),
+                         ("scratch-3", "scratch-key-3")]
+    assert server.posted["run_id"] == "bnr_1"
+    assert server.posted["run_ids"] == ["bnr_1", "bnr_2", "bnr_3"]
     got = [(o["task_id"], o["run"], o["outcome"]) for o in server.posted["outcomes"]]
     assert got == [(t, r, "check_green" if t == "good" else "no_branch")
                    for r in (1, 2, 3) for t in ("good", "idle")]
+
+
+def test_repeats_put_each_repeat_in_a_different_scratch_project(repo, tmp_path):
+    """A later repeat must not share the first run's scratch project or key."""
+    server = FakeServer(["t1"])
+    seen = []
+
+    def start(tree, code, t, scratch):
+        seen.append((scratch["project_id"], scratch["api_key"], code))
+        solve(tree, t)
+        return SimpleNamespace(running=False)
+
+    plan = R.build_plan([task(repo)], adapter="fake:m", model="m", suite_id="s", suite_version="1")
+    made = []
+
+    def cut(t):
+        wt = tmp_path / f"wt-{len(made)}"
+        git(repo, "worktree", "add", "-q", "-b", f"b-{len(made)}", str(wt), t.base_sha)
+        made.append(wt)
+        return SimpleNamespace(path=wt, branch=f"b-{len(made) - 1}", repo=repo, base=t.base_sha)
+
+    def reap(tree):
+        git(repo, "worktree", "remove", "--force", str(tree.path))
+
+    R.run_plan(plan, repo=repo, client=server, open_scratch=lambda run: run, start=start, cut=cut,
+               limits=SimpleNamespace(child_wall_clock=60.0), reap=reap, repeats=3)
+    assert [p for p, _, _ in seen] == ["scratch", "scratch-2", "scratch-3"]
+    assert [k for _, k, _ in seen] == ["scratch-key", "scratch-key-2", "scratch-key-3"]
+    assert len({k for _, k, _ in seen}) == 3
 
 
 def test_a_wrong_solution_is_check_red(repo, tmp_path):

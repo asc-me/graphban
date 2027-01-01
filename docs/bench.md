@@ -220,12 +220,17 @@ for `--quick`. The record keeps every run's outcome. A cell shows its passes, it
 number of tasks whose runs disagree (mixed): `7 passes of 9 runs, 1 mixed`. The rate is passes
 over runs. A result stored before repeats has one run for each task and reads as it did.
 
+Each repeat opens its own bench run, with its own scratch project and key. A later repeat
+cannot read an earlier repeat's tickets. The results are still posted as one record, and
+that post revokes every repeat's key.
+
 ## The sample floor
 
 A cell scored on fewer than **5** tasks is not shown as a percentage. It is shown as "not
 enough data". The floor counts tasks, not runs: three runs of two tasks is still not enough
-data. At that size a single task changes the figure by 20 points or more. The template
-suite is built so that each leaf it claims has at least 5 tasks. `gbfleet bench validate`
+data, including F1 and F2 on review tasks. At that size a single task changes the figure by
+20 points or more. The template suite is built so that each leaf it claims has at least 5
+tasks. `gbfleet bench validate`
 refuses a template that claims a leaf with fewer.
 
 `gbfleet bench run --quick` runs only a fixed quick sample: the tasks the suite marks quick. A

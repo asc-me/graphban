@@ -880,8 +880,8 @@ with `expected_version` (read from the server, or `--expected-version N`). On a 
 suite's current version and exits 1.
 
 `gbfleet bench run --suite template|repo|all --adapter vendor[:model] --server URL --project P
-[--dry-run]` runs one baseline. It opens a bench run on the server (a scratch project and one bound
-seat per task), then for each build task cuts a worktree at `base_sha` with the check's test files
+[--dry-run] [--repeats N]` runs one baseline. Each repeat opens its own bench run on the server (a
+scratch project and one bound seat per task), then for each build task cuts a worktree at `base_sha` with the check's test files
 held out (added files absent, modified files at their base version), spawns the child through the
 ordinary supervisor path (`start_one`: registration window, `--child-wall-clock`, reap and
 salvage), and on exit restores the held-out files and runs the check. Outcomes are

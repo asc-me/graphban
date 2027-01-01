@@ -137,3 +137,19 @@ def test_one_timed_out_run_counts_as_a_failed_run():
 def test_a_record_of_one_run_per_task_scores_as_before():
     s = score_run([b(1, "check_green"), b(2, "check_red")])
     assert (s.n, s.runs, s.green, s.mixed, s.score) == (2, 2, 1, 0, 0.5)
+
+
+def rr(i, outcome, expect, run):
+    return TaskOutcome(f"r{i}", "review", ("F1", "F2"), outcome, expect=expect, run=run)
+
+
+def test_three_runs_of_two_review_tasks_is_not_enough_data_for_f1_and_f2():
+    outs = [rr(i, outcome, "bounce", run)
+            for i in (1, 2)
+            for run, outcome in ((1, "bounce"), (2, "sign_off"), (3, "bounce"))]
+    s = score_run(outs)
+    cells = {c.key: c for c in s.cells}
+    assert (cells["F1"].n, cells["F1"].below_floor, cells["F1"].mixed) == (2, True, 2)
+    assert (cells["F2"].n, cells["F2"].below_floor, cells["F2"].mixed) == (2, True, 2)
+    assert (s.f1_n, s.f2_n) == (2, 2)
+    assert cells["F2"].runs == 6

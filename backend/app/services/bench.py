@@ -442,22 +442,41 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
     if not isinstance(quick, bool):
         raise AttemptRefused("quick must be true or false", status=422)
     run_id = body.get("run_id")
+    raw_ids = body.get("run_ids")
+    run_ids: list[str] = []
+    if raw_ids is not None:
+        if (not isinstance(raw_ids, list) or not raw_ids
+                or not all(isinstance(i, str) and i for i in raw_ids)):
+            raise AttemptRefused("run_ids must be a non-empty list of ids", status=422)
+        run_ids = list(dict.fromkeys(raw_ids))
     if run_id is not None:
-        run = db.get(BenchRun, run_id)
+        if not isinstance(run_id, str) or not run_id:
+            raise AttemptRefused("run_id must be a non-empty string", status=422)
+        if run_id not in run_ids:
+            run_ids.insert(0, run_id)
+    elif run_ids:
+        run_id = run_ids[0]
+    runs = []
+    for rid in run_ids:
+        run = db.get(BenchRun, rid)
         if run is None or run.source_project_id != project_id:
             raise AttemptRefused("run not found", status=404)
-    if run_id is not None:
+        runs.append(run)
+    scratch_keys = []
+    if runs:
         from app.models import ApiKey
-        scratch_keys = list(db.scalars(select(ApiKey).where(
-            ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
         from app.security.apikey import mark_revoked
 
-        for k in scratch_keys:
-            # The run posted its baseline; no person pressed Revoke (GRPH-2780).
-            mark_revoked(k, "bench_ending")
-        # A run posts once. Completeness is the baseline row later posts join, not
-        # this post's outcome count (GRPH-2656).
-        _archive_scratch(db, run)
+        for run in runs:
+            keys = list(db.scalars(select(ApiKey).where(
+                ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
+            for k in keys:
+                # The run posted its baseline; no person pressed Revoke (GRPH-2780).
+                mark_revoked(k, "bench_ending")
+            scratch_keys.extend(keys)
+            # A run posts once. Completeness is the baseline row later posts join, not
+            # this post's outcome count (GRPH-2656).
+            _archive_scratch(db, run)
     if planned is not None:
         # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
         # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.
@@ -483,7 +502,7 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             open_row.adapter = adapter
             open_row.gbfleet_version = gbfleet_version or open_row.gbfleet_version
             db.flush()
-            if run_id is not None:
+            if runs:
                 # GRPH-2632 (P134 owner decision 7): the revoked scratch credentials take
                 # their outstanding GitHub tokens with them. After the flush, so the
                 # revocation's commit publishes the whole post, not the revocation alone.
@@ -502,7 +521,7 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         wall_seconds=float(sum(walls)) if walls else None, **ident)
     db.add(row)
     db.flush()
-    if run_id is not None:
+    if runs:
         # GRPH-2632: as on the join path above — the post and the token revocation commit
         # together, so a failed post never leaves a revoked key behind.
         from app.services import drains as drains_svc
