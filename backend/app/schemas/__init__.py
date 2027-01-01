@@ -1329,6 +1329,9 @@ class ApiKeyOut(ORMModel):
     # End wave sweeping one of them is invisible until it happens.
     fleet_wave: str | None = None
     origin: str | None = None
+    # Set on a key bound to one review seat and one item (GRPH-3087). The key list
+    # groups these together so they do not hide a person's own keys (GRPH-3503).
+    review_seat_id: str | None = None
     # The PRD this key is limited to (GRPH-1973). Null = unlimited.
     prd_id: str | None = None
     session_id: str | None = None

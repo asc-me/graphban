@@ -1809,6 +1809,8 @@ export interface ApiKey {
   revoked: boolean;
   /** Set when Fleet minted this for a wave. Null/absent = hand-minted, never swept. */
   fleet_wave?: string | null;
+  /** Bound to one review seat and one item. The key list groups these together. */
+  review_seat_id?: string | null;
   /** Which surface minted it. Null/absent = unknown (an older gban), NOT `web`. */
   origin?: ApiKeyOrigin | null;
   /** Who owns it (GRPH-2720). Null = minted before owners. */

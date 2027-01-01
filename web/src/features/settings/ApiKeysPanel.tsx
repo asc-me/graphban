@@ -838,9 +838,14 @@ function ownerOf(k: ApiKey): { kind: OwnerKind; id: string } {
 /** Group keys by owner (GRPH-2724): each session (newest sign-in first), then the person,
  *  then the org, then keys with no recorded owner. Revoked and expired keys land in `dead`,
  *  collapsed under their owner and never counted as live. */
+export function isReviewKey(k: Pick<ApiKey, "review_seat_id">): boolean {
+  return Boolean(k.review_seat_id);
+}
+
 export function groupKeysByOwner(rows: readonly ApiKey[], sessions: readonly Session[] | null): OwnerGroup[] {
   const byId = new Map<string, OwnerGroup>();
   for (const k of rows) {
+    if (isReviewKey(k)) continue;
     const o = ownerOf(k);
     const mapKey = `${o.kind}:${o.id}`;
     let g = byId.get(mapKey);
@@ -1098,6 +1103,8 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignO
   // "no sessions", and it must not hide the keys themselves.
   const sessions = sessionsQ.isSuccess ? sessionsQ.data : null;
   // A live key minted before owners (GRPH-2722) is listed once, under "No owner", not in an owner group.
+  const reviewKeys = rows.filter((k) => isReviewKey(k) && !isUnownedLive(k))
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
   const groups = groupKeysByOwner(rows.filter((k) => !isUnownedLive(k)), sessions);
   const unowned = rows.filter(isUnownedLive)
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
@@ -1126,7 +1133,23 @@ function KeysTab({ rows, loading, error, onRetry, projectName, onAction, onSignO
           Keys are still grouped by their recorded owner.
         </p>
       )}
-      {groups.length === 0 && unowned.length === 0 && (
+      {reviewKeys.length > 0 && (
+        <section className="mb-5" aria-label="Review keys">
+          <div className="mb-1 flex items-center gap-2">
+            <h3 className="text-lead font-semibold text-fg">Review keys</h3>
+            <span className="font-mono text-[10px] text-faint" aria-label="Review keys count">{reviewKeys.length}</span>
+          </div>
+          <p className="mb-2.5 max-w-[74ch] text-[11.5px] leading-relaxed text-muted">
+            Short-lived keys a drain or the Fleet page minted for one review. They end with the review and are grouped here so they do not hide a person’s own keys.
+          </p>
+          <div className="space-y-2">
+            {reviewKeys.map((k) => (
+              <KeyRow key={k.id} k={k} projectName={projectName} onAction={(t) => onAction(k, t)} />
+            ))}
+          </div>
+        </section>
+      )}
+      {groups.length === 0 && unowned.length === 0 && reviewKeys.length === 0 && (
         <div className="rounded-[11px] border border-dashed border-line-2 p-3" data-testid="keys-empty">
           <span className="mr-2 font-mono text-[10px] uppercase tracking-wide text-faint">None</span>
           <span className="text-[12px] text-muted">
