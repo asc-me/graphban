@@ -158,6 +158,7 @@ beforeEach(() => {
   m.arbiter.mockResolvedValue(arbiterState({ can_change: false }));
 });
 
+const openSettings = async () => { await userEvent.click(await screen.findByRole("button", { name: /Arbiter settings/ })); };
 const arbiterState = (over: Record<string, unknown> = {}) => ({
   project_id: "prj_core", on: false, can_change: true, max_tries: 2, wanted: [], ...over,
 });
@@ -167,6 +168,7 @@ describe("Arbiter switch (GRPH-3110)", () => {
     m.arbiter.mockResolvedValue(arbiterState({ mode: "follow" }));
     m.setArbiterMode.mockResolvedValue(arbiterState({ on: true, mode: "on" }));
     renderTriage();
+    await openSettings();
     const group = await screen.findByRole("group", { name: /Arbiter recommends answers/ });
     expect(within(group).getByTestId("arbiter-now")).toHaveTextContent("off");
     expect(within(group).getByRole("button", { name: "Follow server" })).toHaveAttribute("aria-pressed", "true");
@@ -181,6 +183,7 @@ describe("Arbiter switch (GRPH-3110)", () => {
     renderTriage();
     await screen.findByText("Crash on empty project", { selector: "span" });
     await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
+    await openSettings();
     expect(screen.queryByTestId("arbiter-switch")).toBeNull();
   });
 
@@ -188,6 +191,7 @@ describe("Arbiter switch (GRPH-3110)", () => {
     m.arbiter.mockResolvedValue(arbiterState());
     m.setArbiterMode.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
     renderTriage();
+    await openSettings();
     const group = await screen.findByRole("group", { name: /Arbiter recommends answers/ });
     await userEvent.click(within(group).getByRole("button", { name: "On" }));
     expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
@@ -207,6 +211,7 @@ describe("Look up industry standards switch (GRPH-3200)", () => {
     m.arbiter.mockResolvedValue(arbiterState());
     m.setArbiterStandards.mockResolvedValue(arbiterState({ standards: true }));
     renderTriage();
+    await openSettings();
     const sw = await screen.findByRole("switch", { name: "Look up industry standards" });
     expect(sw).toHaveAttribute("aria-checked", "false");
     expect(sw).toHaveTextContent("Look up industry standards: off");
@@ -220,11 +225,13 @@ describe("Look up industry standards switch (GRPH-3200)", () => {
     m.arbiter.mockResolvedValue(arbiterState({ can_change: false, standards: true }));
     const view = renderTriage();
     await waitFor(() => expect(m.arbiter).toHaveBeenCalled());
+    await openSettings();
     expect(screen.queryByTestId("arbiter-standards-switch")).toBeNull();
     view.unmount();
     m.arbiter.mockResolvedValue(arbiterState());
     m.setArbiterStandards.mockRejectedValue(new Error("turning the arbiter on or off requires the project owner or an admin"));
     renderTriage();
+    await openSettings();
     await userEvent.click(await screen.findByRole("switch", { name: "Look up industry standards" }));
     expect(await screen.findByText(/requires the project owner or an admin/)).toBeInTheDocument();
   });
@@ -248,6 +255,7 @@ describe("Agreement numbers (GRPH-3112)", () => {
       ],
     });
     renderTriage();
+    await openSettings();
     const toggle = await screen.findByRole("button", { name: /Agreement numbers/ });
     expect(m.rulingsSummary).not.toHaveBeenCalled();
     await userEvent.click(toggle);
@@ -293,7 +301,6 @@ describe("Triage inbox", () => {
     expect(await screen.findByText("Crash on empty project", { selector: "span" })).toBeInTheDocument();
     expect(selected()).toHaveTextContent("Crash on empty project");
     expect(screen.queryByText("Decider falls back silently", { selector: "[role=option] span" })).not.toBeInTheDocument();
-    expect(screen.getByText("3", { selector: "span.text-fg" })).toBeInTheDocument();
     expect(screen.getByRole("tab", { name: /Needs you\s*3/ })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByRole("tab", { name: /Waiting on other work\s*1/ })).toBeInTheDocument();
     expect(queueOptions()).toHaveLength(3);
@@ -1011,11 +1018,11 @@ describe("Triage: every question can be answered (GRPH-1572)", () => {
       await openAll(); // the Checking row is Waiting on other work, not Needs you
       await waitFor(() => expect(queueOptions()).toHaveLength(3));
       const [a, b, c] = queueOptions();
-      expect(a.querySelector(".text-st-review")).toHaveTextContent("Response Needed");
-      expect(a.querySelector('[data-testid="row-edge"]')).toHaveClass("bg-st-review");
-      expect(b.querySelector(".text-muted")).toHaveTextContent("Checking context");
+      expect(a.querySelector("[data-testid=row-meta] .text-st-review")).toHaveTextContent("Response Needed");
+      expect(a.querySelector('[data-testid="row-edge"]')).toBeNull();
+      expect(b.querySelector("[data-testid=row-meta] .text-muted")).toHaveTextContent("Checking context");
       expect(b.querySelector('[data-testid="row-edge"]')).toBeNull();
-      expect(c.querySelector('[data-testid="row-edge"]')).toHaveClass("bg-st-blocked");
+      expect(c.querySelector('[data-testid="row-edge"]')).toBeNull();
       expect(c).toHaveTextContent("nobody alerted");
     });
 
@@ -1387,6 +1394,7 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     m.rulingsSummary.mockResolvedValue(summary);
     renderTriage();
     const user = userEvent.setup();
+    await openSettings();
     await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
     await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
     await user.click(await screen.findByRole("button", { name: /Accept recommendation/ }));
@@ -1409,6 +1417,7 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     renderTriage();
     await screen.findByText("Crash on empty project", { selector: "[role=option] span" });
     const user = userEvent.setup();
+    await openSettings();
     await user.click(await screen.findByRole("button", { name: /Agreement numbers/ }));
     await waitFor(() => expect(m.rulingsSummary).toHaveBeenCalledTimes(1));
     await user.keyboard("2"); // the blocker is Waiting on other work
@@ -1585,7 +1594,7 @@ describe("Triage: the approved design's list (GRPH-3344)", () => {
     m.projectTriage.mockResolvedValue(feed([question, bug, blocker]));
     renderTriage();
     await waitFor(() => expect(queueOptions()).toHaveLength(2));
-    expect(screen.getByText("2", { selector: "span.text-fg" })).toBeInTheDocument();
+    expect(screen.queryByText(/processed this session/)).toBeNull(); // the waiting number is the tab's
     expect(screen.getByRole("tab", { name: /Needs you\s*2/ })).toBeInTheDocument();
   });
 
@@ -1618,7 +1627,10 @@ describe("Triage: the approved design's list (GRPH-3344)", () => {
     expect(queueOptions()).toHaveLength(0); // both rows are hours old, not days
     await user.click(within(screen.getByTestId("filtered-empty")).getByRole("button", { name: "Clear filters" }));
 
-    await user.click(screen.getByLabelText("Has a recommendation"));
+    const rec = screen.getByRole("button", { name: "Has a recommendation" });
+    expect(rec).toHaveAttribute("aria-pressed", "false");
+    await user.click(rec);
+    expect(rec).toHaveAttribute("aria-pressed", "true");
     expect(queueOptions()).toHaveLength(1);
     expect(queueOptions()[0]).toHaveTextContent("Which store?");
     await user.click(screen.getByRole("button", { name: "Clear filters" }));
@@ -1688,7 +1700,7 @@ describe("Triage: the approved design's detail (GRPH-3343)", () => {
     const rule = screen.getByTestId("triage-rule");
     expect(follows(moves, screen.getByTestId("recommendation"))).toBe(true);
     expect(follows(screen.getByTestId("recommendation"), screen.getByTestId("answer-options"))).toBe(true);
-    expect(follows(rule, screen.getByRole("button", { name: /Escalate/ }))).toBe(true);
+    expect(follows(rule, screen.getByRole("button", { name: /Send to the project owners/ }))).toBe(true);
     expect(follows(rule, screen.getByRole("button", { name: /Snooze/ }))).toBe(true);
   });
 
