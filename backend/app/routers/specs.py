@@ -401,6 +401,15 @@ def set_security_finding_state(slug: str, finding_id: str, body: FindingStateIn,
         raise HTTPException(403, str(e)) from e
 
 
+@router.get("/reviews/waiting")
+def reviews_waiting(project_id: str, db: Session = Depends(get_db),
+                    who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The specs waiting for a security review (GRPH-3468): required, and not reviewed on
+    their newest version. Read by `gban fleet until --on spec-review`."""
+    _require_access(db, who, project_id, write=False)
+    return _call(reviews_svc.waiting, db, project_id=project_id)
+
+
 @router.get("/{slug}/security-review")
 def get_security_review(slug: str, project_id: str, db: Session = Depends(get_db),
                         user: User = Depends(get_current_user)):

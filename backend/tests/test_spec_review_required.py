@@ -81,3 +81,19 @@ def test_service_refuses_off_without_reason():
                                     actor="user:1")
     finally:
         s.close()
+
+
+def test_waiting_lists_required_specs_with_no_review_on_their_newest_version(client, auth, pid):
+    """GRPH-3468: `GET /api/specs/reviews/waiting` is what `--on spec-review` reads."""
+    _idea(client, auth, pid, "waiting-sign-in",
+          f"# Sign in\n\nA person signs in with a password. {FILLER}\n")
+    _idea(client, auth, pid, "waiting-layout", f"# Report\n\n{FILLER}\n")
+    res = client.get("/api/specs/reviews/waiting", headers=auth, params={"project_id": pid})
+    assert res.status_code == 200, res.text
+    slugs = [r["slug"] for r in res.json()["wanted"]]
+    assert "waiting-sign-in" in slugs and "waiting-layout" not in slugs
+    rec = client.post("/api/specs/waiting-sign-in/security-review", headers=auth, json={
+        "project_id": pid, "commit": "abc123", "sound": ["hashing"], "not_checked": ["rate limits"]})
+    assert rec.status_code == 200, rec.text
+    res = client.get("/api/specs/reviews/waiting", headers=auth, params={"project_id": pid})
+    assert "waiting-sign-in" not in [r["slug"] for r in res.json()["wanted"]]
