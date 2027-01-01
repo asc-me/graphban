@@ -3,13 +3,14 @@ import { createRoot } from "react-dom/client";
 import { MemoryRouter } from "react-router-dom";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { TriageView } from "@/features/triage/TriageView";
+import type { TriageAnsweredRow } from "@/lib/types";
 import "@/index.css";
 
 /**
  * GRPH-3343: the real Triage detail pane with the app's CSS and a stubbed `/api`, so
  * `e2e/triage-detail-layout.play.ts` can measure the approved design's section order and
  * phone-width layout in a real browser (jsdom has no layout). Serves a question with an
- * arbiter recommendation, a blocked ticket and a bug — the kinds the detail must draw.
+ * arbiter recommendation, a blocked ticket, a bug and an answered question.
  */
 const PROJECT = {
   id: "p1", name: "Core Platform", tag: "CP", accent: "#c6f24e", visibility: "private", description: "",
@@ -60,7 +61,15 @@ const BUG = {
   issue: "Exporting a 120-row board gives a CSV with 119 rows.", work: "not_filed", prd: null,
   affects: [], holds_up: [], outpost: "No agent has worked on this", agent: null,
 };
-const ROWS = [QUESTION, BUG, BLOCKED];
+const ANSWERED: TriageAnsweredRow = {
+  id: "CP-W2", kind: "answered", title: "Which cache should we use?", age_seconds: 120, paths: [],
+  question: "Which cache should we use?", answer: "Redis",
+  by: { agent: "core-A1", user: null }, source: { kind: "session", ref: null },
+  quote: "Use Redis", answered_by: "answered from session by core-A1",
+  drain: { status: "not_live", prd: null, message: "No drain is running.", command: "gban fleet until" },
+  view: "receipt", rank_reason: "answered", next_step: "Answered",
+};
+const ROWS = [QUESTION, BUG, BLOCKED, ANSWERED];
 function answer(method: string, path: string): unknown {
   if (path === "/api/projects/p1/line") return LINE;
   if (path === "/api/projects/p1/arbiter") {
@@ -72,7 +81,7 @@ function answer(method: string, path: string): unknown {
   if (path === "/api/projects/p1/triage") {
     return {
       rows: ROWS,
-      counts: { needs_you: 2, waiting: 1, no_reason: 0, all: 3 },
+      counts: { needs_you: 2, waiting: 1, no_reason: 0, all: ROWS.length },
       failed_sources: [],
     };
   }

@@ -112,6 +112,13 @@ for (const activation of ["r", "click"] as const) {
 
 test("at 390px no button text is cut off and the page does not scroll sideways", async ({ page }) => {
   await open(page, 390);
+  // Follow server lives inside Arbiter settings, which starts closed.
+  const settings = page.getByRole("button", { name: /Arbiter settings/ });
+  await expect(settings).toHaveAttribute("aria-expanded", "false");
+  await expect(page.getByRole("button", { name: "Follow server" })).toHaveCount(0);
+
+  await settings.click();
+  await expect(settings).toHaveAttribute("aria-expanded", "true");
   const follow = page.getByRole("button", { name: "Follow server" });
   const standards = page.getByRole("switch", { name: "Look up industry standards" });
   await expect(follow).toBeVisible();
@@ -140,8 +147,92 @@ test("at 390px no button text is cut off and the page does not scroll sideways",
     () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
   );
   expect(overflowPx).toBeLessThanOrEqual(0);
+
+  // The list grows with its rows on a phone. A row cut by the list's own box is "cut off".
+  const sliced = await page.evaluate(() => {
+    const list = document.querySelector("[role=listbox]");
+    if (!list) return ["missing list"];
+    const column = list.parentElement;
+    const detail = column?.nextElementSibling;
+    const bad: string[] = [];
+    if (!column || !detail) return ["missing panes"];
+    const col = column.getBoundingClientRect();
+    const det = detail.getBoundingClientRect();
+    if (det.top < col.bottom - 1) bad.push("panes are not stacked");
+    const lb = list.getBoundingClientRect();
+    for (const el of list.querySelectorAll("[role=option]")) {
+      const box = el.getBoundingClientRect();
+      if (box.height < 1) continue;
+      if (box.top < lb.top - 1 || box.bottom > lb.bottom + 1) {
+        bad.push((el.textContent || "").replace(/\s+/g, " ").trim().slice(0, 48));
+      }
+    }
+    return bad;
+  });
+  expect(sliced).toEqual([]);
   await shot(page, "triage-390");
 });
+
+test("at 1380px the first row, the list, the detail and the divider meet the measure", async ({ page }) => {
+  await open(page, 1380);
+  const measure = await page.evaluate(() => {
+    const row = document.querySelector("[role=option]");
+    const list = document.querySelector("[role=listbox]");
+    const column = list?.parentElement;
+    const panel = column?.parentElement;
+    const detail = document.querySelector('[class*="max-w-[780px]"]');
+    const header = document.querySelector("[data-testid=place-header]");
+    const title = header?.querySelector("h1");
+    const tabs = header?.querySelector("[role=tablist]");
+    if (!row || !list || !column || !panel || !detail || !title || !tabs) {
+      throw new Error("Missing triage layout");
+    }
+    const panelBox = panel.getBoundingClientRect();
+    const colBox = column.getBoundingClientRect();
+    const borderBottom = parseFloat(getComputedStyle(panel).borderBottomWidth) || 0;
+    return {
+      rowY: row.getBoundingClientRect().y,
+      listWidth: colBox.width,
+      detailWidth: Math.max(detail.getBoundingClientRect().width, detail.scrollWidth),
+      dividerGap: panelBox.bottom - borderBottom - colBox.bottom,
+      headerSpread: Math.abs(title.getBoundingClientRect().top - tabs.getBoundingClientRect().top),
+    };
+  });
+  console.log(`[1380] row y=${measure.rowY} list=${measure.listWidth} detail=${measure.detailWidth} dividerGap=${measure.dividerGap} headerSpread=${measure.headerSpread}`);
+  expect(measure.rowY).toBeLessThanOrEqual(190);
+  expect(measure.listWidth).toBeGreaterThanOrEqual(360);
+  expect(measure.detailWidth).toBeLessThanOrEqual(780);
+  expect(measure.dividerGap).toBeLessThanOrEqual(1);
+  expect(measure.headerSpread).toBeLessThanOrEqual(8);
+  await shot(page, "triage-1380");
+});
+
+for (const width of [390, 1380]) {
+  test(`answered question at ${width}px: drain text is at least 11px`, async ({ page }) => {
+    await open(page, width);
+    await page.getByRole("tab", { name: /^All/ }).click();
+    await selectRow(page, "Which cache should we use?");
+    const drain = page.getByTestId("drain-block");
+    await expect(drain.getByTestId("drain-tag")).toHaveText("PROJECT-WIDE · NO PRD");
+    await expect(drain.locator("code")).toHaveText("$ gban fleet until");
+
+    const undersized = await drain.evaluate((block) => {
+      const text = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+      const bad: string[] = [];
+      while (text.nextNode()) {
+        const node = text.currentNode;
+        const label = node.textContent?.trim();
+        if (!label || !node.parentElement) continue;
+        const size = getComputedStyle(node.parentElement).fontSize;
+        if (parseFloat(size) < 11) bad.push(`${label} (${size})`);
+      }
+      return bad;
+    });
+    expect(undersized).toEqual([]);
+    expect(await overflow(page)).toEqual({ page: 0, detail: 0 });
+    await shot(page, `answered-${width}`);
+  });
+}
 
 test("bug detail at phone width: no sideways scroll and sections in order", async ({ page }) => {
   await open(page, 375);
