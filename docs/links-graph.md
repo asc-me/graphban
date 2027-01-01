@@ -70,3 +70,13 @@ open and edit actions, and `back_fixes_only` true so the linked side still opens
 A new link stores `back_fixes_only` false. Changing a stored list (`link_actions.write_lists`)
 clears that limit. `project_links.as_dict` and `list_touching` return both lists and the flag.
 `security/authz.py` enforces them for every call across a link, one path for both directions (GRPH-3665).
+
+## Contract negotiation (GRPH-3668)
+
+A project link can carry one open contract negotiation: clauses and turns stored in
+`contract_negotiations`, `contract_negotiation_clauses` and `contract_negotiation_turns`
+(see `data-model.md`). `services/negotiations.py:take_turn` accepts a turn only from the side
+whose turn it is (`from` or `to`), needs an answer to every clause waiting for that side, and
+locks the negotiation row so two turns sent together store one. A clause is agreed when both
+sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
+Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
