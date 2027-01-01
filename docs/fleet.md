@@ -344,6 +344,54 @@ record that cannot be read at start exits
 The JSON summary carries `drain`, `scopes` (the last good read: `scope`, `kind`, `priority`,
 `max_seats`), `drain_reads` and `drain_spend` (see Spend above).
 
+### Grouped full-run trial (GRPH-3612)
+
+The trial is off until a person turns it on for one drain with `GB_GROUP_TRIAL=1` (also
+`true`, `on`, `yes`). Each `--prd`, `--line` and `--drain` cycle may then try one group of
+signed-off open pull requests: dispatch `.github/workflows/group-trial.yml` with the base
+sha and the member heads. That workflow merges them on the runner and calls `ci.yml`, so
+the same suites run as on a pull request, with no attestation step. Nothing in the trial
+runs a test suite on the drain host. The trial never merges, approves, or records
+`suite_green`. A required job waiting for a runner, an unread queued-job or idle-runner
+count, a group already tested at this base and these heads, or the trial left off, skips
+it. If required work starts waiting while a trial run is in flight, the drain cancels that
+run and records it. A fault or a hang in the trial is logged and the drain continues.
+
+One trial run costs the same runner time as one full CI run of this repository: the
+backend SQLite and Postgres shards, the frontend, fleet, CLI, and Windows jobs. A failing
+group pays that again for each split member it isolates, up to the trial's run budget.
+The drain waits up to 90 minutes for that run, which covers a normal full CI of 51 to 57
+minutes plus queueing. After the run completes it reads the jobs once: queue time is
+each job's `started_at` minus `created_at` (mean and maximum), and runner minutes are
+the sum of job durations. A run's own `startedAt` equals its `createdAt`, so those
+fields are not used.
+Spare runners only: the drain counts queued jobs (including jobs still queued inside an
+in-progress run, and excluding the trial's own run while it is in flight) and idle online
+runners labelled `graphban-ci`. It starts a trial only when at least 12 such runners are
+idle, and starts nothing when either count cannot be read. A group that is cancelled,
+timed out, or unread is tried at most twice for the same base and heads, then reported as
+given up.
+GitHub calls: the queue and runner reads happen only after a group is ready to start. One
+spare-runner read is up to 2 run lists, 16 job lists, and 2 runner lists. While a trial
+runs, the drain views that run once a minute and re-reads the queue every two minutes.
+
+The signed-off read is `search_items` with `fields=full`. That row has no `pr` and no
+`head_commit`: the pull request comes from the item's evidence, and the signed-off head
+is the commit of the newest `fleet.sign_off` attestation whose `independent_review`
+predicate passed. A later CI attestation is not that head. A push after sign-off, where
+`origin/<branch>` is no longer that commit, is left out.
+
+Results persist in the drain state directory as `group-trial.json` (or
+`<repo-key>.group-trial.json` under the default state root). The file holds `results`,
+`tested` (each base and head set already run), `attempts` and `given_up` (sets that did
+not finish), `ungrouped` (ready PRs that could not be
+grouped, with the reason), `dropped` (signed-off tasks in scope that were left out, with
+the reason per task), `truncated` (the signed-off read had more rows than one page),
+`main_moved`, `cycles`, and `report` (`group_sizes`, machine time, split time, failure
+rate, shared-file groups apart from the rest). When every signed-off task in scope is
+dropped, `dropped` is what shows why no group formed. Read that file after a run; a
+restart does not clear it.
+
 **A server restart is waited out (GRPH-3024).** A refused or dropped connection, a name that
 does not resolve, or an HTTP 502, 503 or 504 is read as a server that is restarting. A standing
 watcher (`until --on <event>`), and a `--drain`, `--line` or `--prd` run with no live child,

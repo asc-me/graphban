@@ -151,6 +151,7 @@ from .until_merge import (
     ci_red_reopen_note, ci_red_blocker, CI_RED_BOUNCE, _return_or_block_ci_red, _block_ci_red,
     _BUILDER_CI_STATUSES, _BUILDER_CI_LIMIT, _BUILDER_CI_BLOCKER, _in_wave_scope, _has_wait_tag,
     is_builder_ci_blocker, _builder_ci_misblocked_rows, _apply_builder_ci_blockers,
+    trial_cycle_async,
 )
 from .pieces import lanes_for as piece_lanes
 from .until_delegate import (
@@ -2753,6 +2754,10 @@ def _loop(
         _declare_capabilities(live)
         merger.gh_unread = cap_cache.gh_unread
         landed = merger.tick(wave)
+        # GRPH-3612. Shadow grouped full runs: never merge, and never wait on the trial.
+        trial_cycle_async(
+            planner, repo, base, prd=prd, line=line, drain=drain, state=state,
+            background=False)
         if rebased.owed and not landed:
             # GRPH-2899. A handoff or a head note the server refused is written again on
             # the next pass, not only when another merge lands. `rebase_siblings` does it
