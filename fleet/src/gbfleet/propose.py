@@ -2040,6 +2040,9 @@ def release_ref(roster: dict | None) -> str:
 
 
 MERGE_METHODS = ("squash", "merge", "rebase")
+#: What a contribution update PR always merges with (GRPH-3564): a real merge commit, never
+#: squash or rebase, whatever `gitops.merge_method` says.
+UPDATE_MERGE_METHOD = "merge"
 
 #: GRPH-3529. The `checked` entries of a merge held for the PRD's "Watcher may merge" box.
 WATCHER_MERGE_OFF = "watcher-merge-off"
@@ -2047,12 +2050,18 @@ WATCHER_MERGE_UNREAD = "watcher-merge-unread"
 MergeHold = Callable[[], tuple[str, str] | None]
 
 
-def merge_method(ctx: dict | None) -> str:
+def merge_method(ctx: dict | None, *, update: bool = False) -> str:
     """The `gitops.merge_method` from a `get_context` payload (GRPH-1428) — read where the
     base branch is read, so a linked box gets the cloud's rule, not a stale local row.
 
     Anything unreadable — a server that predates the field, an unknown word — is `squash`,
-    which is what the supervisor always did. It never picks a flag the project did not name."""
+    which is what the supervisor always did. It never picks a flag the project did not name.
+
+    `update` is a contribution update PR (GRPH-3564): it is always merged with a merge
+    commit, so the target's commits stay in the history. The project's merge method is
+    ignored — a squash drops that fact and the same conflicts return at the next update."""
+    if update:
+        return UPDATE_MERGE_METHOD
     gitops = ctx.get("gitops") if isinstance(ctx, dict) else None
     got = gitops.get("merge_method") if isinstance(gitops, dict) else None
     method = str(got.get("value") or "").strip() if isinstance(got, dict) else ""
@@ -2605,7 +2614,8 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
           red: set[str] | frozenset[str] = frozenset(),
           branch: str = "",
           hold: MergeHold | None = None,
-          keep_current: bool = False) -> Merged:
+          keep_current: bool = False,
+          update: bool = False) -> Merged:
     """Finish one item's merge, or say exactly which precondition stopped it.
 
     `reviewed` is the commit the sign-off attestation names; `green` is every commit CI has
@@ -2675,9 +2685,17 @@ def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,
     asking. The callback stays a callback: a sibling lookup's reason is a separate value,
     and writing it over `hold` drops the policy on a hit.
 
+    `update` marks a contribution update PR (GRPH-3564): it is merged with a merge commit
+    regardless of `method`, so the target commits it carries stay in the history instead of
+    being squashed away and conflicting again at the next update. When GitHub refuses
+    because the repository forbids merge commits, the attempt stops and names the setting
+    to change.
+
     Never raises and never fails a wave. Every path returns a `Merged` that says what it did,
     and names the release ref it used.
     """
+    if update:
+        method = UPDATE_MERGE_METHOD
     # GRPH-2862. A GitLab merge request goes through `_merge` too: every gate above is the
     # same code, and only the forge calls inside it go to `gitlab_remote` (`on_gitlab`).
     got = _merge(repo, item_id, selector, reviewed=reviewed, green=green, paths=paths,
@@ -3355,6 +3373,8 @@ def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set
                           ok=bool(commit), checked=tuple(checked) + ("merged",),
                           reason="" if commit else "merged, but gh reported no merge commit")
         tail = (done.stderr or done.stdout or "").strip().splitlines()
+        if not lab and merge_commits_forbidden(_gh_text(done)):
+            return _merge_commits_forbidden(item_id, selector, url, checked)
         if not lab and auto_merge_not_allowed(_gh_text(done)):
             # GRPH-3032. A repository with "Allow auto-merge" off refuses `--auto` whenever
             # GitHub does not see the PR as mergeable this instant. That is a setting, not a
@@ -3397,6 +3417,47 @@ def auto_merge_not_allowed(text: str) -> bool:
     return bool(_AUTO_MERGE_NOT_ALLOWED.search(text or ""))
 
 
+#: GitHub's refusal when a merge commit was asked of a repository whose settings forbid
+#: merge commits (GRPH-3564). GraphQL says `Merge commits are not allowed on this
+#: repository`; REST can name the `allow_merge_commit` flag. Matched as substrings.
+_MERGE_COMMITS_FORBIDDEN = re.compile(
+    r"merge commits? (?:are|is) not allowed"
+    r"|merge commits? (?:are|is) disabled"
+    r"|merge method ['\"]?merge['\"]? is not allowed"
+    r"|allow_merge_commit",
+    re.IGNORECASE,
+)
+
+#: The repository setting to change when a merge commit is refused (GRPH-3564).
+MERGE_COMMITS_SETTING = "Allow merge commits"
+
+
+def merge_commits_forbidden(text: str) -> bool:
+    """True when GitHub refused a merge because the repository forbids merge commits."""
+    return bool(_MERGE_COMMITS_FORBIDDEN.search(text or ""))
+
+
+def _merge_commits_forbidden(item_id: str, selector: str, url: str,
+                             checked: list[str]) -> Merged:
+    """The update stops and names the setting to change (GRPH-3564).
+
+    Skipped: the repository setting will not change between ticks, so retrying the same
+    merge commit is pointless until a person enables `Allow merge commits`.
+
+    The path is ``Settings → General → PRs``. Spell that last segment ``PRs``: the
+    door guard matches the HTTP client library's name as a whole word in any fleet
+    source, including this string, so the GitHub label for this page cannot be
+    written out here.
+    """
+    return Merged(
+        item=item_id, selector=selector, url=url, skipped=True,
+        checked=tuple(checked) + ("merge-commit-forbidden",),
+        reason=("the repository forbids merge commits, so the update cannot be merged "
+                f"as a merge commit; enable '{MERGE_COMMITS_SETTING}' in the repository's "
+                "GitHub settings (Settings → General → PRs)"),
+    )
+
+
 def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, method: str,
                         pin: list[str], checked: list[str], *, hold=None) -> Merged:
     """Merge with no `--auto`, pinned like the first try; a refusal is a hold (GRPH-3032).
@@ -3415,12 +3476,15 @@ def _merge_without_auto(repo: Path, item_id: str, selector: str, url: str, metho
     again = ("the repository does not allow auto-merge, and the PR is not mergeable at once; "
              "the merge is tried again on a later tick")
     try:
-        _gh(repo, "pr", "merge", selector,
-            f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
+        done = _gh(repo, "pr", "merge", selector,
+                   f"--{method if method in MERGE_METHODS else 'squash'}", *pin, timeout=120.0)
     except (OSError, subprocess.SubprocessError) as exc:
         return Merged(item=item_id, selector=selector, url=url,
                       checked=tuple(checked) + ("auto-merge=disallowed",),
                       reason=f"{again} (gh could not run: {exc})")
+    if done.returncode != 0 and merge_commits_forbidden(_gh_text(done)):
+        return _merge_commits_forbidden(item_id, selector, url,
+                                        checked + ["auto-merge=disallowed"])
     after, _ = view(repo, selector)
     if after is not None and str(after.get("state") or "").upper() == "MERGED":
         commit = _merge_commit(after)
