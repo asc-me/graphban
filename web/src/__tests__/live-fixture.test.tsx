@@ -7,6 +7,7 @@ import { LiveView } from "@/features/live/LiveView";
 import { LIVE_FIXTURE_ROOMS, liveFixtureFetch } from "@/features/live/liveFixture";
 import { roomTickets, ticketStatusState } from "@/features/live/liveUtils";
 import { ProjectProvider } from "@/features/ProjectContext";
+import type { AlertsFeed } from "@/lib/types";
 
 /** GRPH-3512 (PRD GRPH-P164 "Design reference"): the fixture fills the real Live page. */
 
@@ -45,6 +46,34 @@ describe("Live fixture (GRPH-3512)", () => {
     await waitFor(() =>
       expect(screen.getAllByTestId("live-alert").some((el) => el.getAttribute("data-project") === "web")).toBe(true),
     );
+  });
+
+  it("marks every room whose alert needs a person (GRPH-3639)", async () => {
+    const alerts = (await (await liveFixtureFetch("/api/me/alerts")).json()) as AlertsFeed;
+    const person = alerts.alerts.filter((a) => a.kind === "response_needed");
+    expect(person.length).toBeGreaterThan(0);
+    for (const a of person) {
+      expect(tickets.find((t) => t.id === a.ticket)?.questionState).toBe("response_needed");
+    }
+
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={["/live"]}>
+          <ProjectProvider>
+            <LiveView />
+          </ProjectProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    for (const [name, stage] of [["Core Platform", "spec"], ["Web Console", "build"], ["Operations", "build"]]) {
+      const room = await screen.findByRole("region", { name: `Room ${name}` });
+      expect(room).toHaveAttribute("data-needs-you", "1");
+      expect(room.className).toContain("border-st-needs_you");
+      expect(within(room).getByTestId("room-needs-you")).toHaveTextContent("1 needs you");
+      const cell = room.querySelector(`[data-testid="stage-cell"][data-stage="${stage}"]`);
+      expect(cell).toHaveTextContent("1 needs you");
+    }
+    expect(screen.getAllByTestId("project-chip-needs-you")).toHaveLength(3);
   });
 
   it("holds one ticket at each stage but Release", () => {
