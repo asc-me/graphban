@@ -416,14 +416,71 @@ describe("at phone width", () => {
     const text = screen.getByTestId("arbiter-state-text").parentElement!;
     expect(text).toHaveClass("min-w-0");
     expect(text.parentElement).toBe(screen.getByTestId("arbiter-state"));
-    // The server switch and its sentence, and the number buttons.
+    // The server switch and its sentence fold; the number buttons are one group.
     expect(screen.getByRole("switch", { name: /Use the arbiter/ }).parentElement).toHaveClass("flex", "flex-wrap");
-    expect(screen.getByRole("group", { name: "Questions at the same time" })).toHaveClass("flex", "flex-wrap");
-    // A machine's row, and a project's row.
-    expect(await screen.findByTestId("arbiter-machine")).toHaveClass("flex", "flex-wrap");
-    const projectLine = within(screen.getByTestId("arbiter-project")).getByText("Core").parentElement!;
-    expect(projectLine).toHaveClass("flex", "flex-wrap");
-    expect(within(projectLine).getByRole("button", { name: "Follow server" })).toBeInTheDocument();
+    // A machine's row and a project's row: one column on a phone, three from `md` up.
+    for (const row of [await screen.findByTestId("arbiter-machine"), screen.getByTestId("arbiter-project")]) {
+      expect(row).toHaveClass("grid", "grid-cols-1", "md:grid-cols-[11rem_minmax(0,1fr)_auto]");
+    }
+  });
+});
+
+describe("the design's layout (GRPH-3643)", () => {
+  it("each section is one card whose rows are divided by lines", async () => {
+    renderPanel();
+    await screen.findByTestId("arbiter-machine");
+    for (const id of ["server-setting", "machines", "projects", "agreement"]) {
+      expect(screen.getByTestId(`arbiter-${id}`)).toHaveClass("border", "divide-y", "bg-surface", "rounded-(--radius-card)");
+    }
+  });
+
+  it("the choices are joined groups and the chosen button reports aria-pressed", async () => {
+    renderPanel();
+    const numbers = await screen.findByRole("group", { name: "Questions at the same time" });
+    const modes = await screen.findByRole("group", { name: "Arbiter for Core" });
+    for (const group of [numbers, modes]) expect(group).toHaveClass("inline-flex", "divide-x", "border");
+    expect(within(numbers).getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(numbers).getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "false");
+    expect(within(modes).getByRole("button", { name: "Follow server" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(modes).getByRole("button", { name: "Off" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("Turn on and Make a key are the primary button; Cancel is not", async () => {
+    api.arbiterSetting.mockResolvedValue(setting({ on: false }));
+    api.arbiterStatus.mockResolvedValue(status({ state: "not_set_up", machines: [] }));
+    renderPanel();
+    expect(await screen.findByRole("button", { name: "Make a key" })).toHaveClass("bg-accent");
+    await userEvent.click(screen.getByRole("switch", { name: /Use the arbiter/ }));
+    expect(screen.getByRole("button", { name: "Turn on" })).toHaveClass("bg-accent");
+    expect(screen.getByRole("button", { name: "Cancel" })).not.toHaveClass("bg-accent");
+  });
+
+  it("the state title takes its state's color", async () => {
+    const cases: [object, object, string][] = [
+      [setting(), status(), "text-st-done"],
+      [setting(), status({ state: "not_set_up", machines: [] }), "text-st-review"],
+      [setting({ on: false }), status({ state: "not_set_up", machines: [] }), "text-fg"],
+    ];
+    for (const [s, st, color] of cases) {
+      api.arbiterSetting.mockResolvedValue(s);
+      api.arbiterStatus.mockResolvedValue(st);
+      const { unmount } = renderPanel();
+      expect(await screen.findByTestId("arbiter-state-title")).toHaveClass(color);
+      unmount();
+    }
+  });
+
+  it("Set up another machine opens the steps, and they close once a new machine checks in", async () => {
+    api.makeArbiterKey.mockResolvedValue({ id: "k2", plaintext: "gb_wk_SECRET" });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={qc}><MemoryRouter><ArbiterPanel /></MemoryRouter></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole("button", { name: "Set up another machine" }));
+    await userEvent.click(screen.getByRole("button", { name: "Make a key" }));
+    await screen.findByTestId("arbiter-waiting");
+    api.arbiterStatus.mockResolvedValue(status({ machines: [machine(), machine({ machine: "second" })] }));
+    await qc.invalidateQueries();
+    await waitFor(() => expect(screen.queryByTestId("arbiter-setup")).toBeNull());
+    expect(screen.getByRole("button", { name: "Set up another machine" })).toBeInTheDocument();
   });
 });
 
