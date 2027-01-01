@@ -241,6 +241,7 @@ def test_claim_next_raw_update_reaches_the_recorder(client, key, db):
 STATUS_WRITERS = {
     "app/mcp_server.py": "flush",
     "app/services/assistant_approval.py": "flush",
+    "app/services/bench.py": "writes BenchRequest.status; does not write Item.status",
     "app/services/ci_pull.py": "flush",
     "app/services/delegation.py": "flush",
     "app/services/design_sets.py": "flush",

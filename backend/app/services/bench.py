@@ -1352,9 +1352,7 @@ def sendback_pairs(db: Session, project_id: str, *, limit: int = PAIRS_LIMIT_DEF
     the same done ticket, newest send-back first. Read from `harness_review_checks`: a bounce
     no reviewer made (red CI, a conflict, a delivery fault) has no row there, so is no pair.
     A sign-off at the same commit is no fix, so it is not a pair."""
-    import app.models as models  # not `Item` by name: the flow-stage scan watches importers
-
-    HarnessReviewCheck, Item = models.HarnessReviewCheck, models.Item
+    from app.models import HarnessReviewCheck, Item
     from app.services import fleet as fleet_svc
 
     limit = max(1, min(int(limit), PAIRS_LIMIT_MAX))
