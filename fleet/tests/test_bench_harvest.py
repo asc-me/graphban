@@ -447,6 +447,7 @@ def _sendback_repo(tmp_path):
     r.mkdir()
     git(r, "init", "-q", "-b", "main")
     base = _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
     bad = _commit(r, {"mod.py": "def ok():\n    return False\n"}, "add mod GRPH-1")
     fixed = _commit(r, {"mod.py": "def ok():\n    return True\n",
                         "tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"},
@@ -467,7 +468,12 @@ def test_sendback_pair_kept_only_when_red_then_green_and_dropped_with_reason(tmp
     ]
     tasks, dropped = R.harvest_sendbacks(r, pairs, commands=CMDS)
     assert [(t["expect"], t["ref"]) for t in tasks] == [("bounce", bad), ("sign_off", fixed)]
-    assert all(t["kind"] == "review" and t["base_sha"] == bad for t in tasks)
+    assert all(t["kind"] == "review" and t["base_sha"] == base for t in tasks)
+    for t in tasks:  # the whole change is in the diff, and nothing gives the answer away
+        assert git(r, "diff", "--name-only", t["base_sha"], t["ref"]).strip()
+        assert "fix mod" not in t["title"] + t["description"]
+        assert "sentback" not in t["id"] and "signedoff" not in t["id"]
+    assert tasks[0]["title"] == tasks[1]["title"] and tasks[0]["description"] == tasks[1]["description"]
     assert [d.reason for d in dropped] == ["no_tests", "green_at_parent", "unknown_commit", "not_a_fix"]
 
 
@@ -490,3 +496,33 @@ def test_harvest_reviews_cli_writes_tasks_and_lists_drops(tmp_path, capsys, monk
     assert f"dropped {fixed[:10]}: no_tests" in out
     assert "1 pair(s) kept" in out
     assert len(json.loads((r / ".gbfleet" / "bench-review-tasks.json").read_text())) == 2
+
+
+def test_sendback_main_merged_between_commits_stays_out_of_both_diffs(tmp_path):
+    from gbfleet.bench import review as R
+
+    r = tmp_path / "mm"
+    r.mkdir()
+    git(r, "init", "-q", "-b", "main")
+    _commit(r, {"README": "x"}, "base")
+    git(r, "checkout", "-q", "-b", "work")
+    bad = _commit(r, {"mod.py": "def ok():\n    return False\n"}, "add mod")
+    git(r, "checkout", "-q", "main")
+    main2 = _commit(r, {"only_main.py": "z = 1\n"}, "main moves")
+    git(r, "checkout", "-q", "work")
+    git(r, "merge", "-q", "--no-edit", "main")
+    fixed = _commit(r, {"mod.py": "def ok():\n    return True\n",
+                        "tests/test_mod.py": "import mod\n\n\ndef test_it():\n    assert mod.ok()\n"}, "fix")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert not dropped and len(tasks) == 2
+    assert tasks[1]["base_sha"] == main2 and tasks[0]["base_sha"] != main2
+    for t in tasks:
+        assert "only_main.py" not in git(r, "diff", "--name-only", t["base_sha"], t["ref"])
+
+
+def test_sendback_on_trunk_is_dropped_as_base_not_found(tmp_path):
+    R, r, base, bad, fixed, untested, green = _sendback_repo(tmp_path)
+    git(r, "checkout", "-q", "main")
+    git(r, "merge", "-q", "work")
+    tasks, dropped = R.harvest_sendbacks(r, [{"sent_back": bad, "signed_off": fixed}], commands=CMDS)
+    assert tasks == [] and dropped[0].reason == "base_not_found"

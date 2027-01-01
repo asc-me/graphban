@@ -136,9 +136,36 @@ def propose_review_tasks(repo: Path, candidates: list[Candidate], mutations: dic
 # --- review tasks from our own send-backs (GRPH-3704) ----------------------------------------
 
 
+NEUTRAL_TITLE = "Review this change"
+
+
 def _resolve(repo: Path, ref: str) -> str | None:
     done = _git(repo, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
     return done.stdout.strip() if done.returncode == 0 and done.stdout.strip() else None
+
+
+def _trunk(repo: Path, pair: dict) -> str | None:
+    """The trunk the branch was cut from: the pair's own `trunk`, else origin/main, main, master."""
+    for name in ([str(pair["trunk"])] if pair.get("trunk") else []) + ["origin/main", "main", "master"]:
+        sha = _resolve(repo, name)
+        if sha:
+            return sha
+    return None
+
+
+def _work_base(repo: Path, trunk: str | None, ref: str) -> str | None:
+    """The trunk commit `ref`'s work was cut from (the newest trunk commit it contains, so
+    trunk merged into the branch is part of the base, not of the change). None when `ref` is
+    on trunk itself or shares no history with it, so there is no work to review."""
+    if trunk is None:
+        return None
+    done = _git(repo, "merge-base", trunk, ref)
+    base = done.stdout.strip()
+    if done.returncode != 0 or not base or base == ref:
+        return None
+    if _git(repo, "diff", "--quiet", base, ref).returncode == 0:
+        return None
+    return base
 
 
 def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.RUNS,
@@ -149,7 +176,10 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
     the tests the fix changed are red on the sent-back commit and green on the signed-off one.
     Kept, it is two tasks: the sent-back commit expects a bounce, the signed-off one a sign_off.
     A dropped pair carries its reason (`unknown_commit`, `not_a_fix`, `no_tests`, `flaky`,
-    `green_at_parent`, `red_at_merge`, or an inconclusive outcome from the check)."""
+    `green_at_parent`, `red_at_merge`, `base_not_found`, or an inconclusive outcome from the
+    check). Each task's `base_sha` is the trunk commit its work was cut from, so the diff
+    `base_sha..ref` is the whole change and holds no trunk change. The tasks' words are the
+    pair's `title` (or a neutral one) and never the fix's commit message."""
     repo = Path(repo)
     tasks: list[dict] = []
     dropped: list[Dropped] = []
@@ -167,8 +197,14 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
             dropped.append(Dropped(bad, "not_a_fix", title,
                                    "the signed-off commit does not build on the sent-back one"))
             continue
+        trunk = _trunk(repo, pair)
+        bases = {bad: _work_base(repo, trunk, bad), good: _work_base(repo, trunk, good)}
+        if bases[bad] is None or bases[good] is None:
+            dropped.append(Dropped(bad, "base_not_found", title,
+                                   "no trunk commit the work was cut from, or nothing differs from it"))
+            continue
         if not title:
-            title = _git(repo, "log", "-1", "--format=%s", good).stdout.strip()
+            title = NEUTRAL_TITLE
         changed = _git(repo, "diff", "--name-only", "--diff-filter=AM", bad, good).stdout.splitlines()
         test_files = [p for p in changed if harvest_mod.is_test_path(p)]
         if not test_files:
@@ -180,22 +216,22 @@ def harvest_sendbacks(repo: Path, pairs: list[dict], *, runs: int = harvest_mod.
         if not files:
             dropped.append(Dropped(bad, "no_tests", title, "no runnable test files"))
             continue
-        touch = [p for p in changed if not harvest_mod.is_test_path(p)]
         parts = validate_mod.split_by_component(repo, Check(cmd, tuple(files)))
         drop = harvest_mod._judge(repo, bad, good, parts, runs)  # noqa: SLF001 - one red-then-green rule
         if drop:
             dropped.append(Dropped(bad, drop[0], title, drop[1]))
             continue
         item = str(pair.get("item") or "")
-        base = {
-            "kind": "review", "base_sha": bad, "title": title[:256],
-            "description": title + (f" ({item})" if item else ""),
-            "acceptance": [], "touchpoints": touch, "capabilities": [capability],
-            "size_band": "S", "check": {"command": cmd, "tests": files},
-        }
-        tid = f"r-{bad[:10]}"
-        tasks.append({**base, "id": f"{tid}-sentback", "expect": "bounce", "ref": bad})
-        tasks.append({**base, "id": f"{tid}-signedoff", "expect": "sign_off", "ref": good})
+        for ref, expect in ((bad, "bounce"), (good, "sign_off")):
+            names = _git(repo, "diff", "--name-only", bases[ref], ref).stdout.splitlines()
+            tasks.append({
+                "kind": "review", "base_sha": bases[ref], "title": title[:256],
+                "description": title + (f" ({item})" if item else ""),
+                "acceptance": [], "touchpoints": [p for p in names if not harvest_mod.is_test_path(p)],
+                "capabilities": [capability], "size_band": "S",
+                "check": {"command": cmd, "tests": files},
+                "id": f"r-{ref[:10]}", "expect": expect, "ref": ref,
+            })
     return tasks, dropped
 
 

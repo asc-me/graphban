@@ -122,7 +122,15 @@ expects a `bounce`, the signed-off commit expects a `sign_off`. Tasks are writte
 `.gbfleet/bench-review-tasks.json`; nothing is sent to the server.
 
 A dropped pair is listed with its reason: `unknown_commit`, `not_a_fix` (the signed-off commit
-does not build on the sent-back one), `no_tests`, `flaky`, `green_at_parent`, `red_at_merge`.
+does not build on the sent-back one), `no_tests`, `flaky`, `green_at_parent`, `red_at_merge`, `base_not_found`.
+
+Each task's `base_sha` is the trunk commit (`origin/main`, `main` or `master`, or a pair's
+`trunk`) its work was cut from, found with `git merge-base`, never the sent-back commit. So
+`base_sha..ref` is the whole change and never empty. When trunk was merged into the branch
+between the two commits, the two tasks have different bases and a file changed only on trunk is
+in neither diff. A pair with no such base is dropped as `base_not_found`. Both tasks carry the
+same title and description (the pair's `title`, else "Review this change"; never the fix's
+commit message), and their ids are built from the ref, so nothing says which is which.
 
 ## The validity guard
 
