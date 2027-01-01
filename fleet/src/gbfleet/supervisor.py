@@ -4292,26 +4292,20 @@ def _undeclared_on(wave: Wave, client: Graphban | None, child, branch: str,
     for a later batch item's own branch against that item alone (GRPH-2562).
     """
     missing = tp_mod.undeclared(measured, declared, _gate_symbols(wave, branch, declared))
-    configured, observing, _unread = _generated_rule(client)
     # GRPH-1778: an observing loosening applies the pre-rule list, and says what the
     # configured one would have let through. `_unread` is for check-touchpoints, which
     # has to say the rule was not read; the hold already logged that inside the read.
-    allowed = DEFAULT_GENERATED if observing else configured
-    if observing:
-        would = [f for f in missing if is_generated(f, configured)
-                 and not is_generated(f, allowed)]
-        if would:
-            _post_would_have(wave, client, items, GENERATED_RULE,
-                             "would_allow", child,
-                             "would have let through: " + ", ".join(would[:8]),
-                             branch=branch)
-    generated = [f for f in missing if is_generated(f, allowed)]
+    missing, generated, would = split_generated(missing, client)
+    if would:
+        _post_would_have(wave, client, items, GENERATED_RULE,
+                         "would_allow", child,
+                         "would have let through: " + ", ".join(would[:8]),
+                         branch=branch)
     if generated:
         # GRPH-1352: the repo's own generators rewrite these on any migration or test
         # change. They are mechanical, so they warn and do not block the proposal.
         observe.emit("generated_files_allowed", branch=branch,
                      detail=", ".join(generated))
-    missing = [f for f in missing if not is_generated(f, allowed)]
     if missing:
         wave.undeclared[branch] = missing
         # A wait naming the files, so the planner can widen the touchpoints.
@@ -4475,6 +4469,27 @@ def is_generated(path: str, paths: tuple[str, ...] | list[str] | None = None) ->
         if any(c in entry for c in "*?[") and fnmatch.fnmatchcase(path, entry):
             return True
     return False
+
+
+def split_generated(files, client: Graphban | None
+                    ) -> tuple[list[str], list[str], list[str]]:
+    """`(held, allowed, would_have)`: split undeclared `files` by `build.generated_files`.
+
+    The one rule both the PR-time undeclared-file hold (`_undeclared_on`) and the merge
+    check (`propose._outside_files`) apply, so the two cannot disagree again (GRPH-3727).
+    `allowed` are the files the active list lets through; `held` is everything else.
+    An observing project list applies the built-in list instead, and `would_have` names
+    what the configured list would have let through (GRPH-1778). A rule that could not be
+    read already logs `generated_files_rule_unread` inside `_generated_rule` and uses the
+    built-in list.
+    """
+    configured, observing, _unread = _generated_rule(client)
+    active = DEFAULT_GENERATED if observing else configured
+    would_have = ([f for f in files if is_generated(f, configured)
+                   and not is_generated(f, active)] if observing else [])
+    allowed = [f for f in files if is_generated(f, active)]
+    held = [f for f in files if not is_generated(f, active)]
+    return held, allowed, would_have
 
 
 def latest_head(repo: Path, orphan, row: dict | None):
@@ -7410,6 +7425,7 @@ class Merger:
             branch=str(item.get("branch") or ""),
             hold=lambda: self._box_hold(item),
             keep_current=propose_mod.kept_green(item),
+            client=self.client,
         )
         if not got.ok and (got.reason or "").startswith(propose_mod.GH_UNAUTHENTICATED):
             # GRPH-2588: one drain notice naming the missing credential, not only a
@@ -7867,10 +7883,14 @@ class Merger:
         bounced once for writing a field the server stripped while the fake ledger here kept
         it, so the fakes in the tests now drop what the server drops."""
         try:
+            detail = (f"merged by gbfleet: squash of {got.selector or 'the PR'} landed as "
+                      f"{got.commit[:12]}")
+            generated = tuple(getattr(got, "generated", ()) or ())
+            if generated:
+                detail += " (generated files allowed: " + ", ".join(generated) + ")"
             self.client.call("update_item", id=got.item, evidence=[{
                 "kind": "url",
-                "detail": f"merged by gbfleet: squash of {got.selector or 'the PR'} landed as "
-                          f"{got.commit[:12]}",
+                "detail": detail,
                 "url": got.url,
                 "commit": got.commit,
             }])

@@ -1798,3 +1798,79 @@ def test_an_old_head_the_base_already_carries_is_not_this_branchs_pr(gh, tmp_pat
 
     assert got.ok and got.url.endswith("/pull/7"), got.reason
     assert any(c[1:3] == ["pr", "create"] for c in fake.calls), "reused #1863"
+
+
+# ---- GRPH-3727: the merge check applies the generated-file rule the hold applies ------------
+
+class _RuleClient:
+    """Answers `get_rule_toggles` with `build.generated_files` naming `paths`."""
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+
+    def call(self, tool, **kw):
+        if tool == "get_item_details":
+            return {"id": kw["id"], "touchpoints": list(_PATHS)}
+        assert tool == "get_rule_toggles", tool
+        return {"toggles": [{"rule_id": "build.generated_files",
+                             "params": {"value": {"paths": self.paths}}}]}
+
+
+_PATHS = ["backend/app/x.py"]
+
+
+def _merge_with_rules(gh, files, client, *, paths=_PATHS):
+    forge = _Forge(draft=False, files=files)
+    gh(forge)
+    return forge, propose_mod.merge(
+        REPO, "GRPH-A", "gb/w-1", reviewed=REVIEWED, green={REVIEWED},
+        paths=paths, covering=(), client=client)
+
+
+def test_a_generated_file_outside_touchpoints_merges_and_is_named(gh):
+    """GRPH-3720's AGENTS.md: rewritten by the generator, outside the item's touchpoints.
+
+    Sabotage: drop the `split_generated` call from `_outside_files` and this is refused."""
+    forge, got = _merge_with_rules(
+        gh, _PATHS + ["AGENTS.md"], _RuleClient(["AGENTS.md"]))
+
+    assert got.ok and got.commit == MERGE_OID, got.reason
+    assert got.generated == ("AGENTS.md",)
+    assert any("AGENTS.md" in c for c in got.checked)
+    assert "pr merge" in forge.verbs()
+
+
+def test_an_undeclared_file_not_on_the_generated_list_is_still_refused_naming_only_it(gh):
+    """The refusal names the stray file and not the allowed generated one."""
+    _forge, got = _merge_with_rules(
+        gh, _PATHS + ["AGENTS.md", "notes/stray.py"], _RuleClient(["AGENTS.md"]))
+
+    assert not got.ok and not got.commit
+    assert "notes/stray.py" in got.reason
+    assert "AGENTS.md" not in got.reason
+    assert got.generated == ("AGENTS.md",)
+
+
+def test_a_projects_own_generated_list_replaces_the_built_in_one_in_both_checks(
+        gh, monkeypatch):
+    """A custom list allows its path in the merge and still holds AGENTS.md; the PR-time hold
+    partitions the same files the same way (`supervisor.split_generated`)."""
+    from gbfleet import observe, supervisor as sup
+
+    client = _RuleClient(["client/generated/**"])
+    changed = _PATHS + ["client/generated/api.ts", "AGENTS.md"]
+    _forge, got = _merge_with_rules(gh, changed, client)
+
+    assert not got.ok and "AGENTS.md" in got.reason
+    assert "client/generated/api.ts" not in got.reason
+    assert got.generated == ("client/generated/api.ts",)
+
+    seen = []
+    monkeypatch.setattr(observe, "emit", lambda event, **f: seen.append((event, f)))
+    wave = sup.Wave()
+    wave.touched["gb/w-1"] = changed
+    child = type("Child", (), {"branch": "gb/w-1", "held_items": ["GRPH-A"]})()
+    sup._note_touchpoints(wave, child, client)
+    assert wave.undeclared == {"gb/w-1": ["AGENTS.md"]}
+    details = [f["detail"] for e, f in seen if e == "generated_files_allowed"]
+    assert details == ["client/generated/api.ts"]
