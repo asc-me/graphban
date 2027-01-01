@@ -13,6 +13,10 @@ Sabotage, run against this file:
   later item by the first item's CI state and fail.
 - drop `_ensure_pr_for_ci_wait`'s call from `_exit_to_review`: the wait test leaves no PR
   and no failure line for the pushed head.
+- call `propose_branch` from `_ensure_pr_for_ci_wait` without measuring first (empty
+  `wave.undeclared`): the undeclared-wait tests open a draft for the file outside the
+  declaration. Gating only items already in `review`, or measuring only after
+  `_exit_to_review` returns, leaves the same draft.
 """
 from __future__ import annotations
 
@@ -56,6 +60,7 @@ class _Ledger:
         self.rows = copy.deepcopy(rows)
         self.updates: list[dict] = []
         self.posts: list[dict] = []
+        self.toggles: list[dict] = []
 
     def call(self, tool, **kw):
         if tool == "search_items":
@@ -76,7 +81,7 @@ class _Ledger:
                 row.setdefault("evidence", []).append(entry)
             return {"id": kw["id"], "status": row["status"]}
         if tool == "get_rule_toggles":
-            return {"toggles": []}
+            return {"toggles": self.toggles}
         return {}
 
     def post_observation(self, **payload):
@@ -208,10 +213,10 @@ def test_exit_keeps_a_later_item_waiting_by_its_own_branch_ci_not_the_firsts(
                               if branch == tree.branch
                               else ("unknown", mate_head, "")))
     waited: list[tuple] = []
-    monkeypatch.setattr(
-        sup, "_ensure_pr_for_ci_wait",
-        lambda wave, client, repo, branch, item_id, head:
-            waited.append((item_id, branch, head)))
+    def _remember(wave, client, repo, branch, item_id, head, child=None):
+        waited.append((item_id, branch, head))
+
+    monkeypatch.setattr(sup, "_ensure_pr_for_ci_wait", _remember)
     wave = sup.Wave()
 
     kept = sup._exit_to_review(wave, child, tree, ledger)
@@ -261,3 +266,145 @@ def test_exit_with_a_waiting_and_unproposable_item_logs_one_line_naming_it(
     assert len(lines) == 1
     assert "gh refused the draft" in lines[0]
     assert mate_branch in lines[0] and mate_head[:12] in lines[0]
+
+
+def _outside(ledger, item: str) -> None:
+    """A migration-shaped declaration that covers none of the committed files.
+
+    `alembic/versions/` still makes the item wait on CI. `other.py` covers neither
+    `0298_x.py` nor `feature.py`.
+    """
+    ledger.rows[item]["touchpoints"] = ["backend/alembic/versions/other.py"]
+
+
+def _refusal_lines(wave, item: str) -> list[str]:
+    return [line for line in wave.failures if item in line]
+
+
+def test_exit_refuses_a_waiting_mate_whose_commit_is_outside_its_declaration(
+        batch, monkeypatch,
+):
+    """The missed push: CI is waiting, no PR exists, and the committed migration is not
+    what the item declared. The draft stays closed and one line names the item and the file.
+
+    This is the bounce of GRPH-3722: set GRPH-2's touchpoints to `other.py` before
+    `_exit_to_review`. The committed `0298_x.py` is undeclared. Measuring only after exit,
+    or only for an item already in review, still opens the draft.
+    """
+    child, tree, mate_branch, _first_head, mate_head, ledger, _bare = batch
+    child.held_items = ["GRPH-2"]
+    _outside(ledger, "GRPH-2")
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", mate_head, ""))
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave()
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-2"}
+    assert opened == []
+    assert not (wave.proposed.get(mate_branch) and wave.proposed[mate_branch].url)
+    assert ledger.rows["GRPH-2"]["status"] == "in_progress"
+    lines = _refusal_lines(wave, "GRPH-2")
+    assert len(lines) == 1
+    assert mate_branch in lines[0] and mate_head[:12] in lines[0]
+    assert MIGRATION in lines[0]
+    assert "declared touchpoint" in lines[0]
+    held = [p for p in ledger.posts
+            if p.get("item_id") == "GRPH-2" and p.get("kind") == "undeclared_held"]
+    assert held and MIGRATION in held[0].get("reason", "")
+
+
+def test_exit_refuses_a_waiting_lead_whose_commit_is_outside_its_declaration(
+        batch, monkeypatch,
+):
+    """The same gate on the first item's branch. A fix that measures only a batch mate
+    still opens a draft for `feature.py`."""
+    child, tree, _mate_branch, first_head, _mate_head, ledger, _bare = batch
+    child.held_items = ["GRPH-1"]
+    _outside(ledger, "GRPH-1")
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", first_head, ""))
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave()
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-1"}
+    assert opened == []
+    assert ledger.rows["GRPH-1"]["status"] == "in_progress"
+    lines = _refusal_lines(wave, "GRPH-1")
+    assert len(lines) == 1
+    assert tree.branch in lines[0] and first_head[:12] in lines[0]
+    assert "feature.py" in lines[0]
+    assert "declared touchpoint" in lines[0]
+
+
+def test_exit_with_a_green_lead_refuses_the_undeclared_waiting_mate(batch, monkeypatch):
+    """The lead is green and moves to review. The mate is still in progress, waiting on CI,
+    with a commit outside its declaration. The review gate never sees it, and no draft opens."""
+    child, tree, mate_branch, first_head, mate_head, ledger, _bare = batch
+    _outside(ledger, "GRPH-2")
+    monkeypatch.setattr(
+        sup.propose_mod, "ci_rollup",
+        lambda repo, branch: (("green", first_head, "") if branch == tree.branch
+                              else ("unknown", mate_head, "")))
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave()
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-1", "GRPH-2"}
+    assert [u["id"] for u in ledger.updates if u.get("status") == "review"] == ["GRPH-1"]
+    assert ledger.rows["GRPH-2"]["status"] == "in_progress"
+    assert opened == []
+    lines = _refusal_lines(wave, "GRPH-2")
+    assert len(lines) == 1
+    assert MIGRATION in lines[0] and mate_branch in lines[0]
+
+
+def test_exit_does_not_open_a_waiting_branch_it_cannot_measure(batch, monkeypatch):
+    """An unreadable diff is not a clean declaration. The draft stays closed and the line
+    says the touchpoints were not measured."""
+    child, tree, mate_branch, _first_head, mate_head, ledger, _bare = batch
+    child.held_items = ["GRPH-2"]
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", mate_head, ""))
+
+    def _boom(wave, work):
+        raise ValueError("diff unreadable")
+
+    monkeypatch.setattr(sup, "_measure", _boom)
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave()
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-2"}
+    assert opened == []
+    lines = _refusal_lines(wave, "GRPH-2")
+    assert len(lines) == 1
+    assert "touchpoints not measured" in lines[0]
+    assert mate_branch in lines[0] and mate_head[:12] in lines[0]
+
+
+def test_exit_warn_still_opens_a_waiting_branch_outside_its_declaration(batch, monkeypatch):
+    """`build.undeclared_files = warn` opens the draft and does not log a refusal."""
+    child, tree, mate_branch, _first_head, mate_head, ledger, _bare = batch
+    child.held_items = ["GRPH-2"]
+    _outside(ledger, "GRPH-2")
+    ledger.toggles = [{
+        "rule_id": "build.undeclared_files",
+        "on": True,
+        "params": {"value": {"mode": "warn"}},
+    }]
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: ("unknown", mate_head, ""))
+    opened = _propose_ok(monkeypatch)
+    wave = sup.Wave()
+
+    kept = sup._exit_to_review(wave, child, tree, ledger)
+
+    assert kept == {"GRPH-2"}
+    assert [entry["branch"] for entry in opened] == [mate_branch]
+    assert opened[0]["head"] == mate_head
+    assert wave.proposed[mate_branch].url
+    assert _refusal_lines(wave, "GRPH-2") == []
+    warned = [p for p in ledger.posts if p.get("kind") == "undeclared_warned"]
+    assert warned and MIGRATION in str(warned)

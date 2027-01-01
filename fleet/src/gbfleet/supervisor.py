@@ -3560,7 +3560,8 @@ def _kept_for_own_ci(client: Graphban, child: Child, items: list[str] | None = N
 
 
 def _ensure_pr_for_ci_wait(wave: Wave, client: Graphban | None, repo: Path,
-                           branch: str, item_id: str, head: str) -> None:
+                           branch: str, item_id: str, head: str, *,
+                           child: Child | None = None) -> None:
     """An exited child's item waits on CI, so a PR must carry its head (GRPH-3722).
 
     CI runs only on a pull request. `_propose_on_push` normally opens the draft while the
@@ -3568,10 +3569,31 @@ def _ensure_pr_for_ci_wait(wave: Wave, client: Graphban | None, repo: Path,
     it), a later item was kept waiting on a head no PR carried and could never move to
     review. `propose_branch` opens the draft or reports the PR already there; when it
     cannot open one, one line names the item and why so the wait is never silent.
+
+    The branch is measured against that item's own declaration before the draft is opened
+    (GRPH-949). `_reap_exited` calls `_exit_to_review` before `_measure`, and
+    `propose_branch` refuses only a finding already recorded on `wave.undeclared`. The
+    review gate reads items in `review`; this item is still `in_progress`, so the
+    measurement happens here. A file outside the declaration is logged as the refusal
+    `_refuse_proposal` names, on one line that also names the item. An unreadable diff
+    withholds the draft, and the line says the touchpoints were not measured.
     """
     got = wave.proposed.get(branch)
     if got is not None and got.url:
         return
+    if child is not None and _undeclared_before_push_propose(
+            wave, child, repo, client, branch=branch, items=[item_id]):
+        # Unreadable: `_undeclared_before_push_propose` withholds and records nothing
+        # on `wave.undeclared`. `propose_branch` would then open the draft.
+        if not (wave.undeclared.get(branch) or []):
+            # `_undeclared_before_push_propose` already noted the branch. This wait is
+            # about one item, so that note is replaced by the line that names it.
+            prefix = f"{branch}: touchpoints not measured"
+            wave.failures = [line for line in wave.failures if not line.startswith(prefix)]
+            wave.failures.append(
+                f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
+                "not opened (touchpoints not measured)")
+            return
     before = len(wave.failures)
     try:
         propose_branch(wave, repo, branch, [item_id], client=client)
@@ -3584,11 +3606,13 @@ def _ensure_pr_for_ci_wait(wave: Wave, client: Graphban | None, repo: Path,
     if got is not None and got.url:
         return
     reason = (got.reason if got is not None else "") or "gh opened no PR"
-    # `_open_pr` already appends "<branch>: <reason>" for the same failure. Replace it with
-    # the line that names the item waiting on the head, so this is one line and says which
-    # item is stuck.
+    # `_open_pr` appends "<branch>: <reason>" and a touchpoint refusal appends
+    # "<branch>: not proposed — <reason>". Replace either with the line that names the
+    # item waiting on the head, so this is one line and says which item is stuck.
     generic = f"{branch}: {reason}"
-    wave.failures[before:] = [line for line in wave.failures[before:] if line != generic]
+    named = f"{branch}: not proposed — {reason}"
+    wave.failures[before:] = [
+        line for line in wave.failures[before:] if line not in (generic, named)]
     wave.failures.append(
         f"{item_id}: waiting for CI at {head[:12]} with no PR for {branch}; "
         f"could not open one ({reason})")
@@ -3646,7 +3670,8 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
                                          pending=state == "pending" and at == head)):
                     kept.add(item_id)
             for item_id in kept:
-                _ensure_pr_for_ci_wait(wave, client, repo, branch, item_id, head)
+                _ensure_pr_for_ci_wait(
+                    wave, client, repo, branch, item_id, head, child=child)
             kept_all.update(kept)
             continue
         for item_id in branch_items:
@@ -3669,7 +3694,8 @@ def _exit_to_review(wave: Wave, child: Child, tree: Worktree,
                 if (not salvaged and isinstance(exc, ToolFailed)
                         and "build.engine_evidence" in str(exc) and "waiting for CI" in str(exc)
                         and _wait_for_ci(client, child, item_id, head)):
-                    _ensure_pr_for_ci_wait(wave, client, repo, branch, item_id, head)
+                    _ensure_pr_for_ci_wait(
+                        wave, client, repo, branch, item_id, head, child=child)
                     moved.add(item_id)
                     continue
                 wave.failures.append(f"{branch}: move {item_id} to review failed ({exc})")
