@@ -722,6 +722,42 @@ def test_answer_first_asks_whether_the_answers_say_the_same_when_not_both_option
     assert db.get(Ruling, r["id"]).outcome == "accepted"
 
 
+def _free_text_wait(db):
+    original = items_svc.create_item(db, project_id="core", title="feature", status="in_progress")
+    original.claimed_by, original.claimed_at = "GRPH-A1", utcnow()
+    wait = items_svc.create_item(db, project_id="core", title="how?", status="blocked",
+                                 question="How should we do it?")
+    links_svc.create_link(db, a=original.id, b=wait.id, type_="dependency", project_id="core")
+    items_svc.update_item(db, original.id, status="blocked")
+    return wait
+
+
+@pytest.mark.parametrize("answer_first", [False, True])
+def test_the_same_free_text_as_an_ordinary_answer_is_an_agreement(
+        client, auth, db, monkeypatch, answer_first):
+    """Answering a free-text question with exactly the recommended text counts as accepted."""
+    wait = _free_text_wait(db)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: answer_first)
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", text="use the boring database",
+                          reason="r", nothing_recorded=True)["ruling"]
+    res = _answer(client, auth, wait, text="use the boring database")
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "accepted"
+
+
+def test_different_free_text_is_answered_differently(client, auth, db, monkeypatch):
+    """Answering a free-text question with other text counts as answered differently."""
+    wait = _free_text_wait(db)
+    monkeypatch.setattr(rulings, "_draw_answer_first", lambda: False)
+    r = rulings.recommend(db, wait.id, agent="GRPH-A9", text="use the boring database",
+                          reason="r", nothing_recorded=True)["ruling"]
+    res = _answer(client, auth, wait, text="use something exciting")
+    assert res.status_code == 200, res.text
+    db.expire_all()
+    assert db.get(Ruling, r["id"]).outcome == "answered_differently"
+
+
 def test_answer_first_compares_two_option_answers_itself(client, auth, db, monkeypatch):
     _, wait = _pair(db)
     r = _rec(db, wait, answer_first=True, monkeypatch=monkeypatch)
