@@ -275,10 +275,87 @@ def resolve_spec(c: Candidate, fetch_item=None) -> dict | None:
     return spec_from_body(c.body)
 
 
-def to_task(c: Candidate, capability: str = "B7", spec: dict | None = None) -> dict:
+def _layer(p: str) -> str | None:
+    if "/routers/" in f"/{p}/" or p.endswith("docs/api-reference.md"):
+        return "B1"
+    if p.endswith("mcp_server.py") or p.endswith("tool_tiers.py"):
+        return "B2"
+    if "/services/" in f"/{p}/" and p.endswith(".py"):
+        return "B3"
+    if "/models/" in f"/{p}/" or "models/__init__" in p or "alembic/versions" in p:
+        return "B4"
+    if p.startswith("web/src/features") or p.startswith("web/src/lib"):
+        return "B5"
+    if p.startswith("web/src/components/ui") or p.endswith(".css"):
+        return "B6"
+    if p.startswith("fleet/") or p.startswith("cli/"):
+        return "B7"
+    if p.startswith(".github/") or p.startswith("docker") or p.startswith("pyproject"):
+        return "B8"
+    return None
+
+
+_H1_RE = re.compile(r"lease|claim|idempoten|ttl|heartbeat", re.I)
+_STATE_FILES = (
+    "agents.md", "claude.md", ".gbfleet-instruction", ".gitignore", ".cursor/mcp.json",
+    ".grok/config.toml", ".grok/mcp.json",
+)
+
+
+def capabilities_for_paths(paths: list[str]) -> list[str]:
+    """The capability ids a merge's changed files show, by the rules of `capabilities` in
+    backend/app/services/harness.py that read paths alone (a test holds the two equal).
+    Falls back to B7 only when no file matches, so a task is never unlabelled."""
+    ps = []
+    for raw in paths:
+        p = raw.strip().replace("\\", "/")
+        while p.startswith("./"):
+            p = p[2:]
+        if p:
+            ps.append(p)
+    hits: list[str] = []
+
+    def add(cap: str) -> None:
+        if cap not in hits:
+            hits.append(cap)
+
+    if any("alembic/versions" in p or "/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
+        add("A4")
+    layers = [_layer(p) for p in ps]
+    for leaf in ("B1", "B2"):
+        if leaf in layers:
+            add(leaf)
+    other = {x for x in layers if x and x != "B3"}
+    if any(p.endswith(".py") and "/services/" in f"/{p}/" for p in ps) and not other:
+        add("B3")
+    if any("/models/" in f"/{p}/" or "models/__init__" in p for p in ps):
+        add("B4")
+    for leaf in ("B5", "B6", "B7", "B8"):
+        if leaf in layers:
+            add(leaf)
+    if any(_H1_RE.search(p) for p in ps):
+        add("H1")
+    if any(p.endswith("security/authz.py") or p.endswith("keys.py") or "authz" in p
+           or (_TEST_RE.search(p) and "refus" in p.lower()) for p in ps):
+        add("H2")
+    if (any("postgres" in p.lower() or "psycopg" in p.lower() for p in ps)
+            and any("sqlite" in p.lower() for p in ps)):
+        add("H3")
+    if any(p.lower() in _STATE_FILES or p.lower().endswith(s) for p in ps for s in _STATE_FILES):
+        add("E2")
+    if any(p.startswith("docs/") or p.endswith(".md") for p in ps):
+        add("E3")
+    return hits or ["B7"]
+
+
+def to_task(c: Candidate, capability: str | list[str] | None = None, spec: dict | None = None) -> dict:
     """The suite-store task body for a candidate (a build task; the merge is the reference).
     `spec` is `resolve_spec`'s answer; without one the task falls back to the bare title."""
     n = len(c.touchpoints)
+    if capability is None:
+        caps = capabilities_for_paths(c.touchpoints)
+    else:
+        caps = [capability] if isinstance(capability, str) else list(capability)
     spec = spec or {"description": c.title + (f" ({c.item})" if c.item else ""), "acceptance": []}
     # The check's test files are held out of the child's worktree, so they are not named here.
     acceptance = list(spec["acceptance"]) + [
@@ -287,7 +364,7 @@ def to_task(c: Candidate, capability: str = "B7", spec: dict | None = None) -> d
         "id": c.id, "kind": "build", "base_sha": c.base_sha, "reference": c.merge_sha,
         "title": c.title[:256], "description": spec["description"],
         "acceptance": acceptance,
-        "touchpoints": c.touchpoints, "capabilities": [capability],
-        "size_band": "S" if n <= 2 else "M" if n <= 6 else "L",
+        "touchpoints": c.touchpoints, "capabilities": caps,
+        "size_band": "S" if n <= 1 else "M" if n <= 4 else "L",
         "check": {"command": c.command, "tests": c.tests},
     }

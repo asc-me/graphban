@@ -923,7 +923,7 @@ def build_parser() -> argparse.ArgumentParser:
     bench_ad.add_argument("--repo", default=".", help="the git repository (default: here)")
     bench_ad.add_argument("--server", required=True, help="Graphban base URL")
     bench_ad.add_argument("--project", required=True, help="project id")
-    bench_ad.add_argument("--capability", default="B7", help="PRD-41 capability leaf for the tasks")
+    bench_ad.add_argument("--capability", default=None, help="PRD-41 capability leaf for every task (default: labelled from the files each merge changed)")
     bench_ad.add_argument("--expected-version", type=int, default=None,
                           help="suite version to write against (default: read the current one)")
     bench_run = bench_do.add_parser(
