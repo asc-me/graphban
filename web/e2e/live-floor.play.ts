@@ -869,6 +869,146 @@ test("PRD lanes draw the grid, a dashed belt per lane and seven dashed column li
   expect(wide.lanes).toBeGreaterThan(0);
 });
 
+test("PRD lanes keep long ticket ids inside their columns at a 380px room (GRPH-3521)", async ({ page }) => {
+  // Chromium serves the transformed module from cache on the second length. The bounce
+  // measured both CORE-10000 and one more digit, so each load has to see its own ids.
+  const client = await page.context().newCDPSession(page);
+  await client.send("Network.setCacheDisabled", { cacheDisabled: true });
+
+  const lengths = [
+    ["CORE-10000", "CORE-10001", "CORE-10002"],
+    ["CORE-100000", "CORE-100001", "CORE-100002"],
+  ] as const;
+
+  for (const [plan, build, review] of lengths) {
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await page.route("**/*liveFixture*", async (route) => {
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replaceAll("CORE-1030", build)
+        .replaceAll("CORE-104", review)
+        .replaceAll("CORE-102", plan);
+      await route.fulfill({ response, body });
+    });
+    await page.setViewportSize({ width: 420, height: 900 });
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const core = page.locator('[data-testid="live-room"][data-project="core"]');
+    await core.waitFor({ timeout: 120_000 });
+    const widths = await page.getByTestId("live-room").evaluateAll((els) =>
+      els.map((el) => el.getBoundingClientRect().width),
+    );
+    expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+    await core.getByRole("button", { name: "PRDs and maintenance" }).click();
+    await expect(core.locator(`[data-ticket="${plan}"]`)).toBeVisible();
+    await expect(core.locator(`[data-ticket="${build}"]`)).toBeVisible();
+    await expect(core.locator(`[data-ticket="${review}"]`)).toBeVisible();
+    await page.evaluate(() => document.fonts.ready);
+
+    const result = await page.evaluate(() => {
+      const hits = (a: DOMRect, b: DOMRect) =>
+        a.left < b.right - 0.5 && b.left < a.right - 0.5 && a.top < b.bottom - 0.5 && b.top < a.bottom - 0.5;
+      const insideRounded = (
+        x: number, y: number, left: number, top: number, right: number, bottom: number,
+        radii: { tl: number; tr: number; br: number; bl: number },
+      ) => {
+        if (x < left || x > right || y < top || y > bottom) return false;
+        const inCorner = (cx: number, cy: number, r: number, xMin: number, xMax: number, yMin: number, yMax: number) => {
+          if (x < xMin || x > xMax || y < yMin || y > yMax) return true;
+          return (x - cx) ** 2 + (y - cy) ** 2 <= r ** 2 + 0.01;
+        };
+        return (
+          inCorner(left + radii.tl, top + radii.tl, radii.tl, left, left + radii.tl, top, top + radii.tl) &&
+          inCorner(right - radii.tr, top + radii.tr, radii.tr, right - radii.tr, right, top, top + radii.tr) &&
+          inCorner(right - radii.br, bottom - radii.br, radii.br, right - radii.br, right, bottom - radii.br, bottom) &&
+          inCorner(left + radii.bl, bottom - radii.bl, radii.bl, left, left + radii.bl, bottom - radii.bl, bottom)
+        );
+      };
+      const parseRadius = (value: string, size: number) => {
+        const n = Number.parseFloat(value);
+        return Number.isFinite(n) ? Math.min(n, size / 2) : 0;
+      };
+      const problems: string[] = [];
+      const room = document.querySelector<HTMLElement>('[data-testid="live-room"][data-project="core"]');
+      const root = room?.querySelector<HTMLElement>('[data-testid="prd-lanes"]');
+      if (!room || !root) return { problems: ["core PRD lanes are not open"] };
+      const lines = [...root.querySelectorAll<HTMLElement>('[data-testid="lane-column-line"]')];
+      if (lines.length !== 7) problems.push(`${lines.length} column lines, expected 7`);
+      const seen: { id: string; rects: DOMRect[] }[] = [];
+      for (const pill of room.querySelectorAll<HTMLElement>('[data-testid="room-ticket"]')) {
+        const id = pill.getAttribute("data-ticket") ?? "?";
+        const title = pill.getAttribute("title") ?? "";
+        const name = pill.getAttribute("aria-label") ?? pill.textContent ?? "";
+        if (!title.includes(id)) problems.push(`${id}: tooltip omits the full id`);
+        if (!name.includes(id)) problems.push(`${id}: accessible name omits the full id`);
+        const chip = pill.querySelector<HTMLElement>('[data-testid="ticket-chip-id"]');
+        if (chip?.textContent?.trim() !== id) problems.push(`${id}: visible id is "${chip?.textContent}"`);
+        const cell = pill.closest<HTMLElement>('[data-testid="lane-stage"]');
+        const cellRect = cell?.getBoundingClientRect();
+        const pr = pill.getBoundingClientRect();
+        const cs = getComputedStyle(pill);
+        const border = parseFloat(cs.borderTopWidth) || 0;
+        const left = pr.left + border;
+        const top = pr.top + border;
+        const right = pr.right - border;
+        const bottom = pr.bottom - border;
+        const width = right - left;
+        const height = bottom - top;
+        const inset = (value: string, size: number) => Math.max(0, parseRadius(value, size) - border);
+        const radii = {
+          tl: inset(cs.borderTopLeftRadius, Math.min(width, height)),
+          tr: inset(cs.borderTopRightRadius, Math.min(width, height)),
+          br: inset(cs.borderBottomRightRadius, Math.min(width, height)),
+          bl: inset(cs.borderBottomLeftRadius, Math.min(width, height)),
+        };
+        const rects: DOMRect[] = [];
+        const walker = document.createTreeWalker(pill, NodeFilter.SHOW_TEXT);
+        let node: Node | null;
+        let idLines = 0;
+        const idTops = new Set<number>();
+        while ((node = walker.nextNode())) {
+          const text = node.nodeValue?.trim() ?? "";
+          const parent = node.parentElement;
+          if (!text || !parent) continue;
+          if (parent.closest('[data-testid="ticket-status"], .sr-only')) continue;
+          const range = document.createRange();
+          range.selectNodeContents(node);
+          for (const tr of range.getClientRects()) {
+            if (tr.width <= 0 || tr.height <= 0) continue;
+            rects.push(tr);
+            if (parent.closest('[data-testid="ticket-chip-id"]')) idTops.add(Math.round(tr.top));
+            if (cellRect && (tr.left < cellRect.left - 0.5 || tr.right > cellRect.right + 0.5)) {
+              problems.push(`${id}: "${text}" leaves its column (${tr.left.toFixed(1)}–${tr.right.toFixed(1)}, cell ${cellRect.left.toFixed(1)}–${cellRect.right.toFixed(1)})`);
+            }
+            for (const line of lines) {
+              if (hits(tr, line.getBoundingClientRect())) problems.push(`${id}: column line crosses "${text}"`);
+            }
+            for (const [x, y] of [[tr.left, tr.top], [tr.right, tr.top], [tr.right, tr.bottom], [tr.left, tr.bottom]] as const) {
+              if (!insideRounded(x, y, left, top, right, bottom, radii)) {
+                problems.push(`${id}: "${text}" crosses the pill outline`);
+                break;
+              }
+            }
+          }
+        }
+        idLines = idTops.size;
+        if (id.length <= 9 && idLines > 1) problems.push(`${id}: a short id wrapped onto ${idLines} lines`);
+        seen.push({ id, rects });
+      }
+      for (let i = 0; i < seen.length; i += 1) {
+        for (let j = i + 1; j < seen.length; j += 1) {
+          for (const a of seen[i]!.rects) {
+            for (const b of seen[j]!.rects) {
+              if (hits(a, b)) problems.push(`${seen[i]!.id} text overlaps ${seen[j]!.id}`);
+            }
+          }
+        }
+      }
+      return { problems: [...new Set(problems)] };
+    });
+    expect(result.problems).toEqual([]);
+  }
+});
+
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {
   const running = { page, origin: LAYOUT_ORIGIN };
   const before = readdirSync(E2E).sort();

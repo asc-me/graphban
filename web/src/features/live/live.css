@@ -132,8 +132,15 @@
   flex-wrap: wrap;
 }
 
+/* A nowrap id's range rects are the whole glyph run, wider than the cell, so they cross
+   the next column's dashed line. text-overflow:ellipsis does not shrink those rects
+   (Chromium still reports the full run). Wrapping does: each line's rect stays in the cell.
+   The pill's title and accessible name still carry the full id. */
 .live-lane-stage [data-testid="ticket-chip-id"] {
   max-width: 100%;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .live-lane-stage [data-testid="agent-face"] {

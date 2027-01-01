@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 
 import { HandOff } from "@/components/kit/HandOff";
 import { ticketStatusWord, type TicketStatusState } from "@/components/kit/TicketStatus";
@@ -38,6 +38,27 @@ export interface TicketPillProps {
   travel?: boolean;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (id: string) => void;
+  /**
+   * The id sits in a stage column (a PRD lane). A long id wraps inside that column.
+   * Stations leave this off: their pills stay one line.
+   */
+  fitId?: boolean;
+}
+
+/** True when the id's glyph run occupies more than one line. One rect per line, so a
+ *  duplicated rect of the same line does not count. */
+function idWraps(el: HTMLElement): boolean {
+  const text = el.firstChild;
+  if (!text) return false;
+  const range = document.createRange();
+  range.selectNodeContents(text);
+  const rects = typeof range.getClientRects === "function" ? range.getClientRects() : null;
+  if (!rects || typeof rects[Symbol.iterator] !== "function") return false;
+  const tops = new Set<number>();
+  for (const rect of rects) {
+    if (rect.width > 0 && rect.height > 0) tops.add(Math.round(rect.top));
+  }
+  return tops.size > 1;
 }
 
 /**
@@ -47,7 +68,7 @@ export interface TicketPillProps {
  * the pair shows builder to reviewer. The state word is always in the DOM for screen readers
  * and appears visibly on hover or keyboard focus.
  */
-export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
+export function TicketPill({ t, travel, onTicket, fitId = false }: TicketPillProps) {
   const state = ticketStatusState(t);
   const word = state === PLAIN_BLOCKED ? "blocked" : ticketStatusWord(state);
   const tone = PILL_TONE[state];
@@ -55,6 +76,25 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
   const waiting = isWaiting(t, state);
   const title = t.held ? `${t.id} · ${t.title} · ${t.holderLabel}` : `${t.id} · ${t.title} · no holder`;
   const stateId = useId();
+  const idRef = useRef<HTMLSpanElement>(null);
+  const [idWrapped, setIdWrapped] = useState(false);
+  useLayoutEffect(() => {
+    if (!fitId) return;
+    const el = idRef.current;
+    if (!el) return;
+    const read = () => setIdWrapped(idWraps(el));
+    read();
+    const cell = el.closest<HTMLElement>('[data-testid="lane-stage"]');
+    const ro = typeof ResizeObserver !== "undefined" && cell ? new ResizeObserver(read) : null;
+    if (cell) ro?.observe(cell);
+    const fonts = document.fonts;
+    void fonts?.ready.then(read);
+    if (fonts) fonts.addEventListener("loadingdone", read);
+    return () => {
+      ro?.disconnect();
+      fonts?.removeEventListener("loadingdone", read);
+    };
+  }, [fitId, t.id, t.bounces]);
 
   const content = (
     <>
@@ -76,7 +116,7 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
             size={12}
           />
         )}
-        <span data-testid="ticket-chip-id" className="whitespace-nowrap font-mono text-fg">
+        <span ref={idRef} data-testid="ticket-chip-id" className="whitespace-nowrap font-mono text-fg">
           {t.id}
         </span>
         {t.bounces > 0 && (
@@ -112,9 +152,10 @@ export function TicketPill({ t, travel, onTicket }: TicketPillProps) {
     </>
   );
 
-  // A Review pill carries the builder-to-reviewer pair on a second line; a multi-line pill
-  // takes small rounded corners so its text never crosses a full-radius bottom curve.
-  const multiLine = t.stage === "review";
+  // A Review pill carries the builder-to-reviewer pair on a second line, and a lane id that
+  // had to wrap does too. A multi-line pill takes small rounded corners so its text never
+  // crosses a full-radius bottom curve.
+  const multiLine = t.stage === "review" || idWrapped;
   const classes = cn(
     "live-pill group relative inline-flex max-w-full flex-col items-center gap-0.5 border bg-surface-1 py-1",
     t.bounces > 0 && "live-pill-bounced",

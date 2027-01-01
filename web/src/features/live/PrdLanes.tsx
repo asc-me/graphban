@@ -88,6 +88,7 @@ export function PrdLanes({
                   t={t}
                   travel={moved.has(t.id) && !reduced}
                   onTicket={onTicket}
+                  fitId
                 />
               ))}
             </div>
