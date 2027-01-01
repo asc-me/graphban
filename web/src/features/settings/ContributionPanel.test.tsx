@@ -2,7 +2,7 @@
  * every contribution field, and reports the watcher's separate target-read and PR-open facts
  * with the time it looked — or says no watcher has reported and names the command. */
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, expect, it, vi } from "vitest";
@@ -70,20 +70,27 @@ beforeEach(() => {
   byRepo = {};
   getContributions.mockClear();
   setContribution.mockReset();
-  setContribution.mockImplementation(async (_id: string, body: ContributionWrite) =>
-    setting(body.repo, {
+  setContribution.mockImplementation(async (_id: string, body: ContributionWrite) => {
+    const prev = byRepo[body.repo];
+    const saved = setting(body.repo, {
       method: body.method,
       target_repo: body.target_repo ?? null,
       target_branch: body.target_branch ?? null,
       auto_merge: body.auto_merge ?? false,
       never_sent_paths: body.never_sent_paths ?? [],
-    }),
-  );
+      target_state: prev?.target_state ?? "unknown",
+      target_checked_at: prev?.target_checked_at ?? null,
+      target_can_open_pr: prev?.target_can_open_pr,
+      branches: prev?.branches,
+    });
+    byRepo[body.repo] = saved;
+    return saved;
+  });
 });
 
 function mount() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  render(
+  const view = render(
     <QueryClientProvider client={qc}>
       <MemoryRouter>
         <ProjectProvider>
@@ -92,6 +99,7 @@ function mount() {
       </MemoryRouter>
     </QueryClientProvider>,
   );
+  return { qc, ...view };
 }
 
 it("renders one block per repository and saves each field", async () => {
@@ -143,7 +151,7 @@ it("reads a repository's stored setting into its fields", async () => {
   expect(block.getByLabelText("Paths never sent")).toHaveValue("vendor/\ndocs/internal.md");
 });
 
-it("shows separately that the watcher can read the target and open a PR there, with the time", async () => {
+it("shows not checked when the target is readable and nobody has checked opening a PR", async () => {
   const checkedAt = "2027-01-01T10:00:00+00:00";
   byRepo = {
     "github.com/acme/web": setting("github.com/acme/web", {
@@ -154,18 +162,59 @@ it("shows separately that the watcher can read the target and open a PR there, w
     }),
   };
   mount();
-  const read = await screen.findByTestId("contribution-can-read");
-  expect(read).toHaveTextContent("Watcher can read target: yes");
-  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
-    "Watcher can open a PR there: yes",
+  expect(await screen.findByTestId("contribution-can-read")).toHaveTextContent(
+    "Watcher can read target: yes",
   );
-  const time = screen.getByText(checkedAt);
+  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
+    "Watcher can open a PR there: not checked",
+  );
+  const time = screen.getByTitle(checkedAt);
   expect(time.tagName).toBe("TIME");
   expect(time).toHaveAttribute("dateTime", checkedAt);
+  expect(time.textContent).toMatch(/ago$/);
+  expect(time.textContent).not.toContain(checkedAt);
+  expect(screen.queryByText(checkedAt)).not.toBeInTheDocument();
   expect(screen.queryByTestId("contribution-no-watcher")).not.toBeInTheDocument();
 });
 
-it("shows an unreadable target as neither readable nor PR-open", async () => {
+it("shows whether a PR can be opened independently of whether the target is readable", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_state: "unreadable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+      target_can_open_pr: true,
+    }),
+  };
+  const first = mount();
+  expect(await screen.findByTestId("contribution-can-read")).toHaveTextContent(
+    "Watcher can read target: no",
+  );
+  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
+    "Watcher can open a PR there: yes",
+  );
+  first.unmount();
+
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_state: "readable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+      target_can_open_pr: false,
+    }),
+  };
+  mount();
+  expect(await screen.findByTestId("contribution-can-read")).toHaveTextContent(
+    "Watcher can read target: yes",
+  );
+  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
+    "Watcher can open a PR there: no",
+  );
+});
+
+it("shows not checked for an unreadable target when no PR value was stored", async () => {
   byRepo = {
     "github.com/acme/web": setting("github.com/acme/web", {
       method: "fork",
@@ -179,7 +228,7 @@ it("shows an unreadable target as neither readable nor PR-open", async () => {
     "Watcher can read target: no",
   );
   expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
-    "Watcher can open a PR there: no",
+    "Watcher can open a PR there: not checked",
   );
 });
 
@@ -225,10 +274,185 @@ it("lists target branches with merge counts and picks one", async () => {
 });
 
 it("says when no branch list has been reported", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", { method: "fork" }),
+  };
   mount();
   expect(
     await screen.findByTestId("contribution-branches-empty"),
   ).toHaveTextContent("No branch list with merge counts has been reported yet");
+});
+
+it("shows only the method, its hint and save for an ordinary repository", async () => {
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  expect(await block.findByLabelText("Method")).toHaveValue("own");
+  expect(
+    block.getByText("Branches are pushed here and finished work goes nowhere else."),
+  ).toBeInTheDocument();
+  expect(block.getByRole("button", { name: "Save contribution" })).toBeInTheDocument();
+  expect(block.queryByLabelText("Target repository")).not.toBeInTheDocument();
+  expect(block.queryByLabelText("Target branch")).not.toBeInTheDocument();
+  expect(block.queryByText("Target branches")).not.toBeInTheDocument();
+  expect(
+    block.queryByRole("checkbox", { name: "Clean updates merge by themselves" }),
+  ).not.toBeInTheDocument();
+  expect(block.queryByLabelText("Paths never sent")).not.toBeInTheDocument();
+  expect(block.queryByTestId("contribution-watcher")).not.toBeInTheDocument();
+});
+
+it("does not claim a watcher state for a method that is not saved", async () => {
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  await userEvent.setup().selectOptions(await block.findByLabelText("Method"), "fork");
+  expect(block.getByLabelText("Target repository")).toBeInTheDocument();
+  expect(block.queryByTestId("contribution-watcher")).not.toBeInTheDocument();
+});
+
+it("saving own sends the stored target, branch, merge flag and paths", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "release",
+      auto_merge: true,
+      never_sent_paths: ["vendor/"],
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  const user = userEvent.setup();
+  await user.selectOptions(await block.findByLabelText("Method"), "own");
+  expect(block.queryByLabelText("Target repository")).not.toBeInTheDocument();
+  expect(block.queryByTestId("contribution-watcher")).toBeInTheDocument();
+  await user.click(block.getByRole("button", { name: "Save contribution" }));
+  expect(setContribution).toHaveBeenCalledWith("core", {
+    repo: "github.com/acme/web",
+    method: "own",
+    target_repo: "github.com/upstream/project",
+    target_branch: "release",
+    auto_merge: true,
+    never_sent_paths: ["vendor/"],
+  });
+});
+
+it("hides paths and the PR row for follow, and keeps the stored paths on save", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "follow",
+      target_repo: "github.com/upstream/project",
+      target_branch: "main",
+      never_sent_paths: ["vendor/"],
+      target_state: "readable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+      target_can_open_pr: true,
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  expect(await block.findByLabelText("Target repository")).toBeInTheDocument();
+  expect(block.queryByLabelText("Paths never sent")).not.toBeInTheDocument();
+  expect(block.queryByTestId("contribution-can-open-pr")).not.toBeInTheDocument();
+  expect(block.getByTestId("contribution-can-read")).toHaveTextContent("Watcher can read target: yes");
+  await userEvent.setup().click(block.getByRole("button", { name: "Save contribution" }));
+  expect(setContribution).toHaveBeenCalledWith(
+    "core",
+    expect.objectContaining({
+      method: "follow",
+      target_repo: "github.com/upstream/project",
+      never_sent_paths: ["vendor/"],
+    }),
+  );
+});
+
+it("saves shared with this repository as the target and restores the previous target", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "main",
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  const user = userEvent.setup();
+  await user.selectOptions(await block.findByLabelText("Method"), "shared");
+  const target = block.getByLabelText("Target repository");
+  expect(target).toHaveValue("github.com/acme/web");
+  expect(target).toHaveProperty("readOnly", true);
+  await user.click(block.getByRole("button", { name: "Save contribution" }));
+  expect(setContribution).toHaveBeenCalledWith(
+    "core",
+    expect.objectContaining({
+      repo: "github.com/acme/web",
+      method: "shared",
+      target_repo: "github.com/acme/web",
+      target_branch: "main",
+    }),
+  );
+  await user.selectOptions(block.getByLabelText("Method"), "fork");
+  expect(block.getByLabelText("Target repository")).toHaveValue("github.com/upstream/project");
+  await user.selectOptions(block.getByLabelText("Method"), "shared");
+  await user.selectOptions(block.getByLabelText("Method"), "follow");
+  expect(block.getByLabelText("Target repository")).toHaveValue("github.com/upstream/project");
+  expect(block.getByLabelText("Target repository")).toHaveProperty("readOnly", false);
+});
+
+it("keeps Saved after the mutation's data arrives, until the next edit", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "main",
+      target_state: "readable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+    }),
+  };
+  const { qc } = mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  const user = userEvent.setup();
+  const branch = await block.findByLabelText("Target branch");
+  await user.clear(branch);
+  await user.type(branch, "release");
+  await user.click(block.getByRole("button", { name: "Save contribution" }));
+  expect(await block.findByRole("button", { name: "Saved" })).toBeInTheDocument();
+  await qc.invalidateQueries({ queryKey: ["contributions", "core"] });
+  await waitFor(() => {
+    expect(block.getByRole("button", { name: "Saved" })).toBeInTheDocument();
+  });
+  expect(block.getByLabelText("Target branch")).toHaveValue("release");
+  await user.type(block.getByLabelText("Target branch"), "2");
+  expect(block.getByRole("button", { name: "Save contribution" })).toBeInTheDocument();
+});
+
+it("keeps unsaved text when a refetch brings a new watcher time", async () => {
+  const repo = "github.com/acme/web";
+  byRepo = {
+    [repo]: setting(repo, {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "main",
+      target_state: "readable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+    }),
+  };
+  const { qc } = mount();
+  const block = within(await screen.findByTestId(`contribution-block-${repo}`));
+  const branch = await block.findByLabelText("Target branch");
+  await userEvent.setup().type(branch, "-wip");
+  expect(branch).toHaveValue("main-wip");
+  byRepo[repo] = setting(repo, {
+    method: "fork",
+    target_repo: "github.com/upstream/project",
+    target_branch: "main",
+    target_state: "readable",
+    target_checked_at: "2027-01-01T12:30:00+00:00",
+  });
+  await qc.invalidateQueries({ queryKey: ["contributions", "core", repo] });
+  await waitFor(() => {
+    expect(block.getByTitle("2027-01-01T12:30:00+00:00")).toBeInTheDocument();
+  });
+  expect(block.getByLabelText("Target branch")).toHaveValue("main-wip");
 });
 
 it("shows the server's refusal when a save is rejected", async () => {

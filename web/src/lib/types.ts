@@ -5817,6 +5817,10 @@ export interface ContributionSetting {
   target_state: ContributionTargetState;
   /** When the watcher last read the target, or null when none has reported. */
   target_checked_at: string | null;
+  /** Whether the watcher can open a PR on the target. A separate fact from
+   * `target_state`: true and false are answers, and null or absent means nobody
+   * has checked. Older servers omit it. Never derived from readability. */
+  target_can_open_pr?: boolean | null;
   /** Target branches the watcher/setup saw, busiest first, with merged-PR counts. Optional:
    * an older server or one with no branch report omits it. */
   branches?: ContributionBranchCount[];

@@ -64,6 +64,28 @@ function draftFrom(setting: ContributionSetting): Draft {
   };
 }
 
+function draftsEqual(a: Draft, b: Draft): boolean {
+  return (
+    a.method === b.method &&
+    a.target_repo === b.target_repo &&
+    a.target_branch === b.target_branch &&
+    a.auto_merge === b.auto_merge &&
+    a.never_sent_paths === b.never_sent_paths
+  );
+}
+
+/** What a save sends. `own` hides every other field, and `follow` hides the paths,
+ * so those saves repeat the stored values instead of blanking them. `shared`'s
+ * target is the repository itself. */
+function draftToSave(setting: ContributionSetting, draft: Draft): Draft {
+  if (draft.method === "own") return { ...draftFrom(setting), method: "own" };
+  if (draft.method === "follow") {
+    return { ...draft, never_sent_paths: (setting.never_sent_paths ?? []).join("\n") };
+  }
+  if (draft.method === "shared") return { ...draft, target_repo: setting.repo };
+  return draft;
+}
+
 function bodyFrom(repo: string, draft: Draft): ContributionWrite {
   const targetRepo = draft.target_repo.trim();
   const targetBranch = draft.target_branch.trim();
@@ -77,10 +99,19 @@ function bodyFrom(repo: string, draft: Draft): ContributionWrite {
   };
 }
 
-/** Settings → Project → Where work goes (GRPH-3559, P170). One block per project repository:
- * its contribution method, target, branch list with merge counts, whether clean updates merge
- * by themselves, the paths never sent, and what the watcher last reported. With no watcher
- * report the target is not shown as readable, and the panel names the command that starts one. */
+/** The PR-open fact. Absent and null are "not checked" — never a guess from readability. */
+function prFact(value: boolean | null | undefined): "yes" | "no" | "not checked" {
+  if (value === true) return "yes";
+  if (value === false) return "no";
+  return "not checked";
+}
+
+/** Settings → Project → Where work goes (GRPH-3559, P170). One block per project repository.
+ * `own` shows the method, its hint and Save; fork, follow and shared also show the target,
+ * the branch list, and whether clean updates merge by themselves. Follow sends nothing, so
+ * it hides the paths and the PR row. The watcher box follows the saved method. Reading the
+ * target and opening a PR there are separate facts. With no watcher report the target is
+ * not shown as readable, and the panel names the command that starts one. */
 export function ContributionPanel() {
   const { active } = useProjectCtx();
   if (!active) return null;
@@ -111,11 +142,25 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
   const setting = query.data;
   const [draft, setDraft] = React.useState<Draft | null>(null);
   const [saved, setSaved] = React.useState(false);
+  // The last draft that matched the server. A refetch may replace `setting` while a
+  // person is still typing in another repository; only a clean draft takes the new value.
+  const draftRef = React.useRef<Draft | null>(null);
+  const baselineRef = React.useRef<Draft | null>(null);
+  // The target a fork or follow had before `shared` forced the repository itself.
+  const priorTarget = React.useRef<string | null>(null);
 
   React.useEffect(() => {
-    if (setting) {
-      setDraft(draftFrom(setting));
-      setSaved(false);
+    if (!setting) return;
+    const next = draftFrom(setting);
+    const currentDraft = draftRef.current;
+    const baseline = baselineRef.current;
+    const unsaved =
+      baseline !== null && currentDraft !== null && !draftsEqual(currentDraft, baseline);
+    if (unsaved) return;
+    baselineRef.current = next;
+    if (currentDraft === null || !draftsEqual(currentDraft, next)) {
+      draftRef.current = next;
+      setDraft(next);
     }
   }, [setting]);
 
@@ -151,22 +196,58 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
   const readable = setting.target_state === "readable";
   const branches = setting.branches ?? [];
   const selectedMethod = CONTRIBUTION_METHODS.find((m) => m.value === current.method);
+  const draftMethod = current.method;
+  const savedMethod = setting.method;
+  // The form follows the method being edited. The watcher follows the method already
+  // stored, so picking a method and not saving it does not claim a watcher state.
+  const showDetails = draftMethod !== "own";
+  const showPaths = draftMethod === "fork" || draftMethod === "shared";
+  const showWatcher = savedMethod !== "own";
+  const showPr =
+    (savedMethod === "fork" || savedMethod === "shared") && draftMethod !== "follow";
+  const sharedTarget = draftMethod === "shared";
 
   function update(patch: Partial<Draft>) {
-    setDraft({ ...current!, ...patch });
+    const next = { ...current!, ...patch };
+    draftRef.current = next;
+    setDraft(next);
     setSaved(false);
   }
 
   function pickMethod(method: ContributionMethod) {
     const patch: Partial<Draft> = { method };
-    // A shared repository's target is the repository itself; fill it so saving does not
-    // ask a person to type their own repository back in.
-    if (method === "shared" && !current!.target_repo.trim()) patch.target_repo = setting!.repo;
+    const self = setting!.repo;
+    if (method === "shared") {
+      // Shared's target is this repository. Remember a different one so leaving
+      // shared does not keep sending the repository as a fork or follow target.
+      const previous = current!.target_repo.trim();
+      if (previous && previous !== self) priorTarget.current = previous;
+      patch.target_repo = self;
+    } else if (
+      (method === "fork" || method === "follow") &&
+      current!.target_repo.trim() === self
+    ) {
+      const restored = priorTarget.current;
+      patch.target_repo = restored && restored !== self ? restored : "";
+    }
     update(patch);
   }
 
   function submit() {
-    save.mutate(bodyFrom(setting!.repo, current!), { onSuccess: () => setSaved(true) });
+    const sending = draftToSave(setting!, current!);
+    draftRef.current = sending;
+    setDraft(sending);
+    save.mutate(bodyFrom(setting!.repo, sending), {
+      onSuccess: (savedSetting) => {
+        // An edit that landed while the request was in flight is still unsaved.
+        if (!draftRef.current || !draftsEqual(draftRef.current, sending)) return;
+        const echoed = draftFrom(savedSetting);
+        baselineRef.current = echoed;
+        draftRef.current = echoed;
+        setDraft(echoed);
+        setSaved(true);
+      },
+    });
   }
 
   return shell(
@@ -194,144 +275,163 @@ function ContributionBlock({ projectId, repo }: { projectId: string; repo: strin
         )}
       </div>
 
-      <div className="mb-2 grid max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
-        <div>
-          <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-target-repo`}>
-            Target repository
+      {showDetails && (
+        <>
+          <div className="mb-2 grid max-w-xl grid-cols-1 gap-2 sm:grid-cols-2">
+            <div>
+              <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-target-repo`}>
+                Target repository
+              </label>
+              <Input
+                id={`${id}-target-repo`}
+                aria-label="Target repository"
+                placeholder="github.com/acme/project"
+                value={sharedTarget ? setting.repo : current.target_repo}
+                readOnly={sharedTarget}
+                disabled={save.isPending}
+                onChange={(e) => {
+                  if (!sharedTarget) update({ target_repo: e.target.value });
+                }}
+              />
+            </div>
+            <div>
+              <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-target-branch`}>
+                Target branch
+              </label>
+              <Input
+                id={`${id}-target-branch`}
+                aria-label="Target branch"
+                placeholder="main"
+                list={branches.length ? branchListId : undefined}
+                value={current.target_branch}
+                disabled={save.isPending}
+                onChange={(e) => update({ target_branch: e.target.value })}
+              />
+              {branches.length > 0 && (
+                <datalist id={branchListId}>
+                  {branches.map((b) => (
+                    <option key={b.name} value={b.name} />
+                  ))}
+                </datalist>
+              )}
+            </div>
+          </div>
+
+          <div className="mb-2">
+            <div className="mb-1 text-[12px] text-faint">Target branches</div>
+            {branches.length > 0 ? (
+              <ul className="space-y-1" data-testid="contribution-branches">
+                {branches.map((b, i) => (
+                  <li key={b.name} className="flex items-center gap-2 text-body text-fg-2">
+                    <button
+                      type="button"
+                      className="font-mono text-[12px] underline-offset-2 hover:underline"
+                      disabled={save.isPending}
+                      onClick={() => update({ target_branch: b.name })}
+                    >
+                      {b.name}
+                    </button>
+                    <span className="text-[12px] text-faint">
+                      {b.merged_count} merged PR{b.merged_count === 1 ? "" : "s"} in the last 30 days
+                    </span>
+                    {i === 0 && b.merged_count > 0 && (
+                      <span className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted">
+                        busiest
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-[12px] text-faint" data-testid="contribution-branches-empty">
+                No branch list with merge counts has been reported yet. Run <code>gban setup</code>{" "}
+                in the checkout to list the target&apos;s branches.
+              </p>
+            )}
+          </div>
+
+          <label className="mb-2 flex cursor-pointer items-start gap-2.5 text-body text-fg-2">
+            <input
+              type="checkbox"
+              className="mt-0.5 accent-accent"
+              aria-label="Clean updates merge by themselves"
+              checked={current.auto_merge}
+              disabled={save.isPending}
+              onChange={(e) => update({ auto_merge: e.target.checked })}
+            />
+            <span>
+              Clean updates merge by themselves
+              <span className="mt-0.5 block text-[12px] leading-snug text-faint">
+                Only after tests pass. With no CI and no test command, a clean update waits for a
+                person.
+              </span>
+            </span>
           </label>
-          <Input
-            id={`${id}-target-repo`}
-            aria-label="Target repository"
-            placeholder="github.com/acme/project"
-            value={current.target_repo}
-            disabled={save.isPending}
-            onChange={(e) => update({ target_repo: e.target.value })}
-          />
-        </div>
-        <div>
-          <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-target-branch`}>
-            Target branch
-          </label>
-          <Input
-            id={`${id}-target-branch`}
-            aria-label="Target branch"
-            placeholder="main"
-            list={branches.length ? branchListId : undefined}
-            value={current.target_branch}
-            disabled={save.isPending}
-            onChange={(e) => update({ target_branch: e.target.value })}
-          />
-          {branches.length > 0 && (
-            <datalist id={branchListId}>
-              {branches.map((b) => (
-                <option key={b.name} value={b.name} />
-              ))}
-            </datalist>
+
+          {showPaths && (
+            <div className="mb-2">
+              <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-paths`}>
+                Paths never sent
+              </label>
+              <Textarea
+                id={`${id}-paths`}
+                aria-label="Paths never sent"
+                rows={2}
+                placeholder={"vendor/\n*.lock"}
+                value={current.never_sent_paths}
+                disabled={save.isPending}
+                onChange={(e) => update({ never_sent_paths: e.target.value })}
+              />
+              <p className="mt-1 text-[12px] text-faint">
+                One path per line (or comma separated); these are left out of work sent to the
+                target.
+              </p>
+            </div>
+          )}
+        </>
+      )}
+
+      {showWatcher && (
+        <div
+          className="mb-3 rounded-[8px] border border-line-2 bg-surface px-2.5 py-2"
+          data-testid="contribution-watcher"
+        >
+          <div className="mb-1 text-[12px] font-medium text-fg-2">Watcher</div>
+          {reported ? (
+            <>
+              <p className="text-body text-fg-2" data-testid="contribution-can-read">
+                Watcher can read target: <strong>{readable ? "yes" : "no"}</strong>
+              </p>
+              {showPr && (
+                <p className="text-body text-fg-2" data-testid="contribution-can-open-pr">
+                  Watcher can open a PR there: <strong>{prFact(setting.target_can_open_pr)}</strong>
+                </p>
+              )}
+              <p className="mt-1 text-[12px] text-faint">
+                Last looked{" "}
+                <time dateTime={checkedAt!} title={checkedAt!}>
+                  {relTime(checkedAt)}
+                </time>
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="text-body text-fg-2" data-testid="contribution-no-watcher">
+                No watcher has reported for this repository&apos;s target yet. Start one with{" "}
+                <code>{WATCHER_COMMAND}</code>.
+              </p>
+              <p className="text-body text-fg-2" data-testid="contribution-can-read">
+                Watcher can read target: <strong>not reported</strong>
+              </p>
+              {showPr && (
+                <p className="text-body text-fg-2" data-testid="contribution-can-open-pr">
+                  Watcher can open a PR there: <strong>not reported</strong>
+                </p>
+              )}
+            </>
           )}
         </div>
-      </div>
-
-      <div className="mb-2">
-        <div className="mb-1 text-[12px] text-faint">Target branches</div>
-        {branches.length > 0 ? (
-          <ul className="space-y-1" data-testid="contribution-branches">
-            {branches.map((b, i) => (
-              <li key={b.name} className="flex items-center gap-2 text-body text-fg-2">
-                <button
-                  type="button"
-                  className="font-mono text-[12px] underline-offset-2 hover:underline"
-                  disabled={save.isPending}
-                  onClick={() => update({ target_branch: b.name })}
-                >
-                  {b.name}
-                </button>
-                <span className="text-[12px] text-faint">
-                  {b.merged_count} merged PR{b.merged_count === 1 ? "" : "s"} in the last 30 days
-                </span>
-                {i === 0 && b.merged_count > 0 && (
-                  <span className="rounded-md border border-line-2 px-1.5 py-0.5 font-mono text-[10px] uppercase tracking-wide text-muted">
-                    busiest
-                  </span>
-                )}
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="text-[12px] text-faint" data-testid="contribution-branches-empty">
-            No branch list with merge counts has been reported yet. Run <code>gban setup</code> in
-            the checkout to list the target&apos;s branches.
-          </p>
-        )}
-      </div>
-
-      <label className="mb-2 flex cursor-pointer items-start gap-2.5 text-body text-fg-2">
-        <input
-          type="checkbox"
-          className="mt-0.5 accent-accent"
-          aria-label="Clean updates merge by themselves"
-          checked={current.auto_merge}
-          disabled={save.isPending}
-          onChange={(e) => update({ auto_merge: e.target.checked })}
-        />
-        <span>
-          Clean updates merge by themselves
-          <span className="mt-0.5 block text-[12px] leading-snug text-faint">
-            Only after tests pass. With no CI and no test command, a clean update waits for a
-            person.
-          </span>
-        </span>
-      </label>
-
-      <div className="mb-2">
-        <label className="mb-1 block text-[12px] text-faint" htmlFor={`${id}-paths`}>
-          Paths never sent
-        </label>
-        <Textarea
-          id={`${id}-paths`}
-          aria-label="Paths never sent"
-          rows={2}
-          placeholder={"vendor/\n*.lock"}
-          value={current.never_sent_paths}
-          disabled={save.isPending}
-          onChange={(e) => update({ never_sent_paths: e.target.value })}
-        />
-        <p className="mt-1 text-[12px] text-faint">
-          One path per line (or comma separated); these are left out of work sent to the target.
-        </p>
-      </div>
-
-      <div className="mb-3 rounded-[8px] border border-line-2 bg-surface px-2.5 py-2" data-testid="contribution-watcher">
-        <div className="mb-1 text-[12px] font-medium text-fg-2">Watcher</div>
-        {reported ? (
-          <>
-            <p className="text-body text-fg-2" data-testid="contribution-can-read">
-              Watcher can read target: <strong>{readable ? "yes" : "no"}</strong>
-            </p>
-            <p className="text-body text-fg-2" data-testid="contribution-can-open-pr">
-              Watcher can open a PR there: <strong>{readable ? "yes" : "no"}</strong>
-            </p>
-            <p className="mt-1 text-[12px] text-faint">
-              Last looked {relTime(checkedAt)}{" "}
-              <time dateTime={checkedAt!} title={checkedAt!}>
-                {checkedAt}
-              </time>
-            </p>
-          </>
-        ) : (
-          <>
-            <p className="text-body text-fg-2" data-testid="contribution-no-watcher">
-              No watcher has reported for this repository&apos;s target yet. Start one with{" "}
-              <code>{WATCHER_COMMAND}</code>.
-            </p>
-            <p className="text-body text-fg-2" data-testid="contribution-can-read">
-              Watcher can read target: <strong>not reported</strong>
-            </p>
-            <p className="text-body text-fg-2" data-testid="contribution-can-open-pr">
-              Watcher can open a PR there: <strong>not reported</strong>
-            </p>
-          </>
-        )}
-      </div>
+      )}
 
       <div className="flex items-center gap-2">
         <Button type="button" size="sm" disabled={save.isPending} onClick={submit}>
