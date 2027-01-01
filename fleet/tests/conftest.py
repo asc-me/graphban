@@ -1052,6 +1052,12 @@ def _quiet_github_budget(monkeypatch, tmp_path_factory):
     # GRPH-3384: stored GitHub answers go to a temp tree, never the real `~/.graphban`.
     store = tmp_path_factory.getbasetemp() / "github-reads" / uuid.uuid4().hex
     monkeypatch.setattr(github_etags, "root", lambda: store)
+    # GRPH-3692: the label passes drains share, likewise; and no setting from the shell.
+    from gbfleet import pr_labels
+
+    labels = tmp_path_factory.getbasetemp() / "pr-labels" / uuid.uuid4().hex
+    monkeypatch.setattr(pr_labels, "root", lambda: labels)
+    monkeypatch.delenv(pr_labels.SETTING, raising=False)
     monkeypatch.setattr(github_budget, "snapshot", lambda _repo: None)
     yield
     github_budget.reset()

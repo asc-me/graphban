@@ -151,7 +151,9 @@ const CORE: LiveRoom = {
     },
   ),
   unheld: unheld([
-    unheldTicket("CORE-101", "Spec the retention window", "spec", "next", { prd: "CORE-P2" }),
+    unheldTicket("CORE-101", "Spec the retention window", "spec", "next", {
+      prd: "CORE-P2", question_state: "response_needed",
+    }),
     unheldTicket("CORE-102", "Page the item list", "plan", "next", { prd: "CORE-P1" }),
   ]),
   prds: [
@@ -196,10 +198,10 @@ const OPS: LiveRoom = {
   board: board(
     [
       agent("OPS-A1", "builder-4", [
-        holding("OPS-301", "Rotate the runner images", "build", { escalated: true, kind: "chore" }),
+        holding("OPS-301", "Rotate the runner images", "build", { question_state: "response_needed", kind: "chore" }),
       ], { model: "fable" }),
       agent("OPS-A2", "builder-5", [
-        holding("OPS-302", "Alert on a stuck drain", "build", { bounces: 2, prd: "OPS-P1" }),
+        holding("OPS-302", "Alert on a stuck drain", "build", { bounces: 2, escalated: true, prd: "OPS-P1" }),
       ], { vendor: "xai", model: "grok" }),
     ],
     0,
