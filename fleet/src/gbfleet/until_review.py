@@ -384,6 +384,43 @@ def _track_exits(exited: dict[str, dict], finished: list) -> None:
             exited.setdefault(item, {"child": label, "branch": str(child.branch or "")})
 
 
+#: GRPH-3693: `item -> (refusal text, first seen)`. The same refusal for this long goes to a person.
+_HANDOFF_REFUSALS: dict[str, tuple[str, float]] = {}
+HANDOFF_REFUSAL_LIMIT = 3600.0
+
+
+def _note_handoff_refusal(planner: Graphban, item: str, said: str, agent_id: str) -> None:
+    """Write the server's refusal on the task; after an hour of the same one, block it.
+
+    A new refusal text restarts the hour. The block carries the server's own words, so
+    the task shows on Triage instead of only in the drain's log.
+    """
+    now = time.time()
+    prior = _HANDOFF_REFUSALS.get(item)
+    if prior is None or prior[0] != said:
+        _HANDOFF_REFUSALS[item] = (said, now)
+        args: dict = {"id": item, "evidence": [{"kind": "note", "detail": (
+            f"gbfleet: moving {item} to review was refused: {said}")}]}
+    elif now - prior[1] >= HANDOFF_REFUSAL_LIMIT:
+        args = {"id": item, "status": "blocked",
+                "blocker": f"needs a person: the move to review was refused for an hour: {said}",
+                "evidence": [{"kind": "note", "detail": (
+                    f"gbfleet: the move to review was refused for an hour with the same "
+                    f"answer, handed to a person: {said}")}]}
+    else:
+        return
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        planner.call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("exited_handoff_note_refused", item=item,
+                     detail=f"{item}: recording the refusal was refused: {exc}")
+        return
+    if args.get("status") == "blocked":
+        _HANDOFF_REFUSALS.pop(item, None)
+
+
 def _hand_exited_to_review(planner: Graphban, item: str, seen: dict, head: str, url: str,
                            agent_id: str) -> bool:
     """Move an exited child's green item to `review`. False when the server refused."""
@@ -400,7 +437,9 @@ def _hand_exited_to_review(planner: Graphban, item: str, seen: dict, head: str, 
         observe.emit("exited_handoff_refused", item=item,
                      detail=f"{item}: moving it to review after {seen['child']} exited was "
                             f"refused: {exc}")
+        _note_handoff_refusal(planner, item, str(exc), agent_id)
         return False
+    _HANDOFF_REFUSALS.pop(item, None)
     observe.emit("exited_handoff", item=item, commit=head, detail=note)
     return True
 

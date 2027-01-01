@@ -42,8 +42,33 @@ is the editor below. Read shows the rendered text in one column.
 - **No Edit:** a closed PRD and a person who cannot write have no Edit; `?view=edit` opens
   Read. **Snapshot** shows in Edit; **Save** shows in Edit, and in Read when there is
   unsaved text.
+- **Unsaved text** lives in the open page only (no browser storage, nothing on the server)
+  and survives any number of Read / Edit switches. Read shows it under "Not saved yet"
+  with a **Save** button. Leaving with it asks first: a link inside the app or Back opens
+  a "Stay" / "Leave without saving" dialog; closing or reloading gets the browser's own
+  question. `BrowserRouter` is not a data router, so `useBlocker` is not used: the guard
+  is `lib/useLeaveGuard.ts`. While text is unsaved it keeps a history entry on the same
+  address, so Back asks without leaving the page. If the PRD changes on the server
+  meanwhile, the text is kept and the page says so.
+- **A newer draft:** an edited approved PRD is a draft row. Read says "You are reading a
+  draft of the next version. Version N is the approved one." with a link to that
+  version's text (from the versions the page loads) and a way back.
 
 ## PRD editor (`/prds/:id`, Edit)
+
+- **Scroll together** (`useScrollTogether.ts`): with the Preview tab open, scrolling the
+  source brings the same section into view in the preview, and the reverse. Headings are
+  matched by order, not text; a `#` line inside a code fence or comment is not a heading; with
+  a different number on each side the unmatched ones move nothing. Heading positions in the
+  wrapped textarea are measured on a hidden copy with the same width and font, again when the
+  text or width changes (not per scroll); the scroll our own code causes is ignored. The
+  "Scroll together" switch beside the tabs is on at the start and remembered in the browser
+  (`gb.prd.scrollTogether`). On a phone, one pane shows at a time: the switch is hidden and
+  nothing follows.
+- **Assist menu:** Expand, Generate risks and Summarize are one **Assist** menu button (the
+  shared dropdown menu, so arrows and Escape work). The result is added to the text and is
+  not saved; the button names the one running. On a closed PRD it is disabled and says why.
+  Grill stays a button of its own.
 
 **`approved` is reached, never set.** It is earned by finishing the grill; a PATCH that
 tries to set it directly is refused (`services/prds.py` — "approved is reached by
