@@ -1,15 +1,15 @@
 """spec review setting: required or not, with the reason it was turned off (GRPH-3465).
 
 Revision ID: 0370
-Revises: 0369
+Revises: 0370
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0370"
-down_revision: Union[str, None] = "0369"
+revision: str = "0371"
+down_revision: Union[str, None] = "0370"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
