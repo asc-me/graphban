@@ -46,6 +46,11 @@ KNOWN_WRITERS = {
     ("until_delegate.py", "text"),
     ("until_notices.py", "text"),
     ("until_review.py", "f'planner decision: duplicate or superseded — {detail}'"),
+    # GRPH-3693. `_note_handoff_refusal` blocks a task whose move to review was
+    # refused for an hour. `test_handoff_refusal_blocker_names_a_person` holds
+    # that sentence to the server rule.
+    ("until_review.py",
+     "f'needs a person: the move to review was refused for an hour: {said}'"),
     # Not a write: the no-progress backstop's local record of an item's current blocker,
     # read from the server row. `test_no_progress_record_is_not_sent` holds it to that.
     ("until_notices.py", "str((row or {}).get('blocker') or '')"),
@@ -259,11 +264,30 @@ def test_push_hold_is_accepted_and_carries_the_mark_the_server_reads():
     assert push_hold_block(text), text
 
 
+def _until_review_joined(prefix: str) -> ast.JoinedStr:
+    """The one f-string blocker `until_review.py` writes that starts with `prefix`."""
+    found = [v for name, v, _ in _writers()
+             if name == "until_review.py" and isinstance(v, ast.JoinedStr)
+             and ast.unparse(v).startswith(f"f'{prefix}")]
+    assert len(found) == 1, [ast.unparse(v) for v in found]
+    return found[0]
+
+
 def test_planner_decision_blocker_names_a_decision():
-    [value] = [v for name, v, _ in _writers() if name == "until_review.py"
-               and isinstance(v, ast.JoinedStr)]
+    value = _until_review_joined("planner decision:")
     head = value.values[0]
     assert isinstance(head, ast.Constant) and isinstance(head.value, str)
+    assert _accepted(head.value), head.value
+
+
+def test_handoff_refusal_blocker_names_a_person():
+    """GRPH-3693. After an hour of the same review-move refusal, the drain
+    writes `needs a person: …` with the server's own words. The prefix alone
+    must pass the real blocker rule, or the hour-long handoff is refused."""
+    value = _until_review_joined("needs a person:")
+    head = value.values[0]
+    assert isinstance(head, ast.Constant) and isinstance(head.value, str)
+    assert head.value.startswith("needs a person:"), head.value
     assert _accepted(head.value), head.value
 
 

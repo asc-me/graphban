@@ -213,7 +213,7 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
   it("leaves an open PRD editable", async () => {
     await show("draft");
     expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
-    expect(screen.getByRole("button", { name: "Expand" })).toBeEnabled();
+    expect(screen.getByTestId("prd-assist")).toBeEnabled();
     expect(screen.getByTestId("prd-grill")).toBeEnabled();
   });
 });
