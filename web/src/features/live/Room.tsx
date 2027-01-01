@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { formatCount } from "@/lib/format";
@@ -23,10 +23,16 @@ import {
 
 export type RoomsView = "stage" | "prd";
 
+/** One project a room links to or is linked from: its id to open, and the name to show. */
+export interface RoomLink {
+  id: string;
+  label: string;
+}
+
 /** Projects a room links to or is linked from, named by their tags when known. */
 export interface RoomLinks {
-  to: string[];
-  from: string[];
+  to: RoomLink[];
+  from: RoomLink[];
 }
 
 interface RoomProps {
@@ -48,6 +54,8 @@ interface RoomProps {
   latest?: TicketMove | null;
   reduced: boolean;
   onOpenAlone: () => void;
+  /** Clicking a linked project's name opens that project's room. */
+  onOpenRoom?: (projectId: string) => void;
   onHide: () => void;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
@@ -109,6 +117,7 @@ export function Room({
   latest,
   reduced,
   onOpenAlone,
+  onOpenRoom,
   onHide,
   onTicket,
 }: RoomProps) {
@@ -161,11 +170,39 @@ export function Room({
             >
               {links.to.length > 0 && (
                 <span data-testid="room-linked-to" className="text-st-next">
-                  Linked to {links.to.join(", ")}
+                  Linked to{" "}
+                  {links.to.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
                 </span>
               )}
               {links.to.length > 0 && links.from.length > 0 && " · "}
-              {links.from.length > 0 && <>Linked from {links.from.join(", ")}</>}
+              {links.from.length > 0 && (
+                <span data-testid="room-linked-from">
+                  Linked from{" "}
+                  {links.from.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
+                </span>
+              )}
             </span>
           )}
         </div>
