@@ -127,7 +127,9 @@ def test_a_path_the_service_calls_relative_is_resolved(monkeypatch, tmp_path):
 
     forwarded = _absolute_service_repo(
         ["gbfleet", "service", "install", "--", "--repo", "/r", "--on", "target-moved"])
-    assert forwarded[forwarded.index("--repo") + 1] == "D:/r"
+    # Windows spells the resolved path with a backslash. Compare the string
+    # pathlib would hand the service, not a POSIX spelling of it.
+    assert forwarded[forwarded.index("--repo") + 1] == str(Path("D:/r"))
 
 
 def test_service_install_leaves_an_absolute_repo_as_written(fake, tmp_path):
