@@ -131,6 +131,13 @@ the release notes. To publish without a full pass, an owner passes `--override-b
 line to the notes already on GitHub. Those notes are read first; if `gh` cannot read them,
 `publish` stops before uploading anything, because editing would replace them with the one line.
 
+## A release needs its tasks done
+
+`publish` reads the status of the tasks in the release from Graphban and refuses if one is
+not `done` or is marked `partial`. Each read waits up to 60 seconds and is tried twice. If
+the server still does not answer, the release is refused and the message says how long it
+waited. That run tagged nothing, so run `publish` again.
+
 ## Recording a release with Graphban
 
 `publish` records each box release it publishes (GRPH-3489): after the GitHub Release exists it sends

@@ -5267,6 +5267,147 @@ def _is_pending_decisions_heading(title: str) -> bool:
 #: `classify_section`.
 _FRAMING_MARKER = re.compile(r"<!--\s*framing\s*-->", re.IGNORECASE)
 _BUILDABLE_MARKER = re.compile(r"<!--\s*buildable\s*-->", re.IGNORECASE)
+#: A backslash escape, an HTML comment or a backtick run: whichever starts first wins.
+_MARKER_TOKEN = re.compile(r"\\.|(?P<comment><!--.*?-->)|(?P<ticks>`+)", re.DOTALL)
+#: A code fence, indented or not. A backtick fence's info string cannot hold a backtick, so
+#: a line starting with a ```` ```span``` ```` is prose.
+_MARKER_FENCE = re.compile(r"\s*(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
+#: The container markers a line can carry ahead of its content: a blockquote `>`, and a
+#: list bullet or number. A fence or a code span can sit behind any mix of them
+#: (`- ```` `, `> 1. ```` `, `- > ```` `), so they are read off before the content is.
+_QUOTE_MARK = re.compile(r"[ \t]*> ?")
+_LIST_MARK = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
+#: Content that starts a new block, which an inline code span cannot reach across.
+_BLOCK_START = re.compile(r"\s*(?:$|<!--|#{1,6}\s|\|)")
+_HEADING_LINE = re.compile(r"\s*#{1,6}\s")
+#: A line whose block start is an HTML comment. It still belongs to an open code span
+#: when that span's closer sits on the same line (`Example \`a` / `<!-- framing -->\``).
+_HTML_BLOCK_LINE = re.compile(r"\s*<!--")
+
+
+def _marker_line(line: str) -> tuple[int, bool, str]:
+    """`(blockquote depth, opens a list item, content)` for one line outside a fence."""
+    depth, item, rest = 0, False, line
+    while True:
+        if mark := _QUOTE_MARK.match(rest):
+            depth += 1
+        elif mark := _LIST_MARK.match(rest):
+            item = True
+        else:
+            return depth, item, rest
+        rest = rest[mark.end():]
+
+
+def _fence_end(lines: list[str], start: int, fence: str, depth: int) -> int:
+    """Index of the first line after a fence whose first content line is `start`.
+
+    Only a closing fence ends it. How the lines between are indented does not: an
+    example under a list item is often indented less than the item, and it is still
+    the example. List markers are not read off here, so a `- ```` ` line inside a
+    fence is code, not its closer.
+
+    A fence opened `depth` blockquotes deep needs those `>` on each of its lines, so it
+    also ends where the quote does, and a `> ```` ` line inside a fence that is not
+    quoted is code.
+    """
+    for at in range(start, len(lines)):
+        rest = lines[at]
+        for _ in range(depth):
+            mark = _QUOTE_MARK.match(rest)
+            if not mark:
+                return at
+            rest = rest[mark.end():]
+        closer = rest.strip()
+        if closer.startswith(fence) and not closer.strip(fence[0]):
+            return at + 1
+    return len(lines)
+
+
+def _span_closes_on(block_lines: list[str], line: str) -> bool:
+    """True when `line` holds the closer of a backtick span opened above it.
+
+    Cutting the line off at `_BLOCK_START` would leave the opener unclosed, so a marker
+    on this line would read as a declaration. A closer that is not on this line still
+    does not reach back: a run with no closer in the block is literal text.
+    """
+    if not block_lines:
+        return False
+    before = "\n".join(block_lines)
+    text = before + "\n" + line
+    boundary = len(before)
+    pos = 0
+    while token := _MARKER_TOKEN.search(text, pos):
+        pos = token.end()
+        if ticks := token.group("ticks"):
+            closer = re.compile(rf"(?<!`){ticks}(?!`)").search(text, pos)
+            if closer:
+                if token.start() < boundary < closer.end():
+                    return True
+                pos = closer.end()
+    return False
+
+
+def _marker_blocks(body: str) -> list[str]:
+    """`body` without its fenced code, cut where an inline code span has to end.
+
+    Each line is read without its container markers, so a fence that opens on a list
+    item or inside a blockquote is a fence, and a code span runs on across the lines
+    of one quoted paragraph. A list item, a deeper quote, a blank line, a heading and a
+    table row each start a new block. So does a `<!--` line, unless it closes a code
+    span opened above it.
+
+    Indentation alone is never code. A marker indented under a list item is a
+    declaration, and the reading page (`web/src/lib/markdown.tsx`) draws no indented
+    code block either.
+    """
+    lines = body.splitlines()
+    blocks: list[list[str]] = [[]]
+    quoted = 0     # blockquote depth of the paragraph above
+    para = False   # the line above is paragraph text, which an unquoted line continues
+    at = 0
+    while at < len(lines):
+        depth, item, content = _marker_line(lines[at])
+        at += 1
+        opened = _MARKER_FENCE.match(content)
+        if opened:
+            at = _fence_end(lines, at, opened.group("fence"), depth)
+            blocks.append([])
+            quoted, para = depth, False
+            continue
+        starts_block = item or depth > quoted or (depth < quoted and not para)
+        if not starts_block and _BLOCK_START.match(content):
+            starts_block = not (_HTML_BLOCK_LINE.match(content)
+                                and _span_closes_on(blocks[-1], content))
+        if starts_block:
+            blocks.append([])
+            quoted = depth
+        blocks[-1].append(content)
+        para = bool(content.strip()) and not _HEADING_LINE.match(content)
+    return ["\n".join(block) for block in blocks]
+
+
+def _section_marker(body: str) -> str | None:
+    """The first real marker in a section: "framing", "buildable" or None (GRPH-3663).
+
+    A marker quoted in inline code or a fenced block is an example, not a declaration.
+    A fence or a span behind a list marker or inside a blockquote is still code, and a
+    code span may close on the marker's own line.
+    """
+    for block in _marker_blocks(body):
+        pos = 0
+        while token := _MARKER_TOKEN.search(block, pos):
+            pos = token.end()
+            if comment := token.group("comment"):
+                if _FRAMING_MARKER.search(comment):
+                    return "framing"
+                if _BUILDABLE_MARKER.search(comment):
+                    return "buildable"
+            elif ticks := token.group("ticks"):
+                # A run with no closer of the same length is literal text.
+                closer = re.compile(rf"(?<!`){ticks}(?!`)").search(block, pos)
+                if closer:
+                    pos = closer.end()
+    return None
 
 
 def classify_section(title: str, body: str = "") -> tuple[bool, str]:
@@ -5277,6 +5418,9 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     buildable section read as framing is work that silently stops being counted. Anyone
     disbelieving a coverage report should be able to see WHY, rather than reading the
     allowlist and guessing.
+
+    A marker inside inline code or a fenced block does not count, and of two real markers
+    the first wins (GRPH-3663).
 
     **The marker wins over the name** (GRPH-247). An allowlist of exact headings cannot keep
     up with prose sections people invent — three approved PRDs already carry framing
@@ -5301,9 +5445,10 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     as work because `goalsandnongoals` is not a key. A part that is not a framing key
     keeps the heading buildable. The markers above still win.
     """
-    if _FRAMING_MARKER.search(body or ""):
+    marker = _section_marker(body or "")
+    if marker == "framing":
         return False, "marked <!-- framing -->"
-    if _BUILDABLE_MARKER.search(body or ""):
+    if marker == "buildable":
         return True, "marked <!-- buildable -->"
     if _section_key(title) in _PROSE_SECTIONS:
         return False, "a conventional framing heading"

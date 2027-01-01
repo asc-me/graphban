@@ -1136,6 +1136,19 @@ names the provider and the model. Providers are read from `~/.config/opencode` a
 was exported in one terminal, so a provider it needs belongs in the config file, with the
 key as `{env:NAME}` or stored by `opencode auth login`.
 
+**The company an OpenCode child is recorded under comes from the model name** (GRPH-3689), not
+from the harness, so review diversity and measured results compare who made the model:
+
+| model | company |
+|---|---|
+| `openscale/deepseek/<model>` (three parts) | the middle part, `deepseek` |
+| `xai/<model>`, `openai/<model>` | the provider |
+| `opencode/deepseek-<model>` (a reseller: `opencode`, `opencode-go`, `openscale`, `openrouter`, `github-copilot`) | the known model family, `deepseek` |
+| anything else | the provider's own name |
+
+With no model named the company is unknown and `opencode` is recorded. Older attempts are not
+rewritten.
+
 There is no MCP allowlist flag. The adapter turns the operator's global servers off by name in
 the seat file, ignores the project's config (its `AGENTS.md` is still read), and removes `mcp` from `OPENCODE_CONFIG_CONTENT`,
 which outranks the seat file. Settings an administrator manages outrank all of these and are
