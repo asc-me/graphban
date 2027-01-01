@@ -252,5 +252,5 @@ def test_reporting_is_derived_from_the_reader_not_a_second_declaration():
     assert reports_tokens("claude") is True
     assert reports_tokens("grok") is True
     assert [n for n in ADAPTERS if reports_tokens(n)] == [
-        "agy", "claude", "codex", "dsh", "gbagent", "grok", "qwen-code"]
+        "agy", "claude", "codex", "dsh", "gbagent", "grok", "opencode", "qwen-code"]
     assert reports_tokens("no-such-adapter") is False

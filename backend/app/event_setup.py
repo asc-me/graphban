@@ -9,8 +9,9 @@ from __future__ import annotations
 
 
 def setup() -> None:
-    from app.services import events, handles, observations, project_sync_outbox
+    from app.services import events, handles, keys, observations, project_sync_outbox
 
     events.register_handler("project_handle", handles.project_handle)
     events.register_handler("note_event", project_sync_outbox.note_event)
     events.register_handler("on_refusal", observations.on_refusal)
+    events.register_handler("resolve_key", keys.resolve)

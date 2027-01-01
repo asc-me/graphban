@@ -288,6 +288,8 @@ export interface MachineHarness {
   /** `current` is inside 24h. `not_tested_recently` keeps the old state and is not signed in. */
   freshness?: string;
   tested_at?: string | null;
+  /** When the harness last tested `available`, kept beside a later failure. */
+  last_available_at?: string | null;
   /** When the box took the result. The page shows `tested_at`, not this. */
   received_at?: string | null;
   /** The last result the box holds. Empty is not a pass. */

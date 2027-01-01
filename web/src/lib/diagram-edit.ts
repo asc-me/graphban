@@ -1339,10 +1339,23 @@ export function setDataClasses(text: string, box: string, classes: string[]): st
  *  the line is removed. */
 export function setLinkLabel(text: string, a: string, b: string,
                              label: { auth?: string; transit?: string }): string {
-  const own = new RegExp(`^\\s*%%\\s*link\\s+${escapeRe(a)}\\s*>\\s*${escapeRe(b)}\\s*:`);
+  // A label written in either direction is the connection's one label: drop both lines.
+  const own = new RegExp(
+    `^\\s*%%\\s*link\\s+(?:${escapeRe(a)}\\s*>\\s*${escapeRe(b)}|${escapeRe(b)}\\s*>\\s*${escapeRe(a)})\\s*:`);
   const parts = [label.auth ? `auth=${label.auth}` : "", label.transit ? `transit=${label.transit}` : ""]
     .filter(Boolean);
   return setCommentLine(text, own, parts.length ? `%% link ${a} > ${b}: ${parts.join(", ")}` : null);
+}
+
+/** The boxes whose `%% stack` line names an infrastructure entry (`infra:...`) of the Stack
+ *  map: the server counts each of them as a store. */
+export function infraStoreBoxes(text: string): Set<string> {
+  const out = new Set<string>();
+  for (const raw of text.split("\n")) {
+    const m = /^\s*%%\s*stack\s+([A-Za-z_][\w-]*)\s*:\s*infra:\S/.exec(raw);
+    if (m) out.add(m[1]);
+  }
+  return out;
 }
 
 /** The five data classes a `%% data` line may name (GRPH-3461). */

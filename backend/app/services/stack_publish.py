@@ -17,6 +17,10 @@ and each only after a box-push receipt has advertised its `scan_<category>` capa
 `tool_missing`, `incomplete` and `not_applicable` are sent as they are; a category with no
 record is omitted, never sent as null.
 
+`health.design.labels` (GRPH-3547) is sent only after `design_labels` has been advertised.
+It carries status and, when measured, counts including `unprotected` and `local`. No spec
+slug, connection or box name is copied.
+
 `inventory` is the exception to counts by severity (GRPH-3186, P152 S2 decision 11): its
 `counts` are two fixed totals, `components` and `no_licence`, of the latest complete
 inventory record the state describes; a `tool_missing` or `incomplete` state is sent
@@ -300,6 +304,15 @@ def build_report(
                              lambda sha: inventory_svc.latest_totals(db, project_id, sha))
     if repository is not None:
         health_doc["repository"] = repository
+    # GRPH-3547: labels counts, including unprotected and local, once the console has
+    # listed `design_labels`. Until then the report is unchanged. No name leaves.
+    if "design_labels" in advertised:
+        from app.services import spec_evidence as evidence_svc
+        sent = evidence_svc.labels_sent(db, project_id)
+        labels_out = {"status": sent["status"]}
+        if sent["status"] == evidence_svc.MEASURED:
+            labels_out.update({k: sent[k] for k in evidence_svc.LABELS_SENT_COUNTS})
+        health_doc["design"] = {"labels": labels_out}
     return {
         "topology": {
             "generated_at": generated,

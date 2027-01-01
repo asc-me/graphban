@@ -1,6 +1,6 @@
 """A child that exits with a committed, CI-green branch leaves its item in review (GRPH-1391).
 
-Sabotage: make `_exit_to_review` ignore `ci_green` and the red/absent-CI tests fail; drop the
+Sabotage: make `_exit_to_review` ignore the rollup and the red/absent-CI tests fail; drop the
 `skip=` at the `_release_held_items` call and the green test sees the item released as well.
 """
 from __future__ import annotations
@@ -38,7 +38,8 @@ def _calls(client, tool):
 def _patch(monkeypatch, *, commits=True, green=True):
     monkeypatch.setattr(sup.wt_mod, "commits_beyond_base", lambda *a: commits)
     monkeypatch.setattr(sup, "_branch_head", lambda *a: "deadbeefcafe1234")
-    monkeypatch.setattr(sup.propose_mod, "ci_green", lambda *a: green)
+    state = "green" if green else "unknown"
+    monkeypatch.setattr(sup.propose_mod, "ci_rollup", lambda *a: (state, "deadbeefcafe1234", ""))
 
 
 def _tree():
