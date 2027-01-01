@@ -706,6 +706,12 @@ once: it only recommends, and the person decides on the Triage page
 - The review-seat key of `--on review-ready --allow-outside-review` is a worker key: the
   review child signs off, so it carries `gate`. That watcher needs a key with the `gate` scope;
   a read and write key is refused by `keys.fleet_mint_within_asking_key`.
+- `--on review-ready` also gives a task with no PRD and no line a reviewer on such a key, bound
+  to that one task (GRPH-3626). It can claim, sign off and bounce nothing else, so tasks left
+  to a drain or to another harness do not hold it back. A watcher whose key cannot mint one
+  (no `gate` scope) starts that reviewer only while nothing else in review is held back.
+- A task the watcher skips for the same reason for more than an hour says in its log line how
+  long it has waited.
 - The child reads the project's preamble first, from `get_context` (GRPH-3156): what the app is
   for, as a limit and never as a source. When its recommendation goes against it, it says so
   with `purpose_conflict`; the server records the preamble version in force.
