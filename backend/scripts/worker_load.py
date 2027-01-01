@@ -10,6 +10,10 @@ It starts `app.serve` with several workers, sends concurrent agent (MCP) calls, 
 the RSS of every worker over time, the longest each took to answer the supervisor's ping,
 and every replacement the server logged. Linux reads `/proc`; elsewhere `ps`.
 
+`--board-reads` adds whole-board reads with large replies to the mix (GRPH-3627). After the
+load it asks each worker what its memory is: Python blocks in use, and what glibc holds that
+is in use against what it holds free, before and after `malloc_trim` (glibc only).
+
 Memory is worth measuring on Linux (run it inside the backend image): the growth this was
 written for is glibc's allocator, which macOS does not have.
 """
@@ -20,8 +24,10 @@ import json
 import os
 import random
 import re
+import signal
 import subprocess  # nosec B404 — starts this server and ps
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -30,6 +36,7 @@ from pathlib import Path
 
 BACKEND = Path(__file__).resolve().parent.parent
 PING = re.compile(r"PING (\d+) (\d+\.\d{3}) [01]")
+MEM = re.compile(r"MEM (\{[^}]*\})")
 
 # The supervisor is wrapped in ITS OWN process to time each ping; workers are spawned fresh
 # and are not patched. `PING <pid> <seconds> <answered>` is printed for every ping.
@@ -45,6 +52,39 @@ def timed(self, timeout):
 mp.Process._healthcheck = timed
 from app import serve
 serve.main()
+"""
+
+
+# Put on the server's PYTHONPATH as `sitecustomize`, so every spawned worker answers SIGUSR2
+# with one `MEM {json}` line. It measures and then trims, so run it after the load has ended.
+PROBE = """
+import ctypes, gc, json, os, signal, sys
+
+class _Info(ctypes.Structure):
+    _fields_ = [(n, ctypes.c_size_t) for n in (
+        "arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks", "fsmblks",
+        "uordblks", "fordblks", "keepcost")]
+
+def _rss():
+    with open("/proc/self/status") as f:
+        return next(int(l.split()[1]) // 1024 for l in f if l.startswith("VmRSS:"))
+
+def _report(*_):
+    libc = ctypes.CDLL(None)
+    libc.mallinfo2.restype = _Info
+    before = _rss()
+    gc.collect()
+    info = libc.mallinfo2()
+    collected = _rss()
+    libc.malloc_trim(0)
+    os.write(1, ("MEM " + json.dumps({
+        "pid": os.getpid(), "rss_mb": before, "after_gc_mb": collected,
+        "after_trim_mb": _rss(), "in_use_mb": (info.uordblks + info.hblkhd) >> 20,
+        "free_held_mb": info.fordblks >> 20,
+        "py_blocks": sys.getallocatedblocks()}) + "\\n").encode())
+
+if sys.platform == "linux":
+    signal.signal(signal.SIGUSR2, _report)
 """
 
 
@@ -125,6 +165,19 @@ def one_call(port: int, key: str, items: int, rng: random.Random) -> str:
     return name
 
 
+def board_read(port: int, key: str, items: int, rng: random.Random) -> str:
+    """A read that answers with much of the board (GRPH-3627)."""
+    pick = rng.random()
+    if pick < 0.5:
+        name, args = "search_items", {"fields": "full", "limit": rng.choice((500, 1500, items))}
+    elif pick < 0.75:
+        name, args = "search_items", {"query": "claim", "fields": "full", "limit": 1000}
+    else:
+        name, args = "get_backlog", {"fields": "full", "limit": items}
+    call(port, key, name, args, timeout=600)
+    return f"{name} (board)"
+
+
 def rss_mb(pid: int) -> float | None:
     status = Path(f"/proc/{pid}/status")
     try:
@@ -148,6 +201,8 @@ def main() -> int:
     ap.add_argument("--concurrency", type=int, default=24)
     ap.add_argument("--duration", type=int, default=300, help="seconds of load")
     ap.add_argument("--port", type=int, default=8765)
+    ap.add_argument("--board-reads", type=int, default=0, metavar="N",
+                    help="add N callers that only make large whole-board reads")
     args = ap.parse_args()
 
     os.environ.update(DATABASE_URL=args.database_url, ORG_RATE_PER_MIN="0",
@@ -156,16 +211,24 @@ def main() -> int:
     sys.path.insert(0, str(BACKEND))
     key = seed_database(args.items, args.open_share)
 
+    probe_dir = tempfile.mkdtemp(prefix="worker-load-probe-")
+    Path(probe_dir, "sitecustomize.py").write_text(PROBE)
+    os.environ["PYTHONPATH"] = os.pathsep.join(
+        p for p in (probe_dir, os.environ.get("PYTHONPATH")) if p)
     server = subprocess.Popen([sys.executable, "-c", LAUNCHER], cwd=BACKEND,  # nosec B603 — fixed argv
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     pings: dict[int, float] = {}   # pid -> longest answered or unanswered ping
     notable: list[str] = []
+    memory: dict[int, dict] = {}  # pid -> the probe's answer after the load
     seen: list[int] = []           # worker pids, in the order they were first pinged
 
     def read_log() -> None:
         # This thread must not stop: the server blocks on a full pipe. Workers and the
         # supervisor share it, so a PING can land in the middle of another line.
         for line in server.stdout:
+            for report in MEM.findall(line):
+                got = json.loads(report)
+                memory[got.pop("pid")] = got
             found = PING.findall(line)
             for pid, secs in found:
                 if int(pid) not in pings:
@@ -193,11 +256,11 @@ def main() -> int:
     done: dict[str, int] = {}
     failed: list[str] = []
 
-    def client(n: int) -> None:
+    def client(n: int, mix) -> None:
         rng = random.Random(n)  # nosec B311 — load mix
         while not stop.is_set():
             try:
-                name = one_call(args.port, key, args.items, rng)
+                name = mix(args.port, key, args.items, rng)
                 done[name] = done.get(name, 0) + 1
             except Exception as exc:  # noqa: BLE001 — a lost request is a result here
                 failed.append(str(exc)[:200])
@@ -212,8 +275,10 @@ def main() -> int:
               + f"  calls={sum(done.values())} failed={len(failed)}", flush=True)
 
     sample(0)
-    threads = [threading.Thread(target=client, args=(n,), daemon=True)
+    threads = [threading.Thread(target=client, args=(n, one_call), daemon=True)
                for n in range(args.concurrency)]
+    threads += [threading.Thread(target=client, args=(-1 - n, board_read), daemon=True)
+                for n in range(args.board_reads)]
     for t in threads:
         t.start()
     started = time.monotonic()
@@ -224,7 +289,14 @@ def main() -> int:
     finally:
         stop.set()
         for t in threads:
-            t.join(timeout=130)
+            t.join(timeout=610)
+        if sys.platform == "linux":
+            time.sleep(5)
+            sample(int(time.monotonic() - started))
+            for pid in list(seen):
+                if rss_mb(pid) is not None:
+                    os.kill(pid, signal.SIGUSR2)
+            time.sleep(15)
         server.terminate()
         try:
             server.wait(timeout=30)
@@ -237,6 +309,8 @@ def main() -> int:
         if mem:
             print(f"{pid:<8} {mem[0]:>8.0f} {mem[-1]:>9.0f} {max(mem):>9.0f} "
                   f"{pings.get(pid, 0):>16.3f}")
+    for pid, got in memory.items():
+        print(f"memory {pid}: " + " ".join(f"{k}={v}" for k, v in got.items()))
     print(f"\nworkers seen: {len(seen)} (configured {args.workers})")
     print(f"calls: {done}; failed: {len(failed)}")
     for line in sorted(set(failed))[:5]:

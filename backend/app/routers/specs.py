@@ -242,6 +242,17 @@ def accept_spec(body: AcceptIn, db: Session = Depends(get_db),
                  actor=f"user:{user.id}")
 
 
+@router.post("/review")
+def review_spec(body: AcceptIn, db: Session = Depends(get_db),
+                user: User = Depends(get_current_user)):
+    """Record "still correct at this commit" on the live version as the signed-in person
+    (GRPH-3459). No new version, text untouched; clears `changed` and `overdue`. Same
+    person-only rule as accepting."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(evidence_svc.review_spec, db, project_id=body.project_id, slug=body.slug,
+                 reviewed_by=f"user:{user.id}", at_commit=body.commit, actor=f"user:{user.id}")
+
+
 def _require_access(db: Session, who: User | ApiKey, project_id: str, write: bool) -> None:
     """A person, or the project's API key: the CLI that has the repository is a key."""
     if isinstance(who, ApiKey):
@@ -260,6 +271,23 @@ def spec_evidence(project_id: str, db: Session = Depends(get_db),
     `by_author`, `commit_unverified` or `verified`. Reports only; nothing is refused."""
     _require_access(db, who, project_id, write=False)
     return {"specs": evidence_svc.live_specs(db, project_id)}
+
+
+@router.get("/match")
+def spec_match(project_id: str, db: Session = Depends(get_db),
+               who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Does the live design agree with the Stack map (GRPH-3460)? `status` is `measured`,
+    `no_map`, `map_stale` or `incomplete`; only `measured` carries counts. Reports only."""
+    _require_access(db, who, project_id, write=False)
+    return evidence_svc.match(db, project_id)
+
+
+@router.get("/stack-ids")
+def spec_stack_ids(project_id: str, db: Session = Depends(get_db),
+                   who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The Stack ids a box can be linked to with `%% stack <box>: <id>`."""
+    _require_access(db, who, project_id, write=False)
+    return {"ids": evidence_svc.stack_ids(db, project_id)}
 
 
 class CommitCheckIn(BaseModel):

@@ -134,7 +134,10 @@ _SECTION_LINE = re.compile(r'^section\s+"([^"]+)"\s*$')
 _SECTION_WORD = re.compile(r"^section\b")
 _SEQ_OPEN = re.compile(r"^(?:alt|opt|loop|par|critical|break|rect|box)\b")
 _SEQ_END = re.compile(r"^end\b")
-_KEYWORD = re.compile(r"^(?:flow|base|group|lane|type)\b|^\d+\.")
+_STACK_LINE = re.compile(rf"^stack\s+({_NAME})\s*:\s*(\S+)\s*$")
+_OFFMAP_LINE = re.compile(rf'^off-map\s+({_NAME})\s*:\s*"([^"]*)"\s*$')
+_UNDRAWN_LINE = re.compile(r'^undrawn\s+(\S+?)\s*:\s*"([^"]*)"\s*$')
+_KEYWORD = re.compile(r"^(?:flow|base|group|lane|type|stack|off-map|undrawn)\b|^\d+\.")
 _STATE_END = rf"(\[\*\]|{_NAME})(?::::{_NAME})?"
 _STATE_EDGE = re.compile(rf"^{_STATE_END}\s*-->\s*{_STATE_END}\s*(?::.*)?$")
 _STATE_ALIAS = re.compile(rf'^state\s+"[^"]*"\s+as\s+({_NAME})\s*\{{?$')
@@ -212,6 +215,12 @@ class DiagramText:
     # renames one changes these and nothing else.
     names: dict[int, list[Span]] = field(default_factory=dict)
     problems: list[dict] = field(default_factory=list)
+    # GRPH-3460: `%% stack <box>: <id>` links a box to an id in the Stack map;
+    # `%% off-map <box>: "<reason>"` declares a box that will never be in it;
+    # `%% undrawn <id>: "<reason>"` declares a Stack component deliberately not drawn.
+    stack_links: dict[str, str] = field(default_factory=dict)
+    off_map: dict[str, str] = field(default_factory=dict)
+    undrawn: dict[str, str] = field(default_factory=dict)
 
     def problem(self, line: int, reason: str) -> None:
         self.problems.append({"line": line, "reason": reason})
@@ -637,6 +646,23 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             else:
                 d.type_tag = m.group(1)
             continue
+        m = _STACK_LINE.match(text)
+        if m:
+            _read_link(d, lineno, off, m, "stack")
+            continue
+        m = _OFFMAP_LINE.match(text)
+        if m:
+            _read_link(d, lineno, off, m, "off-map")
+            continue
+        m = _UNDRAWN_LINE.match(text)
+        if m:
+            if not m.group(2).strip():
+                d.problem(lineno, f'undrawn "{m.group(1)}" needs a reason')
+            elif m.group(1) in d.undrawn:
+                d.problem(lineno, f'"{m.group(1)}" is already declared undrawn')
+            else:
+                d.undrawn[m.group(1)] = m.group(2).strip()
+            continue
         m = _GROUP_LINE.match(text)
         if m:
             word = m.group(1)
@@ -669,6 +695,10 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
                 d.groups[member].parent = group.id
             elif member in d.boxes and d.boxes[member].group is None:
                 d.boxes[member].group = group.id
+    if d.names_known:
+        for box in [*d.stack_links, *d.off_map]:
+            if box not in d.boxes:
+                d.problem(_link_line(comments, box), f'"{box}" is not a box in this diagram')
     for group, _members in declared:
         if _contains_itself(d, group.id):
             word = "lane" if group.lane else "group"
@@ -685,6 +715,24 @@ def _read_comments(d: DiagramText, comments: list[tuple[int, int, str]],
             if (step.source, step.target) not in linked and (step.target, step.source) not in linked:
                 d.problem(step.line, f'step {step.number} goes from "{step.source}" to "{step.target}", '
                                      "which are not connected")
+
+
+def _link_line(comments: list[tuple[int, int, str]], box: str) -> int:
+    pat = re.compile(rf"^(?:stack|off-map)\s+{re.escape(box)}\s*:")
+    return next((n for n, _o, t in comments if pat.match(t)), 1)
+
+
+def _read_link(d: DiagramText, lineno: int, off: int, m: re.Match, word: str) -> None:
+    box, value = m.group(1), m.group(2).strip()
+    d.names.setdefault(lineno, []).append((m.start(1) + off, m.end(1) + off))
+    if word == "off-map" and not value:
+        d.problem(lineno, f'off-map "{box}" needs a reason')
+    elif box in d.stack_links or box in d.off_map:
+        d.problem(lineno, f'"{box}" already has a stack or off-map line: one box links to one id')
+    elif word == "stack":
+        d.stack_links[box] = value
+    else:
+        d.off_map[box] = value
 
 
 def _contains_itself(d: DiagramText, gid: str) -> bool:

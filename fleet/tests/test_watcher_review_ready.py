@@ -7,7 +7,7 @@ from typing import ClassVar
 import pytest
 
 from gbfleet import watcher
-from gbfleet.client import NotPermitted, ToolFailed
+from gbfleet.client import NotPermitted, ObservationRefused, ToolFailed
 
 
 class FakeView:
@@ -1340,3 +1340,144 @@ def test_the_box_unticked_while_auto_merge_is_refused_stops_the_plain_retry(
     plain = [c for c in forge.calls if c[1:3] == ["pr", "merge"] and "--auto" not in c]
     assert plain == []
     assert len(_left(logs)) == 1 and "GRPH-1" in _left(logs)[0]
+
+
+# ---- GRPH-3626: a task with no PRD and no line ---------------------------------------------------
+
+class FakeSeatKey:
+    def __init__(self, fails=""):
+        self.fails, self.cannot, self.asked = fails, "", []
+
+    def __call__(self, row, code, *, label=""):
+        self.asked.append((row["id"], code, label))
+        if self.fails:
+            raise ObservationRefused(self.fails, status=422)
+        return f"KEY-{row['id']}"
+
+
+def _bound_run(rows, tmp_path, seat_key, scopes=("GRPH-P1",), now=None, logs=None):
+    plain, bound, logs = [], [], [] if logs is None else logs
+    got = watcher.review_cycle(
+        FakeView(rows, scopes=scopes), adapter="claude", model="sonnet", directory=tmp_path,
+        mint=lambda row: f"SEAT-{row['id']}", start=lambda i, c: plain.append(i),
+        start_bound=lambda i, c, k: bound.append((i, c, k)), seat_key=seat_key,
+        log=logs.append, **({"now": lambda: now} if now is not None else {}))
+    return got, plain, bound, logs
+
+
+def _drained():
+    return _row("GRPH-1")
+
+
+def _unscoped():
+    return _row("GRPH-9", prd_id=None, line_id=None)
+
+
+def test_a_task_with_no_prd_or_line_is_reviewed_on_a_key_limited_to_it(tmp_path):
+    seat_key = FakeSeatKey()
+    got, plain, bound, _logs = _bound_run([_drained(), _unscoped()], tmp_path, seat_key)
+    assert got == ["GRPH-9"] and plain == []
+    assert bound == [("GRPH-9", "SEAT-GRPH-9", "KEY-GRPH-9")]
+    assert seat_key.asked == [("GRPH-9", "SEAT-GRPH-9", "review of GRPH-9")]
+
+
+def test_the_limited_key_is_used_even_when_nothing_else_is_held_back(tmp_path):
+    got, plain, bound, _logs = _bound_run([_unscoped()], tmp_path, FakeSeatKey(), scopes=())
+    assert got == ["GRPH-9"] and plain == [] and len(bound) == 1
+
+
+def test_a_drained_prds_task_is_still_left_to_the_drain(tmp_path):
+    seat_key = FakeSeatKey()
+    got, plain, bound, logs = _bound_run([_drained()], tmp_path, seat_key)
+    assert got == [] and plain == [] and bound == [] and seat_key.asked == []
+    assert any("has a live drain" in line for line in logs)
+
+
+def test_without_a_limited_key_an_exposing_seat_is_not_started(tmp_path):
+    got, plain, bound, logs = _bound_run(
+        [_drained(), _unscoped()], tmp_path, FakeSeatKey(fails="no gate scope"))
+    assert got == [] and plain == [] and bound == []
+    assert any("GRPH-9 skipped: no key limited to this item" in x and "no gate scope" in x
+               for x in logs)
+
+
+def test_without_a_limited_key_a_seat_that_reaches_nothing_refused_still_runs(tmp_path):
+    got, plain, bound, _logs = _bound_run(
+        [_unscoped()], tmp_path, FakeSeatKey(fails="no gate scope"), scopes=())
+    assert got == ["GRPH-9"] and plain == ["GRPH-9"] and bound == []
+
+
+def test_a_skip_older_than_an_hour_says_how_long(tmp_path):
+    logs = []
+    for at in (1000.0, 1000.0 + 3600, 1000.0 + 3600 + 300):
+        logs.clear()
+        _bound_run([_drained()], tmp_path, FakeSeatKey(), now=at, logs=logs)
+        said = [x for x in logs if "GRPH-1 skipped" in x][0]
+        assert ("skipped for this reason" in said) == (at > 4600), said
+    assert "for 1h 05m" in said
+    # A new reason starts the count again.
+    logs.clear()
+    _bound_run([{**_drained(), "review_claimed_by": "X"}], tmp_path, FakeSeatKey(),
+               now=9000.0, logs=logs)
+    assert not any("skipped for this reason" in x for x in logs)
+
+
+def test_spawn_reviewer_hands_up_the_limited_key_and_not_the_watchers(tmp_path, monkeypatch):
+    seen = []
+
+    class _Proc:
+        pid = 1
+
+    monkeypatch.setenv("GBFLEET_API_KEY", "watcher-key")
+    monkeypatch.delenv("GBFLEET_LAUNCH_RECORDED", raising=False)
+    monkeypatch.setattr(watcher, "Popen", lambda cmd, **kw: seen.append((cmd, kw["env"])) or _Proc())
+    watcher.spawn_reviewer([], tmp_path, "GRPH-9", "CODE", key="bound-key")
+    watcher.spawn_reviewer([], tmp_path, "GRPH-8", "CODE")
+    (cmd, env), (_, plain) = seen
+    assert env["GBFLEET_API_KEY"] == "bound-key" and env["GBFLEET_LAUNCH_RECORDED"] == "1"
+    assert "bound-key" not in cmd
+    assert plain["GBFLEET_API_KEY"] == "watcher-key" and "GBFLEET_LAUNCH_RECORDED" not in plain
+
+
+def test_watch_reviews_starts_the_limited_child(tmp_path):
+    bound = []
+
+    class _Done:
+        def poll(self):
+            return 0
+
+    watcher.watch_reviews(
+        FakeView([_unscoped()]), adapter="claude", model="sonnet", directory=tmp_path,
+        mint=lambda row: "CODE", every=0, log=lambda line: None, sleep=lambda s: None,
+        start=lambda item, code: pytest.fail("started on the watcher's own key"),
+        seat_key=FakeSeatKey(), paused=lambda: bool(bound),
+        start_bound=lambda item, code, key: bound.append((item, key)) or _Done())
+    assert bound == [("GRPH-9", "KEY-GRPH-9")]
+
+
+def test_cli_review_ready_hands_the_watcher_the_limited_start(tmp_path, monkeypatch):
+    import argparse
+    from types import SimpleNamespace
+
+    from gbfleet import cli
+    order: list = []
+
+    class Client(_CliClient):
+        def post_seat_launch(self, code, launched):
+            order.append(("launch", code, dict(launched)))
+
+    monkeypatch.setattr(cli, "Graphban", Client)
+    monkeypatch.setattr(watcher, "reviewer_up_args",
+                        lambda adapter, **kw: ("anthropic", "opus", ["up"]))
+    monkeypatch.setattr(watcher, "spawn_reviewer",
+                        lambda up_args, directory, item, code, **kw: order.append((item, kw)))
+    seen: dict = {}
+    monkeypatch.setattr(watcher, "watch_reviews", lambda view, **kw: seen.update(kw))
+    args = argparse.Namespace(server="http://x", project="P", adapter="claude",
+                              repo=SimpleNamespace(), binary=None, on="review-ready",
+                              merge=False, base=None, allow_outside_review=False)
+    assert cli._watch_reviews(args, "KEY", tmp_path, gate=lambda: "") == 0
+    assert isinstance(seen["seat_key"], watcher.SeatKeyMint)
+    seen["start_bound"]("GRPH-9", "WORKER-IN", "bound-key")
+    assert order == [("launch", "WORKER-IN", cli.matrix_mod.declaration("anthropic", "opus")),
+                     ("GRPH-9", {"key": "bound-key"})]

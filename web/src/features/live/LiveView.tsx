@@ -4,7 +4,6 @@ import { Link, useLocation, useSearchParams } from "react-router-dom";
 
 import { LiveBoardSkeleton, PlannerEmpty, PlannerError } from "@/components/planner/PlannerStates";
 import { BotThemePanel } from "@/components/kit/BotThemePanel";
-import { PlaceHeader } from "@/components/shell/PlaceHeader";
 import { useProjectCtx } from "@/features/ProjectContext";
 import { useReducedMotion } from "@/components/kit/shapes";
 import { useConfig, useFleet, useLive, useLiveFeed, useLiveProjectFeed, useLiveRooms, useLiveRoomsAll, useMyAlerts } from "@/lib/queries";
@@ -15,16 +14,17 @@ import { AgentBoard } from "./AgentBoard";
 import { CensusChips } from "./CensusChips";
 import { KpiRow } from "./KpiRow";
 import { ALL_PROJECTS, LiveFilter } from "./LiveFilter";
+import { LiveLegend } from "./LiveLegend";
 import { LiveStreamPanel } from "./LiveStream";
 import { PlannerDesk } from "./PlannerDesk";
 import { PlannerStrip } from "./PlannerStrip";
 import { PresenceStrip } from "./PresenceStrip";
 import { ProjectChips } from "./ProjectChips";
-import { RoleCounts } from "./RoleCounts";
 import type { RoomsView } from "./Room";
 import { Rooms, type RoomReveal } from "./Rooms";
 import { SidePanel, useSideTab } from "./SidePanel";
 import { TicketLanes } from "./TicketLanes";
+import { WhoIsOn } from "./WhoIsOn";
 import { buildTicketLanes, computeKpis, flattenAgents } from "./liveUtils";
 import { formatCount } from "@/lib/format";
 
@@ -316,21 +316,27 @@ export function LiveView() {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <PlaceHeader
-        viewName="Live"
-        purpose="Who is on this project right now, what they hold, and whether a PR was recorded."
-        action={
-          <div className="flex items-center gap-3">
-            {board && (
-              <span className="font-mono text-small text-muted" data-testid="live-online">
-                {board.online_agents} online
-              </span>
-            )}
-            {board ? (
-              <RoleCounts byRole={board.online_by_role ?? {}} roles={board.roles ?? []} />
-            ) : (
-              <div className="h-5 w-24 animate-pulse rounded-md bg-surface-3" aria-hidden />
-            )}
+      <header
+        data-testid="place-header"
+        className="flex-none border-b border-line px-5 py-4"
+      >
+        {/* Show and the buttons sit beside the title, as they did before the legend.
+            Leaving them on the legend's row adds a wrap and pushes the side panel down. */}
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+          <div className="min-w-[18rem] flex-1">
+            <div className="flex items-baseline gap-2.5">
+              <h1 className="text-title font-semibold text-fg">Live</h1>
+              {active?.tag && (
+                <span className="font-mono text-small text-muted" data-testid="place-header-tag">
+                  {active.tag}
+                </span>
+              )}
+            </div>
+            <p className="mt-1 text-body text-muted">
+              Who is on this project right now, what they hold, and whether a PR was recorded.
+            </p>
+          </div>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             {view !== "agents" && (
               <LiveFilter
                 value={filterId}
@@ -342,15 +348,6 @@ export function LiveView() {
             )}
             <button
               type="button"
-              onClick={togglePause}
-              className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
-            >
-              {paused ? "Resume" : "Pause"}
-              {/* Under reduced motion nothing travels; the control says so. */}
-              {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
-            </button>
-            <button
-              type="button"
               aria-expanded={themeOpen}
               aria-controls="live-bot-theme"
               onClick={() => setThemeOpen((o) => !o)}
@@ -358,12 +355,33 @@ export function LiveView() {
             >
               Bot theme
             </button>
+            <button
+              type="button"
+              onClick={togglePause}
+              className="rounded-lg border border-control px-2.5 py-1 text-[12px] text-muted hover:border-control-hover hover:text-fg-2"
+            >
+              {paused ? "Resume" : "Pause"}
+              {/* Under reduced motion nothing travels; the control says so. */}
+              {reduced && <span className="ml-1.5 text-faint">Motion is off</span>}
+            </button>
             <Link to={fleetTo} className="text-body text-muted hover:text-fg-2">
               Fleet
             </Link>
           </div>
-        }
-      />
+        </div>
+        <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+          {board ? (
+            <WhoIsOn users={board.users} onlineAgents={board.online_agents} />
+          ) : (
+            <div className="h-5 w-40 animate-pulse rounded-md bg-surface-3" aria-hidden />
+          )}
+          {/* A min width of 0 lets the legend sit in the leftover beside who-is-on.
+              At 420px that leftover holds only the word Legend, so the marks drop
+              onto the next row. 16rem keeps the control beside a mark, and the
+              legend wraps onto its own row when the line is narrower than that. */}
+          <LiveLegend className="min-w-[16rem] flex-1" />
+        </div>
+      </header>
 
       {themeOpen && (
         <div id="live-bot-theme" className="flex-none border-b border-line px-5 py-3">

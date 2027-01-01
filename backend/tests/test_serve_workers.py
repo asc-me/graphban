@@ -1,9 +1,17 @@
 """serve.py runs N uvicorn workers, SQLite stays at one (GRPH-1241)."""
 from __future__ import annotations
 
+import ctypes
+import subprocess
+import sys
+import threading
+from pathlib import Path
 from unittest import mock
 
+from fastapi.testclient import TestClient
+
 from app import leader, serve
+from app.main import app
 
 
 def _run_main(monkeypatch, **overrides):
@@ -280,3 +288,52 @@ def test_the_worker_fields_reach_a_json_log_line():
     record = logging.LogRecord("graphban.serve", logging.WARNING, __file__, 1, "m", None, None)
     record.worker = {"reason": "exited", "exit_code": -9}
     assert json.loads(_JsonFormatter().format(record))["worker"] == record.worker
+
+
+# --- GRPH-3627: freed memory goes back to the kernel ------------------------------------
+
+# Holes between blocks that stay: glibc cannot shrink the heap from its top, so only
+# `malloc_trim` returns these pages.
+_HOLES = """
+import time
+from app import serve
+
+def rss():
+    with open("/proc/self/status") as f:
+        return next(int(l.split()[1]) // 1024 for l in f if l.startswith("VmRSS:"))
+
+blocks = [bytes(4000) for _ in range(60_000)]
+kept = blocks[::10]
+del blocks
+held = rss()
+assert serve.start_malloc_trim(0.1) is not None
+deadline = time.monotonic() + 20
+while held - rss() < 150 and time.monotonic() < deadline:
+    time.sleep(0.1)
+print(held - rss())
+"""
+
+
+@pytest.mark.skipif(not hasattr(ctypes.CDLL(None), "malloc_trim"), reason="glibc only")
+def test_a_worker_returns_freed_memory_to_the_kernel():
+    out = subprocess.run([sys.executable, "-c", _HOLES], capture_output=True, text=True,
+                         cwd=Path(__file__).resolve().parent.parent, timeout=60, check=True)
+    assert int(out.stdout.split()[-1]) >= 150
+
+
+def test_the_trimmer_calls_malloc_trim_and_starts_once(monkeypatch):
+    called = threading.Event()
+    libc = mock.Mock()
+    libc.malloc_trim.side_effect = lambda pad: called.set()
+    monkeypatch.setattr(serve.ctypes, "CDLL", lambda name: libc)
+    monkeypatch.setattr(serve, "_trimmer", None)
+    first = serve.start_malloc_trim(0.01)
+    assert called.wait(5)
+    assert serve.start_malloc_trim(0.01) is first
+    libc.malloc_trim.side_effect = None
+
+
+def test_every_worker_starts_the_trimmer_as_the_app_starts():
+    with mock.patch.object(serve, "start_malloc_trim") as start, TestClient(app):
+        pass
+    start.assert_called_once_with()
