@@ -6,14 +6,16 @@ supervisor would actually receive.
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
 from gban import config
-from gban.cli import main
+from gban.cli import _absolute_service_repo, main
 
 URL = "http://box.example:8080"
 PROJECT = "agentledger"
@@ -87,6 +89,40 @@ def test_service_install_resolves_a_relative_repo_before_forwarding(fake, tmp_pa
     repo = after[after.index("--repo") + 1]
     assert repo == str(tmp_path.resolve())
     assert repo != "."
+
+
+def test_a_leading_slash_repo_is_not_glued_to_the_current_drive(monkeypatch, tmp_path):
+    """GRPH-3720. Windows `Path('/r').is_absolute()` is false and `resolve()`
+    yields `D:\\r`, which is what CI's doctor test saw. `os.path.isabs('/r')`
+    is true, so that argument is forwarded as written. `.` is still resolved.
+
+    Sabotage: decide with `Path.is_absolute` and `/r` becomes a drive path.
+    """
+    monkeypatch.chdir(tmp_path)
+    real_is_absolute = Path.is_absolute
+    real_resolve = Path.resolve
+
+    def windows_is_absolute(self):
+        # pathlib on Windows: a leading slash has no drive, so it is relative.
+        if os.fspath(self) == "/r":
+            return False
+        return real_is_absolute(self)
+
+    def windows_resolve(self, *args, **kwargs):
+        if os.fspath(self) == "/r":
+            return Path("D:/r")
+        return real_resolve(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "is_absolute", windows_is_absolute)
+    monkeypatch.setattr(Path, "resolve", windows_resolve)
+
+    forwarded = _absolute_service_repo(
+        ["gbfleet", "service", "install", "--", "--repo", "/r", "--on", "target-moved"])
+    assert forwarded[forwarded.index("--repo") + 1] == "/r"
+
+    dot = _absolute_service_repo(
+        ["gbfleet", "service", "install", "--", "--repo", "."])
+    assert dot[dot.index("--repo") + 1] == str(tmp_path.resolve())
 
 
 def test_service_install_leaves_an_absolute_repo_as_written(fake, tmp_path):

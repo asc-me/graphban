@@ -2920,6 +2920,16 @@ def _until_with_adapter(rest: list[str]) -> list[str] | None:
     return [rest[0], "--adapter", adapter, *rest[1:]]
 
 
+def _repo_is_relative(value: str) -> bool:
+    """Whether `--repo` is relative to this process, so the service would refuse it.
+
+    `os.path.isabs`, not `Path.is_absolute`. On Windows pathlib says `/r` has no
+    drive, so it is relative, and `Path("/r").resolve()` becomes `D:\\r`.
+    `os.path.isabs("/r")` is true there, and that path is forwarded unchanged.
+    """
+    return bool(value) and not os.path.isabs(value)
+
+
 def _absolute_service_repo(argv: list[str]) -> list[str]:
     """Replace a relative `--repo` after `--` with the checkout it names (GRPH-3720).
 
@@ -2940,14 +2950,14 @@ def _absolute_service_repo(argv: list[str]) -> list[str]:
         arg = tail[i]
         if arg == "--repo" and i + 1 < len(tail):
             value = tail[i + 1]
-            if value and not Path(value).is_absolute():
+            if _repo_is_relative(value):
                 value = str(Path(value).resolve())
             out.extend((arg, value))
             i += 2
             continue
         if arg.startswith("--repo="):
             value = arg.split("=", 1)[1]
-            if value and not Path(value).is_absolute():
+            if _repo_is_relative(value):
                 value = str(Path(value).resolve())
             out.append(f"--repo={value}")
             i += 1
