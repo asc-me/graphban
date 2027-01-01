@@ -1506,10 +1506,11 @@ def require_spec_review_key_call(db: Session, key: ApiKey, tool: str, args: dict
     if tool in ("record_spec_review", "get_document"):
         slug = args.get("slug")
         if tool == "record_spec_review" or slug:
-            from app.services import documents as docs
+            from app.services import spec_reviews
 
             if (not isinstance(slug, str) or not slug.strip()
-                    or docs._spec_slug(slug) != key.spec_review_slug):
+                    or spec_reviews.named_spec(db, key.project_id or "", slug)
+                    != key.spec_review_slug):
                 _spec_review_refused(
                     key, f"{tool} acts only on the spec this key reviews "
                     f"({key.spec_review_slug})")

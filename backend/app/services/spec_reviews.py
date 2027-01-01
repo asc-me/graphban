@@ -104,6 +104,15 @@ def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent)
     return str(caps.get("model") or ""), independent
 
 
+def named_spec(db: Session, project_id: str, slug: str) -> str | None:
+    """The checked slug of an existing system spec in the project, or None."""
+    try:
+        name = docs._spec_slug(slug)
+    except errors.Validation:
+        return None
+    return name if docs._spec_rows(db, project_id, name) else None
+
+
 def record_review(db: Session, *, project_id: str, slug: str, commit: str,
                   sound: list[str] | None, not_checked: list[str] | None,
                   reviewer: str = "", findings: list[dict] | None = None,

@@ -7912,7 +7912,7 @@ def _spec_review_binding(db: Session, *, project_id: str, seat_ref: str, slug: s
     Returns `(seat, slug)`. Same shape as an arbiter key's: a worker key on an unused
     review-only seat this credential minted, naming one system spec that exists.
     """
-    from app.services import documents as docs
+    from app.services import spec_reviews
 
     if role != "worker" or any(r != "worker" for r in also):
         raise ValueError("a spec-review key is a worker key: role is 'worker', with no `also`")
@@ -7934,8 +7934,8 @@ def _spec_review_binding(db: Session, *, project_id: str, seat_ref: str, slug: s
     if not mine:
         raise FleetMintRefused("a spec-review key is minted only by the credential that "
                                "minted its seat")
-    name = docs._spec_slug((slug or "").strip()) if (slug or "").strip() else ""
-    if not name or not docs._spec_rows(db, project_id, name):
+    name = spec_reviews.named_spec(db, project_id, slug or "")
+    if not name:
         raise ValueError("a spec-review key names the one system spec it reviews: no such "
                          "spec in this project")
     return seat, name
