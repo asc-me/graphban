@@ -105,4 +105,5 @@ def test_registration_stamps_a_version_only_when_one_was_passed():
     assert until.registration_capabilities(None, host="box-1") == {"host": "box-1"}
     stamped = until.registration_capabilities(None, host="box-1", version="9.9.9")
     assert stamped["gbfleet"] == "9.9.9"
+    assert stamped["review_keys"] is True
     assert until.registration_capabilities(None, host="box-1", version="  ") == {"host": "box-1"}

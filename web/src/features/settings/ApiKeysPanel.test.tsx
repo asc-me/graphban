@@ -641,6 +641,29 @@ describe("owner grouping (GRPH-2724)", () => {
   });
 });
 
+describe("review keys (GRPH-3503)", () => {
+  it("shows review keys as one group, apart from a person's own keys", async () => {
+    sessionList = [sess()];
+    keyList = [
+      key({ id: "own", name: "my-agent", owner_kind: "session", owner_id: "ses_1", session_id: "ses_1" }),
+      key({ id: "rk1", name: "review of GRPH-1", review_seat_id: "seat_1",
+            owner_kind: "session", owner_id: "ses_1", session_id: "ses_1" }),
+      key({ id: "rk2", name: "review of GRPH-2", review_seat_id: "seat_2",
+            owner_kind: "session", owner_id: "ses_1", session_id: "ses_1" }),
+    ];
+    view();
+    await keysTab();
+    const review = await screen.findByRole("region", { name: "Review keys" });
+    expect(within(review).getByText("review of GRPH-1")).toBeInTheDocument();
+    expect(within(review).getByText("review of GRPH-2")).toBeInTheDocument();
+    expect(within(review).queryByText("my-agent")).toBeNull();
+    const session = screen.getByRole("region", { name: "laptop" });
+    expect(within(session).getByText("my-agent")).toBeInTheDocument();
+    expect(within(session).queryByText("review of GRPH-1")).toBeNull();
+    expect(screen.getAllByText("review of GRPH-1")).toHaveLength(1);
+  });
+});
+
 describe("row dialogs", () => {
   it("Rotate calls the rotate route once — no create, no DELETE — and shows the plaintext once", async () => {
     keyList = [key({ id: "k1", name: "web-agent", origin: "web", expires_at: "2099-01-01T00:00:00Z" })];
