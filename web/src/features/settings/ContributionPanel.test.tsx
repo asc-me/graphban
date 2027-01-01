@@ -1,0 +1,256 @@
+/** Settings → Project → Where work goes (GRPH-3559, P170): one block per repository, saves
+ * every contribution field, and reports the watcher's separate target-read and PR-open facts
+ * with the time it looked — or says no watcher has reported and names the command. */
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { beforeEach, expect, it, vi } from "vitest";
+
+import { ProjectProvider } from "@/features/ProjectContext";
+import {
+  CONTRIBUTION_METHODS,
+  ContributionPanel,
+  WATCHER_COMMAND,
+  contributionPaths,
+} from "@/features/settings/ContributionPanel";
+import type { ContributionSetting, ContributionWrite, Project } from "@/lib/types";
+
+const base: Project = {
+  id: "core", tag: "CORE", name: "core", accent: "#c6f24e",
+  visibility: "private", description: "", share_global_memory: false, auto_extract: true,
+  mcp_enabled: true, embed_model: "", memory_auto_reject: true, memory_write_mode: "review",
+  memory_llm_judge: false, agent_adjudication: false, allow_self_review: false,
+  credential_id: null, model_override: "",
+  repo_url: "github.com/acme/web", repos: ["github.com/acme/web"],
+};
+
+function setting(repo: string, over: Partial<ContributionSetting> = {}): ContributionSetting {
+  return {
+    repo,
+    method: "own",
+    target_repo: null,
+    target_branch: null,
+    auto_merge: false,
+    never_sent_paths: [],
+    target_state: "unknown",
+    target_checked_at: null,
+    ...over,
+  };
+}
+
+let proj: Project = base;
+let byRepo: Record<string, ContributionSetting> = {};
+const getContributions = vi.fn(async (_id: string, repo?: string) => {
+  if (repo) return { contributions: [byRepo[repo] ?? setting(repo)] };
+  return { contributions: Object.values(byRepo) };
+});
+const setContribution = vi.fn(async (_id: string, body: ContributionWrite) => {
+  const saved = setting(body.repo, {
+    method: body.method,
+    target_repo: body.target_repo ?? null,
+    target_branch: body.target_branch ?? null,
+    auto_merge: body.auto_merge ?? false,
+    never_sent_paths: body.never_sent_paths ?? [],
+  });
+  return saved;
+});
+
+vi.mock("@/lib/api", () => ({
+  setActiveProjectId: vi.fn(),
+  api: {
+    projects: vi.fn(async () => [proj]),
+    contributions: (id: string, repo?: string) => getContributions(id, repo),
+    setContribution: (id: string, body: ContributionWrite) => setContribution(id, body),
+  },
+}));
+
+beforeEach(() => {
+  proj = base;
+  byRepo = {};
+  getContributions.mockClear();
+  setContribution.mockReset();
+  setContribution.mockImplementation(async (_id: string, body: ContributionWrite) =>
+    setting(body.repo, {
+      method: body.method,
+      target_repo: body.target_repo ?? null,
+      target_branch: body.target_branch ?? null,
+      auto_merge: body.auto_merge ?? false,
+      never_sent_paths: body.never_sent_paths ?? [],
+    }),
+  );
+});
+
+function mount() {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={qc}>
+      <MemoryRouter>
+        <ProjectProvider>
+          <ContributionPanel />
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+it("renders one block per repository and saves each field", async () => {
+  proj = { ...base, repos: ["github.com/acme/web", "github.com/acme/api"] };
+  mount();
+  // Both repositories get a block, each reading its own setting.
+  const web = await screen.findByTestId("contribution-block-github.com/acme/web");
+  const api = await screen.findByTestId("contribution-block-github.com/acme/api");
+  expect(web).toBeInTheDocument();
+  expect(api).toBeInTheDocument();
+  expect(getContributions).toHaveBeenCalledWith("core", "github.com/acme/web");
+  expect(getContributions).toHaveBeenCalledWith("core", "github.com/acme/api");
+
+  const block = within(web);
+  const user = userEvent.setup();
+  await user.selectOptions(await block.findByLabelText("Method"), "fork");
+  await user.type(block.getByLabelText("Target repository"), "github.com/upstream/project");
+  await user.type(block.getByLabelText("Target branch"), "mainline");
+  await user.click(block.getByRole("checkbox", { name: "Clean updates merge by themselves" }));
+  await user.type(block.getByLabelText("Paths never sent"), "vendor/, *.lock");
+  await user.click(block.getByRole("button", { name: "Save contribution" }));
+
+  expect(setContribution).toHaveBeenCalledWith("core", {
+    repo: "github.com/acme/web",
+    method: "fork",
+    target_repo: "github.com/upstream/project",
+    target_branch: "mainline",
+    auto_merge: true,
+    never_sent_paths: ["vendor/", "*.lock"],
+  });
+});
+
+it("reads a repository's stored setting into its fields", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_branch: "release",
+      auto_merge: true,
+      never_sent_paths: ["vendor/", "docs/internal.md"],
+    }),
+  };
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  expect(await block.findByLabelText("Method")).toHaveValue("fork");
+  expect(block.getByLabelText("Target repository")).toHaveValue("github.com/upstream/project");
+  expect(block.getByLabelText("Target branch")).toHaveValue("release");
+  expect(block.getByRole("checkbox", { name: "Clean updates merge by themselves" })).toBeChecked();
+  expect(block.getByLabelText("Paths never sent")).toHaveValue("vendor/\ndocs/internal.md");
+});
+
+it("shows separately that the watcher can read the target and open a PR there, with the time", async () => {
+  const checkedAt = "2027-01-01T10:00:00+00:00";
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_state: "readable",
+      target_checked_at: checkedAt,
+    }),
+  };
+  mount();
+  const read = await screen.findByTestId("contribution-can-read");
+  expect(read).toHaveTextContent("Watcher can read target: yes");
+  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
+    "Watcher can open a PR there: yes",
+  );
+  const time = screen.getByText(checkedAt);
+  expect(time.tagName).toBe("TIME");
+  expect(time).toHaveAttribute("dateTime", checkedAt);
+  expect(screen.queryByTestId("contribution-no-watcher")).not.toBeInTheDocument();
+});
+
+it("shows an unreadable target as neither readable nor PR-open", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_state: "unreadable",
+      target_checked_at: "2027-01-01T10:00:00+00:00",
+    }),
+  };
+  mount();
+  expect(await screen.findByTestId("contribution-can-read")).toHaveTextContent(
+    "Watcher can read target: no",
+  );
+  expect(screen.getByTestId("contribution-can-open-pr")).toHaveTextContent(
+    "Watcher can open a PR there: no",
+  );
+});
+
+it("with no watcher reporting, says so, names the command, and never shows the target as readable", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      target_state: "unknown",
+      target_checked_at: null,
+    }),
+  };
+  mount();
+  const watcher = within(await screen.findByTestId("contribution-watcher"));
+  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(
+    "No watcher has reported for this repository's target yet.",
+  );
+  expect(watcher.getByTestId("contribution-no-watcher")).toHaveTextContent(WATCHER_COMMAND);
+  expect(watcher.getByTestId("contribution-can-read")).toHaveTextContent("not reported");
+  expect(watcher.getByTestId("contribution-can-open-pr")).toHaveTextContent("not reported");
+  expect(watcher.getByTestId("contribution-can-read")).not.toHaveTextContent(/readable/i);
+  expect(watcher.getByTestId("contribution-can-open-pr")).not.toHaveTextContent(/\byes\b/i);
+});
+
+it("lists target branches with merge counts and picks one", async () => {
+  byRepo = {
+    "github.com/acme/web": setting("github.com/acme/web", {
+      method: "fork",
+      target_repo: "github.com/upstream/project",
+      branches: [
+        { name: "release", merged_count: 12 },
+        { name: "main", merged_count: 4 },
+      ],
+    }),
+  };
+  mount();
+  const list = within(await screen.findByTestId("contribution-branches"));
+  expect(list.getByText("12 merged PRs in the last 30 days")).toBeInTheDocument();
+  expect(list.getByText("4 merged PRs in the last 30 days")).toBeInTheDocument();
+  expect(list.getByText("busiest")).toBeInTheDocument();
+  await userEvent.setup().click(list.getByRole("button", { name: "release" }));
+  expect(screen.getByLabelText("Target branch")).toHaveValue("release");
+});
+
+it("says when no branch list has been reported", async () => {
+  mount();
+  expect(
+    await screen.findByTestId("contribution-branches-empty"),
+  ).toHaveTextContent("No branch list with merge counts has been reported yet");
+});
+
+it("shows the server's refusal when a save is rejected", async () => {
+  setContribution.mockRejectedValueOnce(
+    new Error(JSON.stringify({ detail: "method 'fork' needs a target repository" })),
+  );
+  mount();
+  const block = within(await screen.findByTestId("contribution-block-github.com/acme/web"));
+  const user = userEvent.setup();
+  await user.selectOptions(await block.findByLabelText("Method"), "fork");
+  await user.click(block.getByRole("button", { name: "Save contribution" }));
+  expect(await block.findByText("method 'fork' needs a target repository")).toBeInTheDocument();
+});
+
+it("splits never-sent paths on newlines and commas", () => {
+  expect(contributionPaths("vendor/\n*.lock, dist/ , \n")).toEqual([
+    "vendor/",
+    "*.lock",
+    "dist/",
+  ]);
+});
+
+it("names all four contribution methods", () => {
+  expect(CONTRIBUTION_METHODS.map((m) => m.value)).toEqual(["own", "fork", "follow", "shared"]);
+});
