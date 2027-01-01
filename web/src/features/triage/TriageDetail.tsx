@@ -12,6 +12,7 @@ import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow,
 import { DrainNote } from "./DrainNote";
 import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
+import type { TriageView } from "@/lib/types";
 import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
@@ -165,7 +166,6 @@ function Field({ label, children }: { label: string; children: ReactNode }) {
 /** Affects: recorded links to another PRD's tickets, or a stated absence. */
 function Affects({ row }: { row: TriageFeedRow }) {
   const affects = row.affects ?? [];
-  if (!affects.length) return <>Not recorded</>;
   return (
     <ul className="space-y-0.5">
       {affects.map((a) => (
@@ -223,14 +223,22 @@ function AskedBy({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) 
   return <>Not recorded</>;
 }
 
+/** Somebody asked or reported: an agent, a submitter, or a question. A ticket nobody asked about has no Asked by. */
+function askedAbout(row: TriageFeedRow): boolean {
+  if (row.agent) return true;
+  if (row.kind === "blocker") return !!row.decision || !!row.owner;
+  return row.kind === "prd_link" || row.kind === "project_link" || row.kind === "bug"
+    || row.kind === "feature" || row.kind === "enhancement" || row.kind === "feedback";
+}
+
 /** The context fields the approved design names, in order; a missing fact says so. */
 function ContextFields({ row, leaving }: { row: TriageFeedRow; leaving?: LeaveMode }) {
   return (
     <dl className="mt-4 grid grid-cols-1 gap-x-6 gap-y-2.5 sm:grid-cols-2" data-testid="context-fields">
       <Field label="Type of work">{WORK_WORD_DETAIL[row.work ?? ""] ?? "Not recorded"}</Field>
       <Field label="Part of">{partOfCopy(row)}</Field>
-      <Field label="Affects"><Affects row={row} /></Field>
-      <Field label="Asked by"><AskedBy row={row} leaving={leaving} /></Field>
+      {(row.affects ?? []).length > 0 && <Field label="Affects"><Affects row={row} /></Field>}
+      {askedAbout(row) && <Field label="Asked by"><AskedBy row={row} leaving={leaving} /></Field>}
       <Field label="Outpost">{row.outpost ?? "Not recorded"}</Field>
     </dl>
   );
@@ -303,8 +311,11 @@ export function TriageDetail({
   onPlaying,
   arbiterNotComing,
   arbiterOff,
+  view,
 }: {
   row: TriageFeedRow;
+  /** The view the person is in: a blocked ticket is "Your step" only in Needs you. */
+  view?: TriageView;
   /** GRPH-3433: why no recommendation is coming, from the feed; null when one is or the arbiter is off. */
   arbiterNotComing?: ArbiterNotComing | null;
   /** The arbiter is off for this project; undefined until that is known. */
@@ -375,7 +386,7 @@ export function TriageDetail({
     else if (rec && played.done) announce = `The arbiter recommends: ${answerText}. ${rec.reason ?? ""}`;
     else if (decision?.arbiter_left_to_person) announce = "The arbiter left this to you";
   }
-  const word = stateWord(row);
+  const word = stateWord(row, view);
   const provenance =
     row.kind === "blocker" ? `claimed by ${row.owner ?? "nobody"}`
       : row.kind === "prd_link" || row.kind === "project_link" ? `asked by ${row.by || "anonymous"}`

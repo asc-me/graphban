@@ -63,15 +63,19 @@ export const WORK_WORD_DETAIL: Record<string, string> = {
 };
 
 /** The detail's state word (the approved design): what this row is to the person, not its feed kind. */
-export function stateWord(row: TriageFeedRow): string {
+export function stateWord(row: TriageFeedRow, view?: TriageView): string {
   switch (row.kind) {
-    case "blocker": return row.decision ? "Question for you" : "Blocked";
+    // A step only the person can take is theirs in Needs you, and merely blocked anywhere else.
+    case "blocker": return row.decision ? "Question for you" : view === "needs_you" ? "Your step" : "Blocked";
     case "collision": return "Collision";
     case "answered": return "Answered";
     case "prd_link": return "PRD link";
     case "project_link": return "Project link";
     case "bug": return "Bug";
-    default: return "Your step"; // feature / enhancement / feedback: the person's to triage
+    case "feature": return "Feature request";
+    case "enhancement": return "Enhancement";
+    case "feedback": return "Feedback";
+    default: return "Request";
   }
 }
 

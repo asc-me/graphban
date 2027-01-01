@@ -83,6 +83,29 @@ jobs:
       github.event_name == 'push' ||
       github.event.pull_request.head.repo.full_name == github.repository
     steps:
+      # GRPH-3656: a cancelled checkout leaves ref lock files that fail every later fetch
+      # here (docs/ci-runners.md). Inline, because there is no checkout to read it from yet.
+      - name: Remove git lock files a cancelled checkout left
+        shell: bash
+        working-directory: .
+        run: |
+          clone="$GITHUB_WORKSPACE/.git"
+          if [ ! -d "$clone/refs" ]; then
+            echo "no clone yet: no git ref lock files to remove"
+            exit 0
+          fi
+          ws=$(cd "$GITHUB_WORKSPACE" && pwd -P)
+          for p in "${PROC_ROOT:-/proc}"/[0-9]*; do
+            case "$(cat "$p/comm" 2>/dev/null || true)" in git | git-*) ;; *) continue ;; esac
+            case "$(readlink "$p/cwd" 2>/dev/null || true)/" in
+              "$ws"/*)
+                echo "::warning::git (pid ${p##*/}) is still running in this clone: lock files left in place"
+                exit 0
+                ;;
+            esac
+          done
+          count=$(find "$clone/refs" -type f -name '*.lock' -print -delete | wc -l)
+          echo "removed $((count)) leftover git ref lock file(s)"
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
