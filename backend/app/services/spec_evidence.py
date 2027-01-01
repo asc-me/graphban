@@ -685,6 +685,18 @@ def _check_scan(db: Session, project_id: str, category: str) -> dict:
     return _result(STALE, "the scan has never run, is behind the head, or did not complete")
 
 
+def _rule_level(db: Session, project_id: str, check: str | None) -> str:
+    """What this check does on the box (GRPH-3464): `enforce` or `observe` only for a
+    `rule` check, at the project rule's real level; every other check `report`s only."""
+    parts = (check or "").split(None, 2)
+    if len(parts) != 2 or parts[0] != "rule":
+        return "report"
+    from app.services import rules as rules_svc
+
+    level = rules_svc.levels_in_force(db, project_id).get(parts[1])
+    return level if level in ("enforce", "observe") else "report"
+
+
 def rule_checks(db: Session, project_id: str) -> dict:
     """Each rule of each live spec with its check's result (GRPH-3462). Reads what the box
     holds; runs no command and calls no network. A rule is never passing because its
@@ -712,7 +724,8 @@ def rule_checks(db: Session, project_id: str) -> dict:
                     res = _check_scan(db, project_id, parts[1])
                 else:
                     res = _result(UNCHECKED, "the check could not be read")
-            rules.append({"spec": doc.slug, "rule": text, "check": check, **res})
+            rules.append({"spec": doc.slug, "rule": text, "check": check,
+                          "level": _rule_level(db, project_id, check), **res})
     counts = {s: sum(r["status"] == s for r in rules) for s in RULE_CHECK_STATUSES}
     return {"rules": rules, "counts": {"rules": len(rules), **counts}}
 
@@ -771,3 +784,103 @@ def design_sent(db: Session, project_id: str, wanted) -> dict:
             out[key] = {"status": MEASURED,
                         "counts": {k: int(counts[k]) for k in RULES_SENT_COUNTS}}
     return out
+
+
+# GRPH-3464 (GRPH-P160 S7): everything the Evidence tab shows for one live spec.
+def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict) -> list[dict]:
+    """The things to do, one action each. An unknown result is a thing to do, never a pass.
+    `who` says whether an agent can do it or a person is needed; `blocking` is always False
+    because these checks report and never refuse (GRPH-P160 D2)."""
+    out: list[dict] = []
+
+    def add(key, act, why, who="agent"):
+        if key in ("update_map", "still_correct") and any(t["key"] == key for t in out):
+            return
+        out.append({"key": key, "action": act, "why": why, "who": who, "blocking": False})
+
+    st = approval["status"]
+    if st == UNREADABLE:
+        add("fix_line", f"Fix {approval['unreadable_lines']} unreadable diagram line(s)",
+            "A line can't be read, so approval, labels and the match can't be judged.")
+    elif st == UNKNOWN:
+        add("accept_version", "Accept a new version, so the approver is recorded",
+            "Nobody is recorded as approving this version.", "person")
+    elif st == BY_AUTHOR:
+        add("independent_approval", "Ask another member to accept the next version",
+            "The person who wrote this version also approved it.", "person")
+    elif st == COMMIT_UNVERIFIED:
+        add("settle_commit", "Settle the approved commit",
+            approval.get("commit_reason") or "The approved commit could not be confirmed.", "person")
+    cs = cur["status"]
+    if cs == CHANGED:
+        add("still_correct", "Say whether the design is still right",
+            "The system changed since the last review.", "person")
+    elif cs == OVERDUE:
+        add("still_correct", "Say whether the design is still right",
+            "The last review was more than 12 months ago.", "person")
+    elif cs == NOT_COMPARABLE:
+        add("update_map", "Update the Stack map",
+            cur.get("reason") or "There is no readable, current Stack map.")
+    if mat["status"] in (NO_MAP, MAP_STALE):
+        add("update_map", "Set up or update the Stack map", mat.get("reason", ""))
+    elif mat["status"] == INCOMPLETE:
+        pass  # the unreadable line is already listed
+    elif mat["status"] == MEASURED:
+        c = mat["counts"]
+        parts = c["components_recorded_not_drawn"] + c["components_drawn_not_recorded"] + c["components_unlinked"] + c["components_unresolved"]
+        conns = c["connections_recorded_not_drawn"] + c["connections_drawn_not_recorded"] + mat["connections"]["unlinked"]
+        if parts or conns:
+            add("settle_match", f"Settle {parts} parts and {conns} connections",
+                "The design and the system don't match. Draw, link or excuse each one.")
+    if lab["status"] == MEASURED:
+        c = lab["counts"]
+        missing = c["crossings_unlabelled"] + (c["stores"] - c["stores_labelled"])
+        if c["crossings_contradicted"] or missing:
+            add("fix_labels", f"Correct {c['crossings_contradicted']} security label(s) and add {missing}",
+                "A label disagrees with the system or is missing.")
+    for r in rul["rules"]:
+        if r["status"] == PASSING:
+            continue
+        if r["check"] and r["check"].startswith("rule ") and r["status"] == FAILING:
+            add("change_rule_level", "Change a rule's level to enforce", r["reason"], "person")
+        elif r["status"] == UNCHECKED:
+            add("add_check", "Add a check to a rule or leave it as a statement", r["reason"] or "no check")
+        elif r["status"] == STALE:
+            add("run_scan", "Bring a rule's check up to date", r["reason"])
+        else:
+            add("fix_rule", "Fix a failing rule", r["reason"])
+    return out
+
+
+def design_evidence(db: Session, project_id: str, slug: str) -> dict | None:
+    """The Evidence tab for the live version of `slug`, or None when it has no live spec.
+    Reads only; writes nothing."""
+    doc = db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.LOCKED, Document.governing.is_(True),
+        Document.slug == slug)).first()
+    if doc is None or slug == documents_svc.STACK_SLUG:
+        return None
+    ap = evidence(db, doc)
+    mat, lab = match(db, project_id), labels(db, project_id)
+    rul = rule_checks(db, project_id)
+    rul = {"rules": [r for r in rul["rules"] if r["spec"] == slug], "counts": rul["counts"]}
+    rul["counts"] = {"rules": len(rul["rules"]),
+                     **{k: sum(r["status"] == k for r in rul["rules"]) for k in RULE_CHECK_STATUSES}}
+    todo = _todo(ap, ap["currency"], mat, lab, rul)
+    return {"slug": slug, "spec_version": ap["spec_version"], "approval": ap,
+            "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
+            "todo": todo, "todo_count": len(todo), "blocking": False,
+            "levels": {"approval": "report", "currency": "report", "match": "report",
+                       "labels": "report"}}
+
+
+def design_summary(db: Session, project_id: str) -> dict:
+    """The counts the console is sent, and each live spec's number of things to do."""
+    sent = design_sent(db, project_id, list(DESIGN_CAPABILITIES))
+    specs = []
+    for s in live_specs(db, project_id):
+        ev = design_evidence(db, project_id, s["slug"])
+        specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
+                      "blocking": False})
+    return {"sent": sent, "specs": specs}
