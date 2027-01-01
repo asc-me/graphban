@@ -1122,7 +1122,7 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
                     "detail": f"could not check out the update commit: {said[:200]}"}
         added = True
         try:
-            done = subprocess.run(
+            done = subprocess.run(  # nosec B602 — the project's stored test command is a shell command
                 command, shell=True, cwd=str(work), capture_output=True, text=True,
                 encoding="utf-8", errors="replace", timeout=timeout,
             )
