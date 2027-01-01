@@ -60,11 +60,11 @@ def test_a_marker_makes_a_listed_heading_buildable():
     assert "buildable" in basis
 
 
-def test_framing_beats_buildable_when_a_section_carries_both():
-    """Contradictory markers are an authoring mistake, and the safe reading is the one that
-    does not invent work: proposing `Implement: Problem` is the AL-96 failure itself."""
-    ok, _ = classify_section("Anything", "<!-- buildable --> <!-- framing -->")
-    assert ok is False
+def test_the_first_marker_wins_when_a_section_carries_both():
+    """Contradictory markers are an authoring mistake; the first one is the declaration
+    (GRPH-3663)."""
+    assert classify_section("Anything", "<!-- buildable --> <!-- framing -->")[0] is True
+    assert classify_section("Anything", "<!-- framing --> <!-- buildable -->")[0] is False
 
 
 @pytest.mark.parametrize("marker", ["<!--framing-->", "<!--  framing  -->", "<!-- FRAMING -->"])

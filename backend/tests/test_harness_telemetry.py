@@ -6,14 +6,18 @@ what is inspected is what the app committed rather than what a test session hold
 """
 from __future__ import annotations
 
+import importlib.util
+import json
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from sqlalchemy import select
 
 from types import SimpleNamespace
 
-from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, Item
+from app.models import (Agent, AttemptTelemetry, BlockPiece, Delegation, Enrolment,
+                        HarnessReviewCheck, Item)
 from app.services import delegation as dsvc
 from app.services import harness as hsvc
 from app.services import items as items_svc
@@ -671,3 +675,95 @@ def test_setup_and_test_seconds_are_stored_and_an_older_gbfleet_reads_not_measur
     # A later post that says nothing does not clear them.
     kept = _post(client, key, {"delegation_id": did, "wall_seconds": 11})
     assert kept["setup_seconds"] == 12.5
+
+
+# ---- GRPH-3687: real reasons, and the stored categories -----------------------------------
+
+#: Send-back reasons reviewers wrote on this project, labelled by hand from what each says is
+#: wrong. Home-directory paths are replaced; GRPH-3518's is cut to its opening and its pass
+#: statements.
+REAL_REASONS = json.loads(
+    (Path(__file__).parent / "fixtures" / "send_back_reasons.json").read_text("utf-8"))
+
+
+def test_the_real_reasons_cover_every_category_and_the_three_named_tickets():
+    assert len(REAL_REASONS) >= 20
+    assert {r["label"] for r in REAL_REASONS} == set(hsvc.BOUNCE_CATEGORIES)
+    assert {"GRPH-3518", "GRPH-3520", "GRPH-3523"} <= {r["item"] for r in REAL_REASONS}
+
+
+@pytest.mark.parametrize("row", REAL_REASONS,
+                         ids=[f"{r['item']}-{n}" for n, r in enumerate(REAL_REASONS)])
+def test_a_real_reason_maps_to_its_label(row):
+    assert hsvc.bounce_category(row["reason"]) == row["label"]
+
+
+@pytest.mark.parametrize("reason,expected", [
+    ("All 54 tests passed. The badge has the wrong colour", "quality"),
+    ("41 tests passed. The ticket does not move along the walkway", "quality"),
+    ("A specific rule is missing", "scope"),
+    ("No test covers the new path", "tests"),
+    ("CI is red", "tests"),
+    ("gbfleet CI red: suite_green failed at abc1234, first failing tests: x", "tests"),
+    ("[gbfleet red head abc1234 names a failing test] the label is wrong", "quality"),
+    ("All 54 tests passed.", "other"),
+    ("the latest inspector contest is specified", "other"),
+])
+def test_a_pass_statement_or_a_part_of_a_word_is_not_a_complaint(reason, expected):
+    assert hsvc.bounce_category(reason) == expected
+
+
+def test_a_later_derive_keeps_the_attempts_own_reason(client, key, db):
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "kept")
+    _bounce(client, key, item, child, "did not run the tests")
+    stored = db.get(Item, item)
+    stored.bounce_reason = "this is out of scope"
+    db.commit()
+    hsvc.derive(db, db.get(Delegation, did))
+    db.commit()
+    assert _telemetry(db, did).bounce_category == "tests"
+
+
+def test_the_stored_categories_are_recomputed_from_the_reasons_that_were_kept(client, key, db):
+    path = (Path(__file__).parent.parent / "alembic" / "versions"
+            / "0372_recompute_bounce_categories.py")
+    spec = importlib.util.spec_from_file_location("m0372", path)
+    migration = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(migration)
+
+    planner = _agent(client, key, "planner")
+    item, did, child = _linked(client, key, db, planner, "restore")
+    _bounce(client, key, item, child, "41 tests passed. The badge has the wrong colour")
+    item2, did2, child2 = _linked(client, key, db, planner, "unkept")
+    _bounce(client, key, item2, child2, "the label is wrong", label="two")
+
+    def stored(delegation_id):
+        tel = _telemetry(db, delegation_id)
+        check = db.scalars(select(HarnessReviewCheck).where(
+            HarnessReviewCheck.delegation_id == delegation_id)).one()
+        return tel, check
+
+    for d in (did, did2):
+        for row in stored(d):
+            row.bounce_category = "tests"
+        db.commit()  # `_telemetry` expires the session, which would drop these
+    project = _telemetry(db, did).project_id
+    db.get(Delegation, did2).bounce_reason = ""
+    returned = {"state": "returned", "outcome": "bounced", "telemetry": "at_piece",
+                "reason": "the label is wrong"}
+    db.add(BlockPiece(id="bp_1", project_id=project, item_id=item,
+                      piece="one", attempts=[returned]))
+    db.flush()
+    db.add(AttemptTelemetry(id="at_piece", project_id=project,
+                            item_id=item, piece_id="bp_1", outcome="bounced",
+                            bounce_category="tests"))
+    db.commit()
+
+    assert migration.backfill(db.connection()) == 3
+    db.commit()
+    db.expire_all()
+    assert [row.bounce_category for row in stored(did)] == ["quality", "quality"]
+    assert [row.bounce_category for row in stored(did2)] == ["tests", "tests"]
+    assert db.get(AttemptTelemetry, "at_piece").bounce_category == "quality"
+    assert migration.backfill(db.connection()) == 0

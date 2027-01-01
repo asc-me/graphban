@@ -1084,7 +1084,13 @@ def settle(db: Session, wait: Item, answer: dict, *, accepted: Ruling | None, ag
     else:
         choice = str(answer.get("choice") or "")
         both_options = bool(row.options and row.option and choice)
-        if both_options:
+        given = " ".join(str(answer.get("text") or "").split())
+        recommended = " ".join((row.text or "").split())
+        if not choice and given and recommended and given == recommended:
+            # GRPH-3661: the same free text is an agreement whichever button sent it and
+            # whether or not the recommendation had finished appearing; the server decides.
+            outcome = "accepted"
+        elif both_options:
             outcome = "accepted" if choice == row.option else "answered_differently"
         elif row.answer_first and says_same is None and not can_ask:
             # A linked console cannot show the recommendation or ask: the answer is kept and

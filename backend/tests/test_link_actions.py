@@ -65,8 +65,8 @@ def test_normalise_drops_orphans_and_unknown():
 
 
 def _migration():
-    path = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0372_link_actions.py"
-    spec = importlib.util.spec_from_file_location("m0372", path)
+    path = pathlib.Path(__file__).resolve().parents[1] / "alembic" / "versions" / "0374_link_actions.py"
+    spec = importlib.util.spec_from_file_location("m0374", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod

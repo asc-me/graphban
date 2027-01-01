@@ -8,8 +8,10 @@ import { AuthProvider } from "@/features/auth/AuthContext";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { MachinesPanel } from "@/features/settings/MachinesPanel";
 import { StackView } from "@/features/stack/StackView";
 import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
+import { ProjectLinksPanel } from "@/features/settings/ProjectLinksPanel";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
 import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
@@ -59,6 +61,94 @@ const SHELL_USER = {
   avatar: "#6aa", initials: "PE", license_current: true,
 };
 
+/**
+ * `?view=project-links` (GRPH-3649): the real Linked projects panel. One outgoing link with a
+ * contract and a link rule, one incoming link made by a person, one request this owner can
+ * answer, and one removed link. The raw user and key ids are in the payload on purpose: the
+ * panel must not print them.
+ */
+const LINK_PROJECTS = [
+  { id: "grph", name: "Graphban", tag: "GRPH", accent: "#c6f24e" },
+  { id: "gbc", name: "Graphban Control", tag: "GBC", accent: "#7aa2ff" },
+  { id: "gbr", name: "Graphban Rules", tag: "GBR", accent: "#e0a0c8" },
+  { id: "flt", name: "Fleet Box", tag: "FLT", accent: "#f0c674" },
+  { id: "old", name: "Old Ledger", tag: "OLD", accent: "#8b939c" },
+];
+
+function linkRow(over: Record<string, unknown>) {
+  return {
+    from_project_id: "grph",
+    to_project_id: "gbc",
+    created_by_agent_id: null,
+    created_by_key_id: null,
+    created_by_user_id: null,
+    created_at: "2026-12-18T12:00:00Z",
+    removed_at: null,
+    removed_by_agent_id: null,
+    removed_by_key_id: null,
+    removed_by_user_id: null,
+    rule_spec_ids: [] as string[],
+    contract_spec_ids: [] as string[],
+    filing: "open",
+    consent: "live",
+    can_answer: false,
+    ...over,
+  };
+}
+
+const LINK_ROWS = [
+  linkRow({
+    id: "pjl_out",
+    direction: "out",
+    to_project_id: "gbc",
+    created_by_agent_id: "GRPH-A55379",
+    contract_spec_ids: ["spec-contract"],
+    rule_spec_ids: ["spec-rule"],
+  }),
+  linkRow({
+    id: "pjl_in",
+    direction: "in",
+    from_project_id: "gbr",
+    to_project_id: "grph",
+    created_by_user_id: "user_ada",
+    created_at: "2026-12-01T12:00:00Z",
+  }),
+  linkRow({
+    id: "pjl_wait",
+    direction: "in",
+    from_project_id: "flt",
+    to_project_id: "grph",
+    created_by_agent_id: "GRPH-A1",
+    created_at: "2026-12-20T09:00:00Z",
+    consent: "requested",
+    can_answer: true,
+    filing: "the link from flt to grph is waiting for the owner of grph",
+  }),
+  linkRow({
+    id: "pjl_gone",
+    direction: "out",
+    to_project_id: "old",
+    created_by_key_id: "key_1",
+    created_at: "2026-10-03T09:00:00Z",
+    removed_at: "2026-12-10T08:00:00Z",
+    filing: "the link from grph to old is gone",
+  }),
+];
+
+/** Answers only the project-links view. `undefined` leaves the shared stub in charge. */
+function projectLinksAnswer(path: string): unknown {
+  if (new URLSearchParams(location.search).get("view") !== "project-links") return undefined;
+  if (path === "/api/projects") return LINK_PROJECTS;
+  if (path === "/api/auth/me/memberships") {
+    return [
+      { project_id: "grph", project_name: "Graphban", accent: "#c6f24e", role: "owner", access: "write" },
+      { project_id: "gbc", project_name: "Graphban Control", accent: "#7aa2ff", role: "admin", access: "write" },
+    ];
+  }
+  if (/^\/api\/projects\/[^/]+\/links$/.test(path)) return { results: LINK_ROWS };
+  return undefined;
+}
+
 /** `?view=stack-phone` (GRPH-3647): a small topology with an external box that has no connections. */
 const STACK_NODE = { scope: "instance", surfaces: [], extensions: [], facts: [] };
 const STACK = {
@@ -84,6 +174,8 @@ const STACK = {
 };
 
 function answer(path: string): unknown {
+  const linked = projectLinksAnswer(path);
+  if (linked !== undefined) return linked;
   // `?view=shell` (GRPH-3609): the signed-in app frame, self-host.
   if (path === "/api/auth/me") return SHELL_USER;
   if (path === "/api/me/alerts") return { alerts: [], unread: 0 };
@@ -104,6 +196,18 @@ function answer(path: string): unknown {
       preamble: null,
       documents: [],
       conflict_ids: [],
+    };
+  }
+  // `?view=machines` (GRPH-3650): two machines, installed rows in every state, one not installed.
+  if (path === "/api/machines") return MACHINES;
+  if (path === "/api/fleet/tier-map") {
+    const c = (harness: string, tier: string, model: string) => ({
+      harness, tier, packaged_model: model, override: null, effective_model: model,
+      overridden: false, models: [model], graded_model: null, measured: null,
+    });
+    return {
+      rows: [], overridden: false,
+      cells: [c("claude", "cheap", "sonnet"), c("claude", "frontier", "opus"), c("grok", "frontier", "grok-4.7"), c("codex", "s", "gpt-6.2-sol")],
     };
   }
   if (path === "/api/platform/sync-storage") {
@@ -200,6 +304,39 @@ function harnessReport(): HarnessReport {
   };
 }
 
+const hs = (name: string, over: Record<string, unknown> = {}) => ({
+  name, display_name: name[0].toUpperCase() + name.slice(1), vendor: "Anthropic", version: "2.4.11",
+  installed: true, test_state: "available", freshness: "current",
+  tested_at: new Date(Date.now() - 240_000).toISOString(), ...over,
+});
+const MACHINES = [
+  {
+    id: "mch_a", machine_id: "gbm_a", label: "laptop", os: "Darwin 25", gban_version: "0.8.45",
+    gbfleet_version: "0.18.78", harnesses: ["claude"], state: "clean", fail_count: 0, projects: {},
+    first_reported_at: new Date().toISOString(), last_reported_at: new Date(Date.now() - 120_000).toISOString(),
+    bridge_reachable: true,
+    harness_states: [
+      hs("claude"),
+      hs("grok", { vendor: "xAI", version: "0.4", test_state: "not_signed_in", sign_in: "grok login" }),
+      hs("codex", { vendor: "OpenAI", test_state: "error", detail: "401 from the provider that is long enough to wrap onto a second line on a phone" }),
+      hs("agy", { vendor: "Google", test_state: undefined, tested_at: null }),
+      hs("qwen-code", { vendor: "Alibaba", version: "", installed: false, test_state: "not_installed", freshness: "not_installed", install: "curl -fsSL https://example.test/install-qwen.sh | bash" }),
+    ],
+  },
+  {
+    id: "mch_b", machine_id: "gbm_b", label: "desk", os: "Linux 6", gban_version: "0.8.45",
+    gbfleet_version: "0.18.78", harnesses: [], state: "clean", fail_count: 0, projects: {},
+    first_reported_at: new Date().toISOString(), last_reported_at: new Date().toISOString(),
+    bridge_reachable: false,
+    harness_states: [
+      hs("claude", {
+        freshness: "not_tested_recently",
+        tested_at: new Date(Date.now() - 25 * 60 * 60 * 1000).toISOString(),
+      }),
+    ],
+  },
+];
+
 const view = new URLSearchParams(location.search).get("view");
 
 /**
@@ -283,12 +420,32 @@ createRoot(document.getElementById("root")!).render(
         </AuthProvider>
       </MemoryRouter>
     </QueryClientProvider>
+  ) : view === "project-links" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/GRPH/settings/project"]}>
+        <ProjectProvider>
+          <main className="p-4">
+            <ProjectLinksPanel />
+          </main>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
   ) : view === "specs-list" ? (
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
       <MemoryRouter initialEntries={["/p/CP/prds"]}>
         <ProjectProvider>
           <main className="p-4">
             <SpecsLibraryView />
+          </main>
+        </ProjectProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "machines" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/settings"]}>
+        <ProjectProvider>
+          <main className="p-4">
+            <MachinesPanel />
           </main>
         </ProjectProvider>
       </MemoryRouter>

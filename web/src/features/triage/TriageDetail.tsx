@@ -803,7 +803,9 @@ export function ArbiterWaitBox({ notComing, off, holdHeight }: {
     const reason = notComing.state === "not_set_up" ? "The arbiter isn't set up on a machine."
       : notComing.state === "paused"
         ? `The arbiter is out of quota${notComing.resume_at ? ` until ${timeAt(notComing.resume_at)}` : ""}.`
-        : "The arbiter hasn't checked in lately.";
+        : notComing.last_checked_at
+          ? `The arbiter hasn't checked in since ${timeAt(notComing.last_checked_at)}.`
+          : "The arbiter hasn't checked in lately.";
     text = `${reason} You can answer now.`;
   } else {
     title = "The arbiter is looking into this"; text = "";

@@ -124,7 +124,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc28` | **exactly `0.18.78rc28`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc29` | **exactly `0.18.78rc29`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1135,6 +1135,19 @@ names the provider and the model. Providers are read from `~/.config/opencode` a
 `OPENCODE_CONFIG_CONTENT`. A drain run by `gban fleet service` does not have a variable that
 was exported in one terminal, so a provider it needs belongs in the config file, with the
 key as `{env:NAME}` or stored by `opencode auth login`.
+
+**The company an OpenCode child is recorded under comes from the model name** (GRPH-3689), not
+from the harness, so review diversity and measured results compare who made the model:
+
+| model | company |
+|---|---|
+| `openscale/deepseek/<model>` (three parts) | the middle part, `deepseek` |
+| `xai/<model>`, `openai/<model>` | the provider |
+| `opencode/deepseek-<model>` (a reseller: `opencode`, `opencode-go`, `openscale`, `openrouter`, `github-copilot`) | the known model family, `deepseek` |
+| anything else | the provider's own name |
+
+With no model named the company is unknown and `opencode` is recorded. Older attempts are not
+rewritten.
 
 There is no MCP allowlist flag. The adapter turns the operator's global servers off by name in
 the seat file, ignores the project's config (its `AGENTS.md` is still read), and removes `mcp` from `OPENCODE_CONFIG_CONTENT`,

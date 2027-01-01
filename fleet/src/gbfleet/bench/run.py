@@ -615,10 +615,11 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
             except Exception as e:  # noqa: BLE001 - cleanup never changes a scored outcome
                 print(f"bench: could not remove {tree}: {e}", file=sys.stderr)
 
-    from ..adapters import fit_version
+    from ..adapters import fit_version, model_company
 
     # The server stores at most 32 characters; a longer label refused the whole run (GRPH-2276).
-    body = {"vendor": plan.adapter.split(":")[0], "model": plan.model,
+    harness = plan.adapter.split(":")[0]
+    body = {"vendor": model_company(harness, plan.model) or harness, "model": plan.model,
             "binary_version": fit_version(binary_version),
             "suite_id": plan.suite_id, "suite_version": plan.suite_version,
             "tasks": [{"id": p.task.id, "title": p.task.title, "description": p.task.description,

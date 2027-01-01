@@ -3,16 +3,16 @@
 Existing links keep today's reach: forward is all eight; back is only the
 open/edit actions (the linked side opens fixes, with reads and waits off).
 
-Revision ID: 0372
-Revises: 0371
+Revision ID: 0374
+Revises: 0373
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0372"
-down_revision: Union[str, None] = "0371"
+revision: str = "0374"
+down_revision: Union[str, None] = "0373"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

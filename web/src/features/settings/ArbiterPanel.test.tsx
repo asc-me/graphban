@@ -49,7 +49,8 @@ const machine = (over = {}) => ({
 });
 const status = (over = {}) => ({
   state: "running", projects: [project()], machines: [machine()],
-  server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null }, last_failure: null, ...over,
+  server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null,
+    looking_into: 1, waiting: 2 }, last_failure: null, ...over,
 });
 
 function renderPanel() {
@@ -96,7 +97,33 @@ describe("the state box", () => {
   });
 });
 
+describe("the Running text", () => {
+  const text = async (looking_into: number, waiting: number) => {
+    api.arbiterStatus.mockResolvedValue(status({
+      server: { on: true, model: "claude:opus", max_running: 2, agreement, resume_at: null, looking_into, waiting } }));
+    const { unmount } = renderPanel();
+    const got = (await screen.findByTestId("arbiter-state-text")).textContent;
+    unmount();
+    return got;
+  };
+  it("reads both numbers correctly for 0 and 1 of each", async () => {
+    expect(await text(0, 0)).toBe("No question is waiting for a recommendation.");
+    expect(await text(0, 1)).toBe("1 question waiting for a recommendation.");
+    expect(await text(1, 0)).toBe("Looking into 1 question now, with none waiting.");
+    expect(await text(1, 1)).toBe("Looking into 1 question now, with 1 more waiting.");
+    expect(await text(1, 2)).toBe("Looking into 1 question now, with 2 more waiting.");
+    expect(await text(2, 0)).toBe("Looking into 2 questions now, with none waiting.");
+  });
+});
+
 describe("the server setting", () => {
+  it("is drawn as a switch that says its state, not as a button with words", async () => {
+    renderPanel();
+    const sw = await screen.findByRole("switch", { name: "Use the arbiter on this server" });
+    expect(sw).toHaveAttribute("aria-checked", "true");
+    expect(sw.textContent).toBe("");
+  });
+
   it("asks first when turning on, naming the projects and the model; Cancel changes nothing", async () => {
     api.arbiterSetting.mockResolvedValue(setting({ on: false }));
     renderPanel();
@@ -138,6 +165,16 @@ describe("the server setting", () => {
 });
 
 describe("machines", () => {
+  it("names a machine's model as the server offers it, and by id only when it no longer does", async () => {
+    api.arbiterStatus.mockResolvedValue(status({
+      machines: [machine(), machine({ machine: "old-box", model: "claude:gone" })] }));
+    renderPanel();
+    const [first, second] = await screen.findAllByTestId("arbiter-machine");
+    expect(first).toHaveTextContent("Claude Opus");
+    expect(first).not.toHaveTextContent("claude:opus");
+    expect(second).toHaveTextContent("claude:gone");
+  });
+
   it("revoking takes two presses; the first revokes nothing", async () => {
     api.revokeArbiterKey.mockResolvedValue(undefined);
     renderPanel();
@@ -379,14 +416,71 @@ describe("at phone width", () => {
     const text = screen.getByTestId("arbiter-state-text").parentElement!;
     expect(text).toHaveClass("min-w-0");
     expect(text.parentElement).toBe(screen.getByTestId("arbiter-state"));
-    // The server switch and its sentence, and the number buttons.
+    // The server switch and its sentence fold; the number buttons are one group.
     expect(screen.getByRole("switch", { name: /Use the arbiter/ }).parentElement).toHaveClass("flex", "flex-wrap");
-    expect(screen.getByRole("group", { name: "Questions at the same time" })).toHaveClass("flex", "flex-wrap");
-    // A machine's row, and a project's row.
-    expect(await screen.findByTestId("arbiter-machine")).toHaveClass("flex", "flex-wrap");
-    const projectLine = within(screen.getByTestId("arbiter-project")).getByText("Core").parentElement!;
-    expect(projectLine).toHaveClass("flex", "flex-wrap");
-    expect(within(projectLine).getByRole("button", { name: "Follow server" })).toBeInTheDocument();
+    // A machine's row and a project's row: one column on a phone, three from `md` up.
+    for (const row of [await screen.findByTestId("arbiter-machine"), screen.getByTestId("arbiter-project")]) {
+      expect(row).toHaveClass("grid", "grid-cols-1", "md:grid-cols-[11rem_minmax(0,1fr)_auto]");
+    }
+  });
+});
+
+describe("the design's layout (GRPH-3643)", () => {
+  it("each section is one card whose rows are divided by lines", async () => {
+    renderPanel();
+    await screen.findByTestId("arbiter-machine");
+    for (const id of ["server-setting", "machines", "projects", "agreement"]) {
+      expect(screen.getByTestId(`arbiter-${id}`)).toHaveClass("border", "divide-y", "bg-surface", "rounded-(--radius-card)");
+    }
+  });
+
+  it("the choices are joined groups and the chosen button reports aria-pressed", async () => {
+    renderPanel();
+    const numbers = await screen.findByRole("group", { name: "Questions at the same time" });
+    const modes = await screen.findByRole("group", { name: "Arbiter for Core" });
+    for (const group of [numbers, modes]) expect(group).toHaveClass("inline-flex", "divide-x", "border");
+    expect(within(numbers).getByRole("button", { name: "2" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(numbers).getByRole("button", { name: "1" })).toHaveAttribute("aria-pressed", "false");
+    expect(within(modes).getByRole("button", { name: "Follow server" })).toHaveAttribute("aria-pressed", "true");
+    expect(within(modes).getByRole("button", { name: "Off" })).toHaveAttribute("aria-pressed", "false");
+  });
+
+  it("Turn on and Make a key are the primary button; Cancel is not", async () => {
+    api.arbiterSetting.mockResolvedValue(setting({ on: false }));
+    api.arbiterStatus.mockResolvedValue(status({ state: "not_set_up", machines: [] }));
+    renderPanel();
+    expect(await screen.findByRole("button", { name: "Make a key" })).toHaveClass("bg-accent");
+    await userEvent.click(screen.getByRole("switch", { name: /Use the arbiter/ }));
+    expect(screen.getByRole("button", { name: "Turn on" })).toHaveClass("bg-accent");
+    expect(screen.getByRole("button", { name: "Cancel" })).not.toHaveClass("bg-accent");
+  });
+
+  it("the state title takes its state's color", async () => {
+    const cases: [object, object, string][] = [
+      [setting(), status(), "text-st-done"],
+      [setting(), status({ state: "not_set_up", machines: [] }), "text-st-review"],
+      [setting({ on: false }), status({ state: "not_set_up", machines: [] }), "text-fg"],
+    ];
+    for (const [s, st, color] of cases) {
+      api.arbiterSetting.mockResolvedValue(s);
+      api.arbiterStatus.mockResolvedValue(st);
+      const { unmount } = renderPanel();
+      expect(await screen.findByTestId("arbiter-state-title")).toHaveClass(color);
+      unmount();
+    }
+  });
+
+  it("Set up another machine opens the steps, and they close once a new machine checks in", async () => {
+    api.makeArbiterKey.mockResolvedValue({ id: "k2", plaintext: "gb_wk_SECRET" });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={qc}><MemoryRouter><ArbiterPanel /></MemoryRouter></QueryClientProvider>);
+    await userEvent.click(await screen.findByRole("button", { name: "Set up another machine" }));
+    await userEvent.click(screen.getByRole("button", { name: "Make a key" }));
+    await screen.findByTestId("arbiter-waiting");
+    api.arbiterStatus.mockResolvedValue(status({ machines: [machine(), machine({ machine: "second" })] }));
+    await qc.invalidateQueries();
+    await waitFor(() => expect(screen.queryByTestId("arbiter-setup")).toBeNull());
+    expect(screen.getByRole("button", { name: "Set up another machine" })).toBeInTheDocument();
   });
 });
 

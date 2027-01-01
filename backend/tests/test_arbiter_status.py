@@ -11,14 +11,14 @@ member's single row.
 """
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import datetime, timedelta
 
 import pytest
 from sqlalchemy import event, select
 
-from app.models import (ApiKey, ArbiterPause, ArbiterWatcherReport, Membership, Ruling, User,
-                        utcnow)
-from app.services import arbiter_status, rulings, triage, waits
+from app.models import (ApiKey, ArbiterPause, ArbiterStart, ArbiterWatcherReport, Membership, Ruling,
+                        User, utcnow)
+from app.services import arbiter_starts, arbiter_status, rulings, triage, waits
 from app.services import items as items_svc
 from app.services import links as links_svc
 
@@ -275,3 +275,56 @@ def test_the_statement_count_does_not_grow_with_projects(client, auth, db):
     for i in range(2, 8):
         client.post("/api/projects", json={"name": f"P{i}"}, headers=auth)
     assert count() == few
+
+
+def _handed(db, title, project="core"):
+    """A decision wait already handed to a person, so the arbiter may be started for it."""
+    item = items_svc.create_item(db, project_id=project, title=title, status="blocked",
+                                 question=f"{title}?", options=["a", "b"], question_kind="release")
+    item.decision = {**item.decision, "needs_person_at": "2026-11-11T10:00:00+00:00"}
+    db.commit()
+    return item
+
+
+def _start(db, item, *, ago):
+    version = rulings.question_version(item)
+    db.add(ArbiterStart(project_id=item.project_id, question_id=item.id, question_version=version,
+                        started_at=utcnow() - timedelta(seconds=ago),
+                        open_slot=f"{item.id}:{version}"))
+    db.commit()
+
+
+def test_looking_into_and_waiting_are_counted_apart_and_an_expired_start_is_not_looked_at(
+        client, auth, db):
+    _watch(client, auth, db)
+    client.put("/api/settings/arbiter", json={"on": True}, headers=auth)
+    first, second, third = (_handed(db, f"q{n}") for n in range(3))
+    _start(db, first, ago=60)
+    _start(db, second, ago=arbiter_starts.GIVE_UP_SECONDS + 60)
+    server = _status(client, auth)["server"]
+    # The expired start is given up by the read, so its question waits again.
+    assert (server["looking_into"], server["waiting"]) == (1, 2)
+
+
+def test_looking_into_ignores_an_expired_start_that_is_not_yet_settled(db, client, auth):
+    q = _handed(db, "q")
+    _start(db, q, ago=arbiter_starts.GIVE_UP_SECONDS + 60)
+    assert arbiter_status._looking_into(db, ["core"], utcnow()) == set()
+
+
+def test_a_member_gets_neither_count(client, auth, db):
+    _watch(client, auth, db)
+    client.put("/api/settings/arbiter", json={"on": True}, headers=auth)
+    _start(db, _handed(db, "q"), ago=60)
+    assert _status(client, _member(client))["server"] is None
+
+
+def test_triage_carries_the_last_check_in_when_no_machine_is_checking_in(client, auth, db):
+    client.put("/api/settings/arbiter", json={"on": True}, headers=auth)
+    _watch(client, auth, db, "old", ago=7200)
+    _watch(client, auth, db, "newer", ago=3600)
+    got = client.get("/api/projects/core/triage", headers=auth).json()["arbiter_not_coming"]
+    assert got["state"] == "not_checking_in"
+    at = datetime.fromisoformat(got["last_checked_at"].replace("Z", "+00:00"))
+    assert abs((utcnow() - at).total_seconds() - 3600) < 120
+    assert "newer" not in str(got)
