@@ -11,19 +11,30 @@ import { LAYOUT_ORIGIN } from "./ports";
  * alongside the section order and the arbiter's own Accept above the options.
  */
 const HARNESS = `${LAYOUT_ORIGIN}/e2e/triage-detail/`;
+const PHONE_HARNESS = `${LAYOUT_ORIGIN}/e2e/triage-phone/`;
 
 // The first navigation pays for the Vite compile (GRPH-1812). The cap has to outlast COMPILE.
 test.describe.configure({ timeout: 180_000 });
 
 async function open(page: Page, width: number) {
-  await page.setViewportSize({ width, height: 900 });
+  await page.setViewportSize({ width, height: width < 768 ? 844 : 900 });
   await page.goto(HARNESS);
+  // Below md the list shows first; open the first question to reach the detail pane.
+  if (width < 768) {
+    const first = page.getByRole("listbox").getByRole("option").first();
+    await expect(first).toBeVisible(COMPILE);
+    await first.click();
+  }
   // The question heading is the landmark. A harness that never paints it fails here.
   await expect(page.getByRole("heading", { name: "Which store should the export use?" })).toBeVisible(COMPILE);
 }
 
 async function selectRow(page: Page, title: string) {
-  await page.getByRole("option").filter({ hasText: title }).first().click();
+  const option = page.getByRole("option").filter({ hasText: title }).first();
+  if (!(await option.isVisible())) {
+    await page.getByRole("button", { name: "Back to list" }).click();
+  }
+  await option.click();
   await expect(page.getByRole("heading", { name: title })).toBeVisible();
 }
 
@@ -148,17 +159,25 @@ test("at 390px no button text is cut off and the page does not scroll sideways",
   );
   expect(overflowPx).toBeLessThanOrEqual(0);
 
-  // The list grows with its rows on a phone. A row cut by the list's own box is "cut off".
+  // A phone shows one pane at a time (GRPH-3662). Going back shows the list, and the list
+  // grows with its rows: a row cut by the list's own box is "cut off".
+  const visiblePanes = () => page.evaluate(() => {
+    const list = document.querySelector("[role=listbox]");
+    const column = list?.parentElement;
+    const detail = column?.nextElementSibling;
+    if (!list || !column || !detail) return null;
+    return {
+      list: column.getBoundingClientRect().height > 0,
+      detail: detail.getBoundingClientRect().height > 0,
+    };
+  });
+  expect(await visiblePanes()).toEqual({ list: false, detail: true });
+  await page.getByRole("button", { name: "Back to list" }).click();
+  expect(await visiblePanes()).toEqual({ list: true, detail: false });
   const sliced = await page.evaluate(() => {
     const list = document.querySelector("[role=listbox]");
     if (!list) return ["missing list"];
-    const column = list.parentElement;
-    const detail = column?.nextElementSibling;
     const bad: string[] = [];
-    if (!column || !detail) return ["missing panes"];
-    const col = column.getBoundingClientRect();
-    const det = detail.getBoundingClientRect();
-    if (det.top < col.bottom - 1) bad.push("panes are not stacked");
     const lb = list.getBoundingClientRect();
     for (const el of list.querySelectorAll("[role=option]")) {
       const box = el.getBoundingClientRect();
@@ -256,6 +275,51 @@ test("bug detail at phone width: no sideways scroll and sections in order", asyn
   expect(o.page).toBeLessThanOrEqual(0);
   expect(o.detail).toBeLessThanOrEqual(0);
   await shot(page, "bug-375");
+});
+
+test("at 390 by 844 in the app frame a question has full height, Accept works and back returns to the list", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(PHONE_HARNESS);
+  const list = page.getByRole("listbox");
+  await expect(list).toBeVisible(COMPILE);
+  await expect(page.getByTestId("triage-detail-pane")).toBeHidden();
+
+  await page.getByRole("option").filter({ hasText: "Which store should the export use?" }).click();
+  await expect(page.getByRole("heading", { name: "Which store should the export use?" })).toBeVisible();
+  await expect(list).toBeHidden();
+  const pane = page.getByTestId("triage-detail-pane");
+  const box = (await pane.boundingBox())!;
+  console.log(`[390x844 phone] question pane ${box.width}x${box.height}`);
+  expect(box.height).toBeGreaterThanOrEqual(844 / 2);
+  // The long recommendation makes the question taller than one screen; the page scrolls.
+  expect(await pane.evaluate((el) => el.scrollHeight)).toBeGreaterThan(844);
+
+  const accept = page.getByRole("button", { name: /Accept recommendation/ });
+  await expect(accept).toBeVisible();
+  await accept.scrollIntoViewIfNeeded();
+  await expect(accept).toBeInViewport({ ratio: 1 });
+  await accept.click();
+  type Call = { method: string; path: string; body?: unknown };
+  await expect.poll(() => page.evaluate(() => (window as unknown as { __calls: Call[] }).__calls.length)).toBe(1);
+  expect(await page.evaluate(() => (window as unknown as { __calls: Call[] }).__calls)).toEqual([
+    { method: "POST", path: "/api/items/CP-W1/answer", body: { accept_ruling: 7, question_version: "v1" } },
+  ]);
+
+  await page.getByRole("button", { name: "Back to list" }).click();
+  await expect(list).toBeVisible();
+  await expect(list.getByRole("option").first()).toBeVisible();
+  await expect(page.getByTestId("triage-detail-pane")).toBeHidden();
+});
+
+test("at 1280 the list and the open question stay side by side", async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto(PHONE_HARNESS);
+  await expect(page.getByRole("heading", { name: "Which store should the export use?" })).toBeVisible(COMPILE);
+  await expect(page.getByRole("button", { name: "Back to list" })).toBeHidden();
+  const listBox = (await page.getByRole("listbox").boundingBox())!;
+  const detailBox = (await page.getByTestId("triage-detail-pane").boundingBox())!;
+  expect(detailBox.x).toBeGreaterThanOrEqual(listBox.x + listBox.width - 1);
+  expect(Math.abs(detailBox.y - listBox.y)).toBeLessThanOrEqual(1);
 });
 
 test("blocked detail: next step in words and the full original blocker text opens", async ({ page }) => {
