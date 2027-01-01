@@ -68,3 +68,35 @@ def test_no_key_means_the_unowned_item_waits_and_says_why(tmp_path):
     got, _plain, bound, logs = _cycle(tmp_path, Refusing())
     assert got == [] and bound == []
     assert any("GRPH-3550 skipped: no key limited to this item" in x for x in logs)
+
+
+def _refusing_cycle(tmp_path, refuse):
+    from gbfleet.client import ToolFailed
+    plain, logs = [], []
+
+    def mint(row):
+        if row["id"] == "GRPH-3550":
+            raise refuse or ToolFailed("mint_enrolment", "forbidden", "no PRD or line")
+        return f"SEAT-{row['id']}"
+
+    got = watcher.review_cycle(
+        _View([_row("GRPH-3550", prd_id=None, line_id=None), _row("GRPH-3461")], []),
+        adapter="claude", model="sonnet", directory=tmp_path, mint=mint,
+        start=lambda i, c: plain.append(i), start_bound=lambda i, c, k: None,
+        seat_key=None, log=logs.append)
+    return got, plain, logs
+
+
+def test_a_refused_seat_skips_that_task_and_the_next_is_reviewed(tmp_path):
+    got, plain, logs = _refusing_cycle(tmp_path, None)
+    assert got == ["GRPH-3461"] and plain == ["GRPH-3461"]
+    assert any("GRPH-3550 skipped: the server refused a seat" in x for x in logs)
+
+
+def test_an_unreachable_server_still_ends_the_cycle_and_starts_nothing(tmp_path):
+    import pytest
+    from gbfleet.client import ProtocolError
+    plain = []
+    with pytest.raises(ProtocolError):
+        _refusing_cycle(tmp_path, ProtocolError("unreachable"))
+    assert plain == []

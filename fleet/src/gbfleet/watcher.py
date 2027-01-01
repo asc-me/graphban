@@ -3019,7 +3019,17 @@ def review_cycle(view: ReviewView, *, adapter: str, model: str = "", directory: 
         if (stop := gate()):
             log(f"watcher: {iid} waiting: {stop}")
             return done([])
-        code = mint(row)
+        try:
+            code = mint(row)
+        except ToolFailed as exc:
+            # GRPH-3691. A seat the server refuses for this task (a key limited to a PRD may
+            # not review a task with none) skips it; the rest of the list is still tried, and
+            # the next cycle asks again. A server that cannot be reached is not a ToolFailed
+            # and still ends the cycle.
+            log(f"watcher: {iid} skipped: the server refused a seat for {seat_label(row)}: "
+                f"{str(exc)[:300]}{waits.note(iid, 'seat_refused')}")
+            skipped += 1
+            continue
         key = ""
         if bound:
             try:
