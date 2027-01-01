@@ -1,7 +1,9 @@
 """GRPH-3693: passed CI must not leave a task waiting forever.
 
-Sabotage: drop the `green and not url` branch in `_settle_exited` and the first two tests
-fail; drop `_note_handoff_refusal` in `_hand_exited_to_review` and the last two fail.
+Sabotage: drop the `green and not url` branch in `_settle_exited` and the record, open,
+and refusal tests fail. Drop the `_record_pr` call in `_open_pr_for_uncovered_head` and
+the record and open tests fail on `post_observation`. Drop `_note_handoff_refusal` in
+`_hand_exited_to_review` and the last two fail.
 """
 from __future__ import annotations
 
@@ -12,7 +14,8 @@ from unittest.mock import MagicMock
 import pytest
 
 import gbfleet.supervisor as sup
-from gbfleet import until_merge, until_review
+from gbfleet import propose, until_merge, until_review
+from gbfleet import worktree as wt_mod
 from gbfleet.client import Graphban, ToolFailed
 from gbfleet.supervisor import Wave
 
@@ -46,9 +49,10 @@ def _planner(row: dict, refuse=None):
     return planner, writes
 
 
-def _settle(planner):
+def _settle(planner, repo: Path | None = None):
     exited = {"GRPH-1": dict(SEEN)}
-    lines, _ = until_merge._settle_exited(planner, exited, Wave(), Path("/tmp/r"), "GRPH-P")
+    lines, _ = until_merge._settle_exited(
+        planner, exited, Wave(), repo or Path("/tmp/r"), "GRPH-P")
     return exited, lines
 
 
@@ -67,11 +71,53 @@ def _opener(monkeypatch, url):
     monkeypatch.setattr(until_merge, "_open_pr_for_uncovered_head", fake)
 
 
-def test_passed_ci_with_no_recorded_pr_records_the_open_pr_and_moves_to_review(monkeypatch):
-    _opener(monkeypatch, URL)
+def _let_the_opener_run(monkeypatch, propose_impl):
+    """Stub the box and the forge. `_open_pr_for_uncovered_head` itself still runs."""
+    monkeypatch.setattr(until_merge, "_forge_remote", lambda _repo: True)
+    monkeypatch.setattr(propose, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(wt_mod, "gh_logged_in", lambda _repo: True)
+    monkeypatch.setattr(propose, "propose", propose_impl)
+
+
+def _review_writes(writes):
+    return [kw for _tool, kw in writes if kw.get("status") == "review"]
+
+
+def test_passed_ci_with_no_recorded_pr_records_the_open_pr_and_moves_to_review(
+        monkeypatch, git_repo):
+    def already_open(repo, branch, base, *, title, body, head="", items=(), tasks=()):
+        already_open.seen.append((branch, head))
+        return propose.Proposed(branch=branch, url=URL, skipped=True,
+                                reason="already proposed")
+
+    already_open.seen = []
+    _let_the_opener_run(monkeypatch, already_open)
     planner, writes = _planner(_row())
-    exited, _ = _settle(planner)
-    assert [kw["status"] for t, kw in writes if kw.get("status")] == ["review"]
+    exited, _ = _settle(planner, git_repo)
+    assert already_open.seen == [("gb/x", HEAD)]
+    planner.post_observation.assert_called_once_with(
+        item_id="GRPH-1", kind="pr_opened", branch="gb/x", url=URL)
+    review = _review_writes(writes)
+    assert len(review) == 1 and review[0]["evidence"][0]["url"] == URL
+    assert "GRPH-1" not in exited
+
+
+def test_passed_ci_with_no_open_pr_opens_one_and_moves_to_review(monkeypatch, git_repo):
+    opened = "https://github.com/o/r/pull/88"
+
+    def open_new(repo, branch, base, *, title, body, head="", items=(), tasks=()):
+        open_new.seen.append((branch, head, tuple(items)))
+        return propose.Proposed(branch=branch, url=opened, ok=True)
+
+    open_new.seen = []
+    _let_the_opener_run(monkeypatch, open_new)
+    planner, writes = _planner(_row())
+    exited, _ = _settle(planner, git_repo)
+    assert open_new.seen == [("gb/x", HEAD, ("GRPH-1",))]
+    planner.post_observation.assert_called_once_with(
+        item_id="GRPH-1", kind="pr_opened", branch="gb/x", url=opened)
+    review = _review_writes(writes)
+    assert len(review) == 1 and review[0]["evidence"][0]["url"] == opened
     assert "GRPH-1" not in exited
 
 
