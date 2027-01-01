@@ -8,6 +8,7 @@ import { AuthProvider } from "@/features/auth/AuthContext";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { StackView } from "@/features/stack/StackView";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
 import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
@@ -57,6 +58,30 @@ const SHELL_USER = {
   avatar: "#6aa", initials: "PE", license_current: true,
 };
 
+/** `?view=stack-phone` (GRPH-3647): a small topology with an external box that has no connections. */
+const STACK_NODE = { scope: "instance", surfaces: [], extensions: [], facts: [] };
+const STACK = {
+  project_id: "p1",
+  generated_at: "2026-10-18T00:00:00Z",
+  hosts: [
+    { id: "compose", label: "Compose", nodes: ["web", "api", "db"] },
+    { id: "external", label: "External services", nodes: ["email"] },
+  ],
+  nodes: [
+    { ...STACK_NODE, id: "api", label: "api", title: "api", kind: "deployable", ring: 1, host: "compose", liveness: "reachable" },
+    { ...STACK_NODE, id: "web", label: "web", title: "web", kind: "deployable", ring: 1, host: "compose", liveness: "unknown" },
+    { ...STACK_NODE, id: "db", label: "db", title: "SQLite", kind: "infra", ring: 2, host: "compose", liveness: "reachable" },
+    { ...STACK_NODE, id: "email", label: "email", title: "Email", kind: "external", ring: 3, host: "external", liveness: "not_configured" },
+  ],
+  edges: [
+    { from: "web", to: "api", protocol: "HTTP", label: "HTTP" },
+    { from: "api", to: "db", protocol: "sqlite", label: "sqlite" },
+  ],
+  empties: [],
+  catalog: { providers_total: 1, providers_wired: 0, unwired_count: 1 },
+  identity: { api_version: "1", api_git_sha: "abc1234", web_bundle_sha: null, schema_revision: null, db_engine: "sqlite", mcp_tools: 1 },
+};
+
 function answer(path: string): unknown {
   // `?view=shell` (GRPH-3609): the signed-in app frame, self-host.
   if (path === "/api/auth/me") return SHELL_USER;
@@ -64,6 +89,8 @@ function answer(path: string): unknown {
   if (path === "/api/sync/status") return { cloud_url: "" };
   if (path === "/api/config") return { hosted_mode: false };
   if (path === "/api/auth/me/onboarding") return { onboarding: { quickstart_finished_at: "2026-01-01T00:00:00Z", tour_completed_at: "2026-01-01T00:00:00Z", tour_offered_at: "2026-01-01T00:00:00Z" } };
+  if (path === "/api/platform/stack") return STACK;
+  if (path.startsWith("/api/platform/stack/")) return { project_id: "p1", head_sha: null, generated_at: "2026-10-18T00:00:00Z", scored: false, components: [] };
   if (path.startsWith("/api/projects")) return [PROJECT];
   if (path.startsWith("/api/assistant/providers")) return { providers: PROVIDERS };
   // The panel's own Activity list (GRPH-1199) reads an EventPage, not a bare array.
@@ -248,6 +275,16 @@ createRoot(document.getElementById("root")!).render(
         <main className="p-6">
           <DiagramCanvas source={CANVAS_LABELS_SOURCE} />
         </main>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "stack-phone" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/stack"]}>
+        <ProjectProvider>
+          <div style={{ height: "100vh" }}>
+            <StackView />
+          </div>
+        </ProjectProvider>
       </MemoryRouter>
     </QueryClientProvider>
   ) : view === "harness-grid" ? (
