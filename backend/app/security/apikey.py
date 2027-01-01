@@ -773,14 +773,13 @@ def review_seat_alive(db: Session, row: ApiKey) -> bool:
     and the key's own one-day expiry (checked in `_verified`) each end it. Derived on
     every call, so nothing has to revoke the key.
     """
-    from app.models import Enrolment, Item
-    from app.services.fleet import enrolment_state
+    from app.models import Enrolment
+    from app.services.fleet import enrolment_state, review_item_in_review
 
     seat = db.get(Enrolment, row.review_seat_id)
     if seat is None or enrolment_state(seat) not in ("unused", "consumed"):
         return False
-    item = db.get(Item, row.review_item_id) if row.review_item_id else None
-    return item is not None and item.status == "review"
+    return review_item_in_review(db, row.review_item_id)
 
 
 def arbiter_key_alive(db: Session, row: ApiKey) -> bool:

@@ -3561,6 +3561,18 @@ def review_seat_item(db: Session, agent: Agent | None) -> str | None:
     return key.review_item_id or ""
 
 
+def review_item_in_review(db: Session, item_id: str | None) -> bool:
+    """Whether the item a review-seat key is bound to is still in `review` (GRPH-3503).
+
+    The key's lifetime is derived from this on every call. A missing item, or one that
+    has left review, ends the key.
+    """
+    if not item_id:
+        return False
+    item = db.get(Item, item_id)
+    return item is not None and item.status == "review"
+
+
 def claim_review(db: Session, *, agent_id: str, project_id: str | None = None,
                  lease_seconds: int = DEFAULT_LEASE_SECONDS,
                  skip: list[str] | None = None) -> Item | None:
