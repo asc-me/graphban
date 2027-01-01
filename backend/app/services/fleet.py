@@ -4857,6 +4857,7 @@ def reopen_on_red(db: Session, item: Item, arrived: list,
                                 if author else None)
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason,
         "url": run if str(run).startswith("http") else ""}])
@@ -4953,6 +4954,7 @@ def _apply_ci_green_return(item: Item, passing: dict, *, copy_receipt: bool) -> 
     item.status = "review"
     item.bounce_reason = ""
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = None
     item.bounce_pinned_to = None
     item.bounce_pinned_until = None
     item.review_claimed_by = None
@@ -5131,6 +5133,7 @@ def bounce_on_red_hold(db: Session, item: Item, arrived: list, *, held_head: str
                                 if author else None)
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     item.evidence = items_svc.append_evidence(item.evidence, [{
         "kind": "note", "detail": reason, "url": run if run.startswith("http") else ""}])
     from app.services.delegation import FAILURE_DELIVERY
@@ -6264,6 +6267,10 @@ def bounce(db: Session, *, item_id: str, agent_id: str, reason: str,
     # supervisor are not a reviewer, and a kind left over from an earlier review would read
     # back as their return's class.
     item.bounce_kind = kind
+    # GRPH-3544. A delivery bounce and a failed merge of a `done` item come from the
+    # supervisor, not from somebody who read the work.
+    item.bounced_by = (_by_program(agent_id) if unmerged or failure_class != FAILURE_WORK
+                       else {"kind": BOUNCED_BY_REVIEWER, "agent": agent_id})
     if items_svc.is_outside(item) and not unmerged:
         # GRPH-3050. Back to the requester, never to a builder (`_is_claimable`). The count
         # and the head that was sent back are what `ci_pull` reads: a push past that head
@@ -9615,6 +9622,18 @@ def _observation_receipt(kind: str, *, branch: str, base: str | None, url: str |
     )
 
 
+#: `item.bounced_by["kind"]` (GRPH-3544). A reader tells a reviewer's verdict from a program's
+#: return by this, never by the wording of `bounce_reason`.
+BOUNCED_BY_REVIEWER = "reviewer"
+BOUNCED_BY_PROGRAM = "program"
+
+
+def _by_program(agent_id: str | None = None) -> dict:
+    """`bounced_by` for a return no reviewer decided. `agent_id` is the supervisor that
+    called `bounce`, or None when the server moved the row itself."""
+    return {"kind": BOUNCED_BY_PROGRAM, "agent": agent_id}
+
+
 def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> None:
     """Return an item whose branch conflicts with the trunk to `next` (GRPH-1236).
 
@@ -9641,6 +9660,7 @@ def _send_back_behind(db: Session, item: Item, *, branch: str, reason: str) -> N
     item.branch = branch or item.branch
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
 
 
 #: The directive kind `_hold_undeclared` queues on the builder (GRPH-1591).
@@ -9677,6 +9697,7 @@ def _hold_undeclared(db: Session, item: Item, *, branch: str, reason: str,
     item.branch = branch or item.branch
     item.bounce_reason = reason
     item.bounce_kind = None  # not a reviewer's bounce; see `bounce` (GRPH-2369)
+    item.bounced_by = _by_program()
     who = item.claimed_by or item.built_by
     agent = db.get(Agent, who) if who else None
     if agent is None:

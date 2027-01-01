@@ -2003,3 +2003,55 @@ def test_the_tool_description_states_the_piece_key_form():
 
     tool = next(t for t in TOOLS if t["name"] == "decompose_prd")
     assert '"<section> - <piece heading>"' in tool["description"]
+
+
+def test_a_table_model_is_placed_in_the_file_that_defines_it():
+    """GRPH-3597: the model file's entry names neither the table nor the class.
+
+    The `owns` edge `knowledge.py -> knowledge.py::Knowledge` is what places it.
+    Sabotage: drop the owns lookup in `_table_model_file` and this falls back to
+    `models/__init__.py`.
+    """
+    from app.services import prds as prd_svc
+    described = [("backend/app/models/__init__.py", "the models package."),
+                 ("backend/app/models/knowledge.py", "a sibling model module.")]
+    edges = [SimpleNamespace(src="backend/app/models/knowledge.py",
+                             dst="backend/app/models/knowledge.py::Knowledge",
+                             type="owns")]
+    assert prd_svc._table_model_file(described, "knowledges", edges) == (
+        "backend/app/models/knowledge.py")
+    # Case on the owns name does not matter.
+    lower = [SimpleNamespace(src="backend/app/models/knowledge.py",
+                             dst="backend/app/models/knowledge.py::knowledge",
+                             type="owns")]
+    assert prd_svc._table_model_file(described, "knowledges", lower) == (
+        "backend/app/models/knowledge.py")
+    # Without the edge the graph cannot say, so the package module is the fallback.
+    assert prd_svc._table_model_file(described, "knowledges") == (
+        "backend/app/models/__init__.py")
+
+
+def test_a_prd_field_places_the_model_file_whose_owns_edge_defines_the_class():
+    """GRPH-3597 caller: `_resolve_named_things` must pass edges into `_table_model_file`.
+
+    The knowledge file's entry names neither `knowledges` nor `Knowledge`. The
+    migration names `knowledges.stored_body`. Sabotage: stop passing `edges` at the
+    call, or drop the owns lookup, and the field lands on `models/__init__.py`.
+    """
+    nodes = [
+        SimpleNamespace(path="backend/app/models/__init__.py", kind="file", name="",
+                        summary="SQLAlchemy models."),
+        SimpleNamespace(path="backend/app/models/knowledge.py", kind="file", name="",
+                        summary="A sibling model module."),
+        SimpleNamespace(path="backend/alembic/versions/0999_knowledge_body.py",
+                        kind="file", name="",
+                        summary="`knowledges.stored_body` — the stored text."),
+    ]
+    edges = [SimpleNamespace(src="backend/app/models/knowledge.py",
+                             dst="backend/app/models/knowledge.py::Knowledge",
+                             type="owns")]
+    out = prd_svc._resolve_named_things(
+        nodes, "Heading\nSetup reads `stored_body`.", edges=edges)
+    placed = [p for _o, p, _w, _c in out]
+    assert "backend/app/models/knowledge.py" in placed, out
+    assert "backend/app/models/__init__.py" not in placed, out
