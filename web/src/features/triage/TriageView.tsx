@@ -101,16 +101,16 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
   const mode = q.data.mode ?? (on ? "on" : "off");
   const std = !!q.data.standards;
   return (
-    <span className="flex flex-wrap items-center gap-2" data-testid="arbiter-switch">
+    <span className="flex max-w-full flex-wrap items-center gap-2" data-testid="arbiter-switch">
       {/* GRPH-3424: the same three-way setting as the Arbiter page. */}
       <span role="group" aria-label="Arbiter recommends answers to questions handed to a person"
         title="While on, an agent recommends an answer to each question handed to a person. The person still decides."
-        className="flex items-center gap-1">
+        className="flex max-w-full flex-wrap items-center gap-1">
         <span className="text-[12px] text-fg-2">Arbiter: <strong data-testid="arbiter-now">{on ? "on" : "off"}</strong></span>
         {(["follow", "on", "off"] as const).map((m) => (
           <button key={m} type="button" aria-pressed={mode === m} disabled={set.isPending}
             onClick={() => set.mutate(m)}
-            className={`min-h-7 rounded-[6px] border px-2 py-0.5 text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
+            className={`h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border px-2 py-0.5 text-left text-[12px] ${mode === m ? "border-fg bg-surface-3" : "border-control bg-surface-2"} text-fg-2 hover:text-fg disabled:opacity-60`}>
             {m === "follow" ? "Follow server" : m === "on" ? "On" : "Off"}
           </button>
         ))}
@@ -125,7 +125,7 @@ export function ArbiterSwitch({ projectId }: { projectId: string }) {
         data-testid="arbiter-standards-switch"
         disabled={setStd.isPending}
         onClick={() => setStd.mutate(!std)}
-        className="min-h-7 rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
+        className="h-auto min-h-7 max-w-full whitespace-normal break-words rounded-[6px] border border-control bg-surface-2 px-2 py-0.5 text-left text-[12px] text-fg-2 hover:text-fg disabled:opacity-60"
       >
         Look up industry standards: <strong>{std ? "on" : "off"}</strong>
       </button>
@@ -144,12 +144,24 @@ function tagOf(r: TriageFeedRow): { word: string; text: string; edge: string } {
   return { word: kindWord(r), text: kindText(r), edge: r.kind === "blocker" && r.nobody_alerted ? "bg-st-blocked" : "" };
 }
 
+/** A meta fragment the server's rank_reason already states. "blocks GRPH-1353" restates
+ *  "blocks 1 ticket" (triage.py); "needs a decision" restates "a question for you". */
+function repeatsRank(part: string, rank: string | undefined): boolean {
+  if (!rank) return false;
+  const reason = rank.trim().toLowerCase();
+  const fact = part.trim().toLowerCase();
+  if (fact === reason) return true;
+  if (/^blocks \d+ tickets?$/.test(reason) && fact.startsWith("blocks ")) return true;
+  return reason === "a question for you" && fact === "needs a decision";
+}
+
 /** The last line of a row, facts said once: what the row is, then its own particulars. */
 function metaOf(r: TriageFeedRow): ReactNode {
   if (r.kind === "blocker") {
     const state = r.question_state ? null : r.decision ? "needs a decision" : r.waiting_on ? `waiting on ${r.waiting_on.id}` : null;
     const claim = r.agent?.model ? null : (r.owner ?? "unclaimed");
-    return [r.blocks ? `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""}` : null, claim, state].filter(Boolean).join(" · ");
+    const blocks = r.blocks ? `blocks ${r.blocks.id}${r.blocks_more ? ` +${r.blocks_more}` : ""}` : null;
+    return [blocks, claim, state].filter((p): p is string => !!p && !repeatsRank(p, r.rank_reason)).join(" · ");
   }
   if (r.kind === "collision") return `${r.members.length} items · ${r.risk}`;
   if (r.kind === "answered") {
@@ -471,7 +483,7 @@ export function TriageView() {
       <PlaceHeader
         viewName="Triage"
         purpose={
-          <span className="flex items-center gap-2.5">
+          <span className="flex min-w-0 flex-wrap items-center gap-2.5">
             Decide what's waiting on you: blockers, bugs, requests, collisions.
             <button
               type="button"
@@ -498,7 +510,7 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
+      <div className="flex max-w-full flex-wrap items-center gap-4 border-b border-line px-6 py-2.5 text-muted">
         <span className="flex items-baseline gap-2">
           <span className="text-[22px] font-semibold leading-none text-fg">{loading || failedRead ? "—" : waitingCount}</span>
           <span className="text-small">waiting</span>
@@ -519,7 +531,7 @@ export function TriageView() {
         </div>
         <span className="flex-1" />
         {projectId && <ArbiterSwitch projectId={projectId} />}
-        <span className="flex items-center gap-1.5 font-mono text-meta text-faint-2">
+        <span className="flex max-w-full flex-wrap items-center gap-1.5 font-mono text-meta text-faint-2">
           <Kbd>J</Kbd><Kbd>K</Kbd> move · <Kbd>1–4</Kbd> views · <Kbd>A…H</Kbd> answer · <Kbd>C</Kbd> type an answer · <Kbd>⌫</Kbd> undo
         </span>
       </div>
@@ -568,7 +580,7 @@ export function TriageView() {
         </div>
       )}
 
-      <div className="flex gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
+      <div className="flex max-w-full flex-wrap gap-1.5 px-6 pt-3" role="tablist" aria-label="Triage views"
         onKeyDown={(e) => {
           const focused = (e.target as HTMLElement).id.replace("triage-tab-", "");
           const i = VIEWS.findIndex((x) => x.id === focused);
@@ -608,14 +620,14 @@ export function TriageView() {
 
       {/* The list filters (the approved design): search, Kind, Work, Waiting, recommendation.
           "Clear filters" shows only while one is on. */}
-      <div className="flex flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
+      <div className="flex max-w-full flex-wrap items-center gap-2 px-6 pt-2 text-small text-muted">
         <input
           type="search"
           aria-label="Search the queue"
           placeholder="Search id, title, text…"
           value={filters.text}
           onChange={(e) => setFilters((f) => ({ ...f, text: e.target.value }))}
-          className="h-7 w-52 rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
+          className="h-7 w-52 max-w-full rounded-md border border-control bg-surface px-2 text-small text-fg placeholder:text-faint-2"
         />
         <label className="flex items-center gap-1">
           Kind
