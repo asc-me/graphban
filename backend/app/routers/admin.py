@@ -167,6 +167,17 @@ def admin_whoami(admin: User = Depends(require_platform_admin)):
     )
 
 
+def _platform_rate(row) -> float | None:
+    """E1 on protocol passes, every other cell on ticket sign-offs. `None` for an E1 row
+    stored before protocol passes were kept: it has no rate in today's meaning."""
+    from app.services import harness as harness_svc
+
+    passed = harness_svc.rollup_passed(row)
+    if passed is None or not row.finished:
+        return None
+    return round(passed / row.finished, 3)
+
+
 @router.get("/harness/platform")
 def platform_harness(db: Session = Depends(get_db)):
     """The platform view whole, for the operator (PRD-38 D13).
@@ -187,7 +198,8 @@ def platform_harness(db: Session = Depends(get_db)):
                  "capability": r.capability, "size_band": r.size_band},
         "orgs_contributing": r.orgs_contributing,
         "finished": r.finished, "signed_off": r.signed_off,
-        "rate": round(r.signed_off / r.finished, 3) if r.finished else None,
+        **({"protocol_passed": r.protocol_passed} if r.capability == "E1" else {}),
+        "rate": _platform_rate(r),
         "top_org_share": r.top_org_share,
         "served": (r.orgs_contributing >= harness_svc.PLATFORM_MIN_ORGS
                    and r.finished >= harness_svc.PLATFORM_MIN_N

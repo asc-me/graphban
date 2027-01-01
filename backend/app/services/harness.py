@@ -338,6 +338,18 @@ def _cell_passed(capability: str, outcome: str | None, tool_errors) -> bool:
     return outcome == "signed_off"
 
 
+def rollup_passed(row) -> int | None:
+    """The numerator a stored rollup row is scored on, at every layer that reads one.
+
+    E1 is scored on protocol passes, every other cell on ticket sign-offs. `None` means the
+    row is an E1 row written before protocol passes were stored. It counted failures only,
+    so a reader leaves the whole row out instead of scoring it as sign-off.
+    """
+    if row.capability == "E1":
+        return row.protocol_passed
+    return row.signed_off
+
+
 def with_e1(caps) -> list[str]:
     """Stored capability sets written before E1 was tagged on every attempt gain it here, so
     a read never mixes the two meanings."""
@@ -2714,12 +2726,15 @@ def attach_platform(db: Session, report_out: dict) -> None:
     rows = db.scalars(select(PlatformRollup)).all()
     by_key: dict[tuple, dict] = {}
     for row in rows:
+        passed = rollup_passed(row)
+        if passed is None:
+            continue
         key = (row.vendor, row.model, row.binary_version, row.capability, row.size_band)
-        seen = by_key.setdefault(key, {"orgs": 0, "finished": 0, "signed_off": 0,
+        seen = by_key.setdefault(key, {"orgs": 0, "finished": 0, "passed": 0,
                                        "top_share": 0.0})
         seen["orgs"] = max(seen["orgs"], row.orgs_contributing)
         seen["finished"] += row.finished
-        seen["signed_off"] += row.signed_off
+        seen["passed"] += passed
         seen["top_share"] = max(seen["top_share"], row.top_org_share or 0.0)
     served = 0
     cells = []
@@ -2737,6 +2752,8 @@ def attach_platform(db: Session, report_out: dict) -> None:
 
 
 def _platform_cell(agg: dict | None) -> dict | None:
+    """Serve one platform cell or the floor it failed. `agg["passed"]` is `rollup_passed`
+    summed: protocol passes for E1, ticket sign-offs for every other cell."""
     if agg is None:
         return None
     if agg["orgs"] < PLATFORM_MIN_ORGS:
@@ -2748,7 +2765,7 @@ def _platform_cell(agg: dict | None) -> dict | None:
     if agg["top_share"] > PLATFORM_MAX_ORG_SHARE:
         return {"rate": None, "reason": "no platform average: one organisation holds most of "
                                         "the attempts, so an average would be about them"}
-    return {"rate": round(agg["signed_off"] / agg["finished"], 2),
+    return {"rate": round(agg["passed"] / agg["finished"], 2),
             "n": _band_n(agg["finished"]), "orgs": agg["orgs"]}
 
 
@@ -2772,22 +2789,33 @@ def platform_roll(db: Session) -> int:
     if projects:
         for row in db.scalars(select(HarnessRollup).where(
                 HarnessRollup.project_id.in_(list(projects)))).all():
+            # An E1 row rolled before protocol passes were stored holds failures only.
+            # It stays out whole until its project re-rolls (GRPH-3686).
+            if row.capability == "E1" and row.protocol_passed is None:
+                continue
             key = (row.week, row.vendor, row.model, row.binary_version, row.capability,
                    row.size_band)
             cell = buckets.setdefault(key, {"per_org": {}})
             org = projects[row.project_id]
-            seen = cell["per_org"].setdefault(org, {"finished": 0, "signed_off": 0})
+            seen = cell["per_org"].setdefault(
+                org, {"finished": 0, "signed_off": 0, "protocol_passed": 0})
             # Natural only: probe traffic is a labelled sample, not an org's production
             # mix (S3 residual / S4 org re-key).
             natural = row.finished - (getattr(row, "probe", 0) or 0)
             seen["finished"] += max(natural, 0)
             seen["signed_off"] += min(row.signed_off, max(natural, 0))
+            seen["protocol_passed"] += min(row.protocol_passed or 0, max(natural, 0))
     for row in db.scalars(select(PlatformContributionCell)).all():
+        # The D11 field set carries ticket sign-offs and no protocol passes, so a
+        # contributed E1 cell cannot be scored. Left out, never read as sign-off.
+        if row.capability == "E1":
+            continue
         key = (row.week, row.vendor, row.model, row.binary_version, row.capability,
                row.size_band)
         cell = buckets.setdefault(key, {"per_org": {}})
         org = f"instance:{row.instance_id}"
-        seen = cell["per_org"].setdefault(org, {"finished": 0, "signed_off": 0})
+        seen = cell["per_org"].setdefault(
+            org, {"finished": 0, "signed_off": 0, "protocol_passed": 0})
         natural = row.finished - (getattr(row, "probe", 0) or 0)
         seen["finished"] += max(natural, 0)
         seen["signed_off"] += min(row.signed_off, max(natural, 0))
@@ -2807,10 +2835,13 @@ def platform_roll(db: Session) -> int:
         signed_off = sum(v["signed_off"] for v in cell["per_org"].values())
         top = max((v["finished"] for v in cell["per_org"].values()), default=0)
         week, vendor, model, version, capability, band = key
+        protocol_passed = (sum(v["protocol_passed"] for v in cell["per_org"].values())
+                           if capability == "E1" else None)
         db.add(PlatformRollup(
             week=week, vendor=vendor, model=model, binary_version=version,
             capability=capability, size_band=band,
             orgs_contributing=len(counting), finished=finished, signed_off=signed_off,
+            protocol_passed=protocol_passed,
             top_org_share=(top / finished) if finished else None, rolled_at=now))
         written += 1
     db.flush()
@@ -3288,8 +3319,11 @@ def _snapshot_payload(db: Session) -> dict:
     rows = db.scalars(select(PlatformRollup)).all()
     cells = []
     for row in rows:
+        passed = rollup_passed(row)
+        if passed is None:
+            continue
         agg = {"orgs": row.orgs_contributing, "finished": row.finished,
-               "signed_off": row.signed_off, "top_share": row.top_org_share or 0.0}
+               "passed": passed, "top_share": row.top_org_share or 0.0}
         served = _platform_cell(agg)
         if not served or served.get("rate") is None:
             continue
@@ -3300,7 +3334,25 @@ def _snapshot_payload(db: Session) -> dict:
             "rate": served["rate"], "n": served["n"],
         })
     return {"snapshot_at": _now().date().isoformat(), "cells": cells,
-            "cell_count": len(cells), "savings": savings_aggregate(db)}
+            "cell_count": len(cells), "savings": savings_aggregate(db),
+            "roll_version": ROLL_VERSION}
+
+
+def _snapshot_cells(snapshot: dict) -> list:
+    """A snapshot's cells in today's meaning.
+
+    A snapshot published before `ROLL_VERSION` 3 carries no `roll_version`, and its E1
+    cells are ticket sign-off over failed attempts. Those are dropped instead of being
+    read as protocol compliance (GRPH-3686). Every other cell means what it always did.
+    """
+    cells = [c for c in (snapshot.get("cells") or []) if isinstance(c, dict)]
+    try:
+        version = int(snapshot.get("roll_version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if version >= ROLL_VERSION:
+        return cells
+    return [c for c in cells if c.get("capability") != "E1"]
 
 
 def publish_snapshot(db: Session) -> dict:
@@ -3337,10 +3389,12 @@ def served_snapshot(db: Session) -> dict:
     if snap is None:
         return _snapshot_payload(db)
     payload = snap.payload if isinstance(snap.payload, dict) else {}
+    cells = _snapshot_cells(payload)
     return {"snapshot_at": snap.snapshot_at,
-            "cells": list(payload.get("cells") or []),
-            "cell_count": snap.cell_count,
-            "savings": payload.get("savings") or savings_aggregate(db)}
+            "cells": cells,
+            "cell_count": len(cells),
+            "savings": payload.get("savings") or savings_aggregate(db),
+            "roll_version": ROLL_VERSION}
 
 
 def replace_priors(db: Session, snapshot: dict) -> int:
@@ -3352,9 +3406,7 @@ def replace_priors(db: Session, snapshot: dict) -> int:
     db.flush()
     stamp = str(snapshot.get("snapshot_at") or "")
     written = 0
-    for cell in snapshot.get("cells") or []:
-        if not isinstance(cell, dict):
-            continue
+    for cell in _snapshot_cells(snapshot):
         db.add(CapabilityPrior(
             vendor=str(cell.get("vendor") or ""),
             model=str(cell.get("model") or ""),

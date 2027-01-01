@@ -862,11 +862,14 @@ def _measured_grade(report: dict, name: str, cap: str,
         plat = db.scalars(_select(PlatformRollup).where(
             PlatformRollup.vendor == vendor, PlatformRollup.model == model,
             PlatformRollup.capability == cap)).all()
+        # E1 rows stored before protocol passes were kept are left out, never read as
+        # sign-off (`rollup_passed`).
+        plat = [r for r in plat if harness_svc.rollup_passed(r) is not None]
         finished = sum(r.finished for r in plat)
-        signed = sum(r.signed_off for r in plat)
-        if finished >= harness_svc.PLATFORM_MIN_N and signed >= 0:
+        passed = sum(harness_svc.rollup_passed(r) for r in plat)
+        if finished >= harness_svc.PLATFORM_MIN_N and passed >= 0:
             agg = {"orgs": max((r.orgs_contributing for r in plat), default=0),
-                   "finished": finished, "signed_off": signed,
+                   "finished": finished, "passed": passed,
                    "top_share": max((r.top_org_share or 0.0 for r in plat), default=0.0)}
             served = harness_svc._platform_cell(agg)
             if served and served.get("rate") is not None:

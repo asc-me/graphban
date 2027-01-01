@@ -4369,7 +4369,8 @@ class HarnessRollup(Base):
     #: GRPH-3686. Existing rows default to 1; `harness.ROLL_VERSION` is what a fresh
     #: roll writes. A week behind that version is re-rolled even when `rolled_at` is
     #: newer than the telemetry, so old E1 cells (failures only) cannot survive.
-    roll_version: Mapped[int] = mapped_column(Integer, default=2, server_default="1")
+    #: No Python default: a row written outside `roll()` is born at 1 and reads as stale.
+    roll_version: Mapped[int] = mapped_column(Integer, server_default="1")
 
 
 class PlatformRollup(Base):
@@ -4396,6 +4397,10 @@ class PlatformRollup(Base):
     orgs_contributing: Mapped[int] = mapped_column(Integer, default=0)
     finished: Mapped[int] = mapped_column(Integer, default=0)
     signed_off: Mapped[int] = mapped_column(Integer, default=0)
+    #: E1 only: protocol passes, summed from the contributing rollups (GRPH-3686). The E1
+    #: cell is scored on this and never on `signed_off`. Null on every other capability,
+    #: and on an E1 row written before the column existed, which readers leave out.
+    protocol_passed: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: The largest share of `finished` any single contributor holds, 0-1. Stored rather than
     #: recomputed at read, because the raw per-org counts do not survive into this table.
     top_org_share: Mapped[float | None] = mapped_column(Float, nullable=True)

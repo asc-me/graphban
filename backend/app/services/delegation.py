@@ -1477,7 +1477,7 @@ def _measured_uncached(db: Session, project_id: str | None, *,
                     key = (roll.vendor, roll.model, roll.capability)
                     cell = org_cells.setdefault(key, _empty_cell())
                     natural = roll.finished - (getattr(roll, "probe", 0) or 0)
-                    passed = roll.protocol_passed if roll.capability == "E1" else roll.signed_off
+                    passed = harness_svc.rollup_passed(roll)
                     if passed is None:
                         continue
                     cell["finished"] += max(natural, 0)
@@ -1497,13 +1497,18 @@ def _measured_uncached(db: Session, project_id: str | None, *,
     week_cut = harness_svc.week_of(cutoff)
     plat_cells: dict[tuple[str, str, str], dict] = {}
     for roll in db.scalars(select(PlatformRollup).where(PlatformRollup.week >= week_cut)).all():
+        # E1 on protocol passes, as the project and org layers score it. An E1 row from
+        # before they were stored is left out whole.
+        passed = harness_svc.rollup_passed(roll)
+        if passed is None:
+            continue
         key = (roll.vendor, roll.model, roll.capability)
         cell = plat_cells.setdefault(key, _empty_cell())
         cell["finished"] += roll.finished
-        cell["passed"] += roll.signed_off
+        cell["passed"] += passed
         b = cell["bands"].setdefault(roll.size_band, {"n": 0, "passed": 0})
         b["n"] += roll.finished
-        b["passed"] += roll.signed_off
+        b["passed"] += passed
     out.extend(_cell_out(v, m, c, "platform", cell)
                for (v, m, c), cell in sorted(plat_cells.items()) if cell["finished"])
 
