@@ -6,7 +6,10 @@ import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { diagramFenceSignature } from "./DiagramTextEditor";
-import { keys, useGrillState, usePrd } from "@/lib/queries";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Markdown } from "@/lib/markdown";
+import { useLeaveGuard } from "@/lib/useLeaveGuard";
+import { keys, useGrillState, useIntentDiff, usePrd, usePrdVersions } from "@/lib/queries";
 import type { BrokenCitation, PrdStatus } from "@/lib/types";
 import { useProjectCtx } from "@/features/ProjectContext";
 
@@ -43,6 +46,27 @@ function ExistingPrd({ id }: { id: string }) {
   const [broken, setBroken] = React.useState<BrokenCitation[]>([]);
   const [loadedId, setLoadedId] = React.useState("");
   const refresh = useRefreshPrd(id, prd?.project_id ?? activeId);
+  const { data: versions = [] } = usePrdVersions(id);
+  const { data: intent } = useIntentDiff(id);
+  const [readingApproved, setReadingApproved] = React.useState(false);
+  // The stored text as it was when this page last had nothing unsaved. If the server's
+  // text moves past it while there is unsaved text, the person is told (GRPH-3681).
+  const seenBody = React.useRef<string | null>(null);
+  const [serverMoved, setServerMoved] = React.useState(false);
+  // Kept in the open page only: no browser storage, no server copy.
+  const ready = !!prd && loadedId === prd.id;
+  const dirty = ready && (title !== prd.title || body !== prd.body);
+  const guard = useLeaveGuard(dirty);
+
+  React.useEffect(() => {
+    if (!ready || !prd) return;
+    if (seenBody.current === null || !dirty) {
+      seenBody.current = prd.body;
+      setServerMoved(false);
+    } else if (prd.body !== seenBody.current) {
+      setServerMoved(true);
+    }
+  }, [ready, prd, dirty]);
 
   // Load the draft when the PRD arrives / changes id.
   React.useEffect(() => {
@@ -61,7 +85,6 @@ function ExistingPrd({ id }: { id: string }) {
 
   const closed = prd.status === "closed";
   const canEdit = !closed && canWrite === true;
-  const dirty = title !== prd.title || body !== prd.body;
   let view: View;
   if (wanted === "read") view = "read";
   else if (wanted === "edit") view = canEdit ? "edit" : "read";
@@ -118,6 +141,11 @@ function ExistingPrd({ id }: { id: string }) {
     qc.invalidateQueries({ queryKey: keys.prdVersions(id) });
   }
 
+  // An approved PRD that was edited is a draft row while the approved version governs.
+  const approvedVersion = intent?.baseline_version ?? null;
+  const newerDraft = prd.status === "draft" && !!approvedVersion;
+  const approvedLabel = approvedVersion ? approvedVersion.replace(/^v/i, "") : "";
+  const approvedText = approvedVersion ? versions.find((v) => v.version.replace(/^v/i, "") === approvedLabel && v.body) : undefined;
   const showSave = view === "edit" || dirty;
   const meta = prdStatusMeta(prd.status);
 
@@ -178,11 +206,48 @@ function ExistingPrd({ id }: { id: string }) {
         )}
       </ReaderHeader>
       <PrdBands prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh} />
+      {serverMoved && dirty && (
+        <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="prd-server-changed">
+          This PRD changed on the server. Your unsaved text is kept; saving replaces the server's text with yours.
+        </p>
+      )}
       {view === "edit" ? (
         <PrdEditorView prd={prd} body={body} setBody={setBody} closed={closed} />
+      ) : readingApproved && approvedText ? (
+        <div className="min-h-0 flex-1 overflow-y-auto p-5" data-testid="prd-approved-text">
+          <div className="mx-auto max-w-3xl">
+            <p className="mb-3 flex items-center gap-3 text-small text-muted">
+              <span>Version {approvedLabel}, the approved one.</span>
+              <button type="button" className="text-accent underline" onClick={() => setReadingApproved(false)} data-testid="prd-back-to-draft">
+                Back to the draft
+              </button>
+            </p>
+            <Markdown source={approvedText.body} />
+          </div>
+        </div>
       ) : (
-        <PrdReadView prd={prd} body={body} />
+        <PrdReadView
+          prd={prd}
+          body={body}
+          unsaved={dirty}
+          onSave={save}
+          saving={saving}
+          approved={newerDraft && approvedLabel ? { version: approvedLabel, text: approvedText ?? null } : null}
+          onOpenApproved={() => setReadingApproved(true)}
+        />
       )}
+      <Dialog open={!!guard.pending} onOpenChange={(o) => { if (!o) guard.stay(); }}>
+        <DialogContent data-testid="leave-dialog">
+          <DialogHeader>
+            <DialogTitle>Leave without saving?</DialogTitle>
+            <DialogDescription>You have text in this PRD that is not saved.</DialogDescription>
+          </DialogHeader>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" onClick={guard.stay} data-testid="leave-stay">Stay</Button>
+            <Button size="sm" onClick={guard.leave} data-testid="leave-confirm">Leave without saving</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
