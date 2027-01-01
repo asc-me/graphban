@@ -865,6 +865,42 @@ def list_items_done_light(db: Session, project_id: str | None = None) -> list[It
     return items
 
 
+#: What a `claims=true` search row carries (GRPH-3628): what gbfleet's `item_status` reads of
+#: the whole project. None of it is evidence or a description, which were most of the cost.
+CLAIM_FIELDS = (
+    "id", "status", "claimed_by", "claimed_at", "touchpoints", "branch", "bounce_reason",
+    "backport",
+)
+
+
+def load_claims(db: Session, items: list[Item]) -> None:
+    """Fill `bounce_reason` on rows read without it, one statement per chunk. Evidence and
+    description stay unloaded."""
+    ids = [i.id for i in items if "bounce_reason" in sa_inspect(i).unloaded]
+    for start in range(0, len(ids), _VERSION_CHUNK):
+        db.scalars(select(Item).options(defer(Item.evidence), defer(Item.description))
+                   .where(Item.id.in_(ids[start:start + _VERSION_CHUNK]))).all()
+
+
+def claim_dict(item: Item) -> dict:
+    """`CLAIM_FIELDS` of one item, each rendered as `item_dict` renders it, and omitted where
+    `item_dict` omits it."""
+    out = {
+        "id": item.key,
+        "status": item.status,
+        "claimed_by": item.claimed_by,
+        "claimed_at": int(item.claimed_at.timestamp()) if item.claimed_at else "",
+        "touchpoints": item.touchpoints or [],
+    }
+    if (item.branch or "").strip():
+        out["branch"] = item.branch
+    if item.bounce_reason:
+        out["bounce_reason"] = item.bounce_reason
+    if item.backport_public:
+        out["backport"] = item.backport_public
+    return out
+
+
 @contextmanager
 def batched_row_lookups(db: Session, items: list[Item]):
     """Hold what a rendered row looks up, for the length of the render (GRPH-1898).
@@ -885,6 +921,7 @@ def batched_row_lookups(db: Session, items: list[Item]):
     ambiguity it must refuse. Without it the get queries per rendered row and the page is
     N+1 again.
     """
+    from app.services import harness as harness_svc
     from app.services import waits as waits_svc
 
     prd_ids = {i.prd_id for i in items if i.prd_id}
@@ -897,7 +934,7 @@ def batched_row_lookups(db: Session, items: list[Item]):
     db.info.setdefault("gb_complete_ids", {})[Prd] = rows
     try:
         with waits_svc.batched(db, items), flow_stages_svc.batched_review_since(db, items), \
-                batched_holders(db, items):
+                batched_holders(db, items), harness_svc.batched_publish_pending(db, items):
             yield held
     finally:
         db.info.get("gb_complete_ids", {}).pop(Prd, None)

@@ -2024,3 +2024,30 @@ def test_an_unknown_base_is_a_failure_not_nothing(git_repo: Path, tmp_path: Path
                           Reaped(disposition=Disposition.CLEAN, branch=tree.branch))
     assert not client.post_observation.called
     assert any("build outcome not measured" in f for f in wave.failures)
+
+
+@pytest.mark.parametrize("server_takes_claims", [True, False])
+def test_item_status_asks_for_the_claim_columns_and_falls_back(server_takes_claims):
+    """GRPH-3628: the whole-project read carries `claims`. A server without the argument
+    refuses it by name and is asked as before, so the board is not read as empty."""
+    from gbfleet.supervisor import item_status
+
+    sent: list[dict] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        args = body["params"]["arguments"]
+        sent.append(args)
+        if args.get("claims") and not server_takes_claims:
+            result = {"isError": True, "content": [], "structuredContent": {"error": {
+                "code": "validation", "message": "search_items does not take claims"}}}
+        else:
+            result = {"structuredContent": {"results": [
+                {"id": "X-1", "status": "done", "branch": "gb/x"}]}}
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body["id"], "result": result})
+
+    client = Graphban("http://gb.invalid", KEY, allowed=frozenset({"search_items"}),
+                      transport=httpx.MockTransport(handle))
+    got = item_status(client)
+    assert got["X-1"]["status"] == "done" and got["X-1"]["branch"] == "gb/x"
+    assert [a.get("claims") for a in sent] == ([True] if server_takes_claims else [True, None])
