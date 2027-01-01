@@ -7,10 +7,7 @@ what is inspected is what the app committed rather than what a test session hold
 from __future__ import annotations
 
 import importlib.util
-<<<<<<< HEAD
-=======
 import json
->>>>>>> origin/main
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -19,12 +16,8 @@ from sqlalchemy import select
 
 from types import SimpleNamespace
 
-<<<<<<< HEAD
-from app.models import Agent, AttemptTelemetry, Delegation, Enrolment, HarnessRollup, Item
-=======
 from app.models import (Agent, AttemptTelemetry, BlockPiece, Delegation, Enrolment,
-                        HarnessReviewCheck, Item)
->>>>>>> origin/main
+                        HarnessReviewCheck, HarnessRollup, Item)
 from app.services import delegation as dsvc
 from app.services import harness as hsvc
 from app.services import items as items_svc
