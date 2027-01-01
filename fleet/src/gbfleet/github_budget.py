@@ -383,10 +383,29 @@ def _rest_row(row: dict) -> bool:
     return isinstance(head, dict) and ("ref" in head or "sha" in head)
 
 
+def cross_repository(head: dict, base: dict) -> bool | None:
+    """False only when both repository names were read and they are the same.
+
+    None when either name is missing. A deleted fork, or a payload that never named
+    the head repository, is not "this repository" — False would be that claim
+    (GRPH-3562).
+    """
+    head_repo = head.get("repo") if isinstance(head.get("repo"), dict) else None
+    base_repo = base.get("repo") if isinstance(base.get("repo"), dict) else None
+    if not head_repo or not base_repo:
+        return None
+    head_name = str(head_repo.get("full_name") or "").strip()
+    base_name = str(base_repo.get("full_name") or "").strip()
+    if not head_name or not base_name:
+        return None
+    return head_name != base_name
+
+
 def _as_gh(row: dict) -> dict:
     if not _rest_row(row):
         return row
     head = row.get("head") if isinstance(row.get("head"), dict) else {}
+    base = row.get("base") if isinstance(row.get("base"), dict) else {}
     merged_at = row.get("merged_at")
     state = "MERGED" if merged_at else str(row.get("state") or "").upper()
     merge_sha = row.get("merge_commit_sha")
@@ -397,8 +416,8 @@ def _as_gh(row: dict) -> dict:
         "body": row.get("body"),
         "headRefName": head.get("ref") or row.get("headRefName"),
         "headRefOid": head.get("sha") or row.get("headRefOid"),
-        "baseRefName": ((row.get("base") or {}).get("ref") if isinstance(row.get("base"), dict)
-                        else None) or row.get("baseRefName"),
+        "baseRefName": base.get("ref") or row.get("baseRefName"),
+        "isCrossRepository": cross_repository(head, base),
         "state": state,
         "isDraft": row.get("draft") if "draft" in row else row.get("isDraft"),
         "mergeCommit": {"oid": merge_sha} if merge_sha else row.get("mergeCommit"),
@@ -644,13 +663,17 @@ def stored(repo, kind: str, fields: str) -> tuple[list[dict] | None, str]:
     return _project(cached["rows"], fields), version
 
 
-def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 120.0):
-    """`(rows, rate-limit line)`.
+def listing(repo, kind: str, fields: str, limit: int | None, *, run, timeout: float = 120.0):
+    """`(rows, reason)`.
 
     `rows` is None when the listing was not read, including on a rate limit — None
-    is not "no pulls". The line is set only for a rate limit. A 304 with
+    is not "no pulls". The reason is set for a rate limit or an incomplete required
+    listing. A 304 with
     a cached listing returns those rows and does not fetch again. A 304 with nothing
     cached (the cache was dropped) fetches the listing in full.
+
+    For open PRs, limit=None requires the whole listing within MAX_PAGES. A caller
+    deciding whether to open a PR needs proof that there is no next page (GRPH-3562).
 
     When page 1 changed (GRPH-3384): `merged` and `all` rows never leave their listing, so
     a page 1 that reaches a row already known is laid over the cached rows and no later
@@ -659,8 +682,15 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
     """
     from . import github_etags
 
-    name = f"listing:{kind}"
-    key = (github_etags.identity(), _repo_key(repo), kind)
+    require_complete = limit is None
+    if require_complete:
+        if kind != "open":
+            raise ValueError("a complete listing is only supported for open PRs")
+        limit = MAX_PAGES * PER_PAGE
+    # A 304 for a drain's bounded view cannot prove that it reached the last page.
+    cache_kind = "open:complete" if require_complete else kind
+    name = f"listing:{cache_kind}"
+    key = (github_etags.identity(), _repo_key(repo), cache_kind)
     cached = _usable_listing(_listings.get(key) or github_etags.load(repo, name), limit)
     etag = cached.get("etag") if cached else None
     if kind == "open" and cached and cached.get("pages"):
@@ -674,13 +704,16 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
         return None, page.rate_line
     rows = list(page.rows)
     pages: dict[str, dict] = {}
+    more = False
     if not page.bare:
         # The merged walk keeps going past `limit` CLOSED rows until it has `limit`
         # merged ones: closed-unmerged drafts must not crowd merged heads out of the
         # window (GRPH-2635 bounce at f5b6ffaa). MAX_PAGES bounds one refresh's cost.
         cap = MAX_PAGES if kind == "merged" else max(1, ceil(limit / PER_PAGE))
         number = 1
-        more = page.more and len(page.rows) >= PER_PAGE and not _enough(rows, kind, limit)
+        more = page.more and (require_complete or (
+            len(page.rows) >= PER_PAGE and not _enough(rows, kind, limit)
+        ))
         if more and cached and kind != "open" and _reaches_known(page.rows, cached):
             fresh = {_number(row) for row in page.rows if isinstance(row, dict)}
             rows.extend(row for row in cached["rows"] if _number(row) not in fresh)
@@ -701,7 +734,9 @@ def listing(repo, kind: str, fields: str, limit: int, *, run, timeout: float = 1
                 pages[str(number)] = {"etag": nxt.etag, "more": nxt.more, "full": full,
                                       "rows": _project(nxt.rows, "")}
             rows.extend(nxt.rows)
-            more = nxt.more and full and not _enough(rows, kind, limit)
+            more = nxt.more and (require_complete or (full and not _enough(rows, kind, limit)))
+    if require_complete and (page.bare or more or len(rows) > limit):
+        return None, "the open PR listing is incomplete"
     kept = [row for row in rows if isinstance(row, dict) and _keep(row, kind)]
     if len(kept) > limit:
         kept = kept[:limit]

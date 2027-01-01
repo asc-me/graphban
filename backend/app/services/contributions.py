@@ -172,7 +172,7 @@ def set_contribution(
     method: str = DEFAULT_METHOD,
     target_repo: str | None = None,
     target_branch: str | None = None,
-    auto_merge: bool = False,
+    auto_merge: bool | None = None,
     never_sent_paths: list[str] | None = None,
 ) -> dict:
     """Store one repository's contribution method and return its view.
@@ -215,6 +215,13 @@ def set_contribution(
     previous_target = row.target_repo if row is not None else None
     previous_branch = row.target_branch if row is not None else None
     new_branch = _branch(target_branch)
+    # Starting to track a target defaults to merging after tests pass. Preserve
+    # the saved choice when the repository already tracks a target.
+    if auto_merge is None:
+        if row is None or row.method == DEFAULT_METHOD:
+            auto_merge = cleaned_method != DEFAULT_METHOD
+        else:
+            auto_merge = row.auto_merge
     if row is None:
         row = RepoContribution(
             id=uuid.uuid4().hex, project_id=project_id, repo=normalized_repo
@@ -233,7 +240,7 @@ def set_contribution(
         # The last look was about another method, target or branch (GRPH-3720).
         row.last_look = None
     row.target_branch = new_branch
-    row.auto_merge = bool(auto_merge)
+    row.auto_merge = auto_merge
     row.never_sent_paths = _paths(never_sent_paths)
     db.flush()
     return view(normalized_repo, row)

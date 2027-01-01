@@ -1526,6 +1526,8 @@ def add_study(db: Session, *, project_id: str, body: dict) -> dict:
         datetime.strptime(fields["studied_on"], "%Y-%m-%d")
     except ValueError:
         raise AttemptRefused("studied_on must be a date, YYYY-MM-DD", status=422)
+    if not fields["url"].lower().startswith(("http://", "https://")):
+        raise AttemptRefused("url must start with http:// or https://", status=422)
     runs = body.get("runs_per_job")
     if runs is None:
         raise AttemptRefused("runs_per_job is required: how many times each job ran",

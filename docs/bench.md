@@ -300,3 +300,20 @@ pull request.
 Any string inside a row may be null. Before the snapshot is returned, a scrub pass nulls any
 string that carried an API key, an agent id, a person's or org's name, or an absolute path from
 the machine that ran the bench, and lists where under `redacted`, never what it held.
+
+## Outside studies
+
+A study is a measurement someone else ran, such as a lab comparing models on its own jobs.
+We store it as its own record and show it beside the scores. It is not a benchmark: we did not
+run it on our suite, so it **never changes a score**, a baseline, or the model the matrix
+chooses. It is not counted in any rate.
+
+A study records the vendor, model, harness and provider it measured, the date, who ran it, a
+link (`http://` or `https://` only; anything else, such as `javascript:`, is refused), how many
+times each job ran (`runs_per_job`, required), whether another model ran the same jobs, and
+its findings. Each finding has a role, a capability (or `none`), a sentence and its numbers.
+
+To add one, `POST /api/bench/studies` with an API key that can write, or call the `bench` MCP
+tool with `action: add_study` and the same body. Read one with `get_study` (`body: {id}`), or
+all of them with `list_studies`. When a bench run of ours measures the same thing, mark the
+study replaced with `POST /api/bench/studies/{id}/replace`; it stays readable.
