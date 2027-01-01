@@ -3,6 +3,12 @@
 Sabotage: make `cycle_spec_reviews` skip its `record.exists()` check and
 `test_a_spec_already_being_reviewed_starts_no_second_reviewer` fails; drop the back-off test in
 the same function and `test_a_review_that_ended_without_a_result_waits_out_its_back_off` fails.
+Replace the `elif event == SPEC_REVIEW` branch in `watcher.watch()` with `pass` and
+`test_watch_starts_one_reviewer_for_one_waiting_spec` fails. Drop `post_seat_launch` from the
+command's `start` and `test_the_spec_review_command_starts_its_child_through_the_real_watch`
+fails. Skip retiring the seat in `Minter.spec_review_credentials` and
+`test_the_seat_of_a_refused_spec_review_key_is_retired` fails. Drop the bound-reply check in
+`mint_spec_review_key` and `test_mint_spec_review_key_drops_a_key_not_bound_to_the_seat` fails.
 """
 from __future__ import annotations
 
@@ -13,8 +19,12 @@ import sys
 
 import pytest
 
+from gbfleet import client as client_mod
 from gbfleet import watcher
-from gbfleet.client import ObservationRefused
+from gbfleet.client import ArbiterKeyUnsupported, ObservationRefused
+
+WATCHER_KEY = "gbk_watcher_SECRET_0123456789"
+REVIEWER_KEY = "gbk_spec_review_only_9876"
 
 
 @pytest.fixture(autouse=True)
@@ -125,3 +135,153 @@ def test_the_spawned_child_never_carries_the_watchers_key(tmp_path):
         watcher.spawn_spec_review(
             ["echo", "{prompt}", "WATCHERKEY"], tmp_path, "auth-flow", "v1.0", code="c",
             seat_id="s", key="reviewer-key", server="http://x", watcher_key="WATCHERKEY")
+
+
+def test_watch_starts_one_reviewer_for_one_waiting_spec(tmp_path):
+    """Drive `watcher.watch` (not `cycle_spec_reviews`): one waiting row starts exactly one
+    child. Sabotage: replace the `elif event == SPEC_REVIEW` branch in `watch()` with `pass`
+    and this starts nothing."""
+    started: list = []
+    procs: list = []
+    rows = [_row()]
+
+    class LiveView:
+        def waiting(self):
+            return list(rows)
+
+    def start(slug, version):
+        started.append((slug, version))
+        proc = watcher.spawn_spec_review(
+            [sys.executable, "-c", "import time; time.sleep(0.3)"],
+            tmp_path, slug, version, code="SEAT-1", seat_id="s1",
+            key=REVIEWER_KEY, server="http://gb.invalid", watcher_key=WATCHER_KEY)
+        procs.append(proc)
+        return proc
+
+    def sleep(_seconds):
+        for proc in procs:
+            proc.wait(timeout=20)
+
+    watcher.watch(LiveView(), directory=tmp_path, start=start, every=0,
+                  event=watcher.SPEC_REVIEW, log=lambda _m: None, sleep=sleep)
+    for proc in procs:
+        proc.wait(timeout=20)
+    assert started == [("auth-flow", "v1.0")]
+
+
+class _Minting:
+    """A client whose spec-review key mint is refused by rule; `retire` may fail too."""
+
+    def __init__(self, retire=None):
+        self.calls: list[tuple[str, dict]] = []
+        self.retire = retire
+
+    def call(self, tool, **kw):
+        self.calls.append((tool, kw))
+        if tool == "register_agent":
+            return {"agent_id": "GRPH-A1", "tools_off_limits": []}
+        if tool == "retire_wave" and self.retire is not None:
+            raise self.retire
+        return {"enrolment_code": "SEAT-1", "seat_id": "s1"}
+
+    def mint_spec_review_key(self, **kw):
+        self.calls.append(("mint_spec_review_key", kw))
+        raise ObservationRefused("/api/fleet/keys: HTTP 403: refused", status=403)
+
+
+def test_the_seat_of_a_refused_spec_review_key_is_retired():
+    """The seat minted for a spec reviewer whose key is then refused is revoked, on the wave
+    it was minted on, and the refusal still reaches the cycle."""
+    c = _Minting()
+    with pytest.raises(ObservationRefused) as err:
+        watcher.Minter(c, label="t").spec_review_credentials("auth-flow", project="core")
+    assert err.value.status == 403
+    assert [t for t, _ in c.calls] == ["register_agent", "mint_enrolment",
+                                       "mint_spec_review_key", "retire_wave"]
+    minted = c.calls[1][1]["wave"]
+    assert minted == f"{watcher.wave_tag(watcher.SPEC_REVIEW)}auth-flow"
+    assert c.calls[2][1] == {"seat": "s1", "slug": "auth-flow", "wave": minted,
+                             "project_id": "core"}
+    assert c.calls[3] == ("retire_wave", {"agent_id": "GRPH-A1", "wave": minted})
+
+
+def test_mint_spec_review_key_drops_a_key_not_bound_to_the_seat(monkeypatch):
+    gb = client_mod.Graphban(base_url="http://gb.invalid", api_key=WATCHER_KEY,
+                             project_id="core")
+    replies = iter([{"plaintext": "gbk_wave", "role": "worker", "roles": []},
+                    {"plaintext": REVIEWER_KEY, "role": "worker", "roles": [],
+                     "spec_review_seat": "seat-1", "spec_slug": "auth-flow"}])
+    sent = []
+    monkeypatch.setattr(gb, "_post", lambda path, payload, **kw: (sent.append(payload),
+                                                                  next(replies))[1])
+    with pytest.raises(ArbiterKeyUnsupported):
+        gb.mint_spec_review_key(seat="seat-1", slug="auth-flow", wave="w")
+    assert gb.mint_spec_review_key(seat="seat-1", slug="auth-flow", wave="w") == REVIEWER_KEY
+    assert sent[0]["spec_review_seat"] == "seat-1" and sent[0]["spec_slug"] == "auth-flow"
+    assert "also" not in sent[0]
+
+
+def test_the_spec_review_command_starts_its_child_through_the_real_watch(tmp_path, monkeypatch):
+    """Nothing is stubbed between `gbfleet until --on spec-review` and the child: the real
+    `watch()` calls the command's own `start` (`spec_review_credentials` → `post_seat_launch`
+    → `spawn_spec_review`). Sabotage: drop the SPEC_REVIEW branch in `watch()` or in
+    `cli._watch` and this starts nothing; drop `post_seat_launch` and `launches` is []."""
+    import functools
+    import socket
+
+    import httpx
+
+    from gbfleet import cli
+    from gbfleet import service as service_mod
+
+    started: list[str] = []
+    launches: list[dict] = []
+    monkeypatch.setattr(socket, "gethostname", lambda: "spec-host")
+    prompt = tmp_path / "prompt.txt"
+
+    def tool(payload: dict, id_: int) -> httpx.Response:
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": id_, "result": {
+            "content": [{"type": "text", "text": json.dumps(payload)}],
+            "structuredContent": payload}})
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        if path == "/api/fleet/spend-limits":
+            return httpx.Response(200, json={"deployment": None, "org": None})
+        if path == "/api/fleet/watchers/paused":
+            return httpx.Response(200, json={"paused": []})
+        if path == "/api/fleet/seat-launches":
+            launches.append(body)
+            return httpx.Response(200, json={"seat_id": body.get("enrolment_code"),
+                                             "launched": {}})
+        if path == "/api/fleet/keys":
+            started.append(body["spec_slug"])
+            return httpx.Response(201, json={
+                "plaintext": REVIEWER_KEY, "role": "worker", "roles": [],
+                "spec_review_seat": body["spec_review_seat"],
+                "spec_slug": body["spec_slug"]})
+        if path == "/api/specs/reviews/waiting":
+            return httpx.Response(200, json={"wanted": [
+                {"slug": "auth-flow", "spec_version": "v1.0"}] if not started else []})
+        if body.get("method") == "tools/call":
+            if body["params"]["name"] == "register_agent":
+                return tool({"agent_id": "GRPH-A1", "tools_off_limits": []}, body["id"])
+            return tool({"enrolment_code": "SEAT-1", "seat_id": "s1"}, body["id"])
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": body.get("id"), "result": {}})
+
+    monkeypatch.setattr(cli, "Graphban", functools.partial(
+        client_mod.Graphban, transport=httpx.MockTransport(handler)))
+    monkeypatch.setattr(watcher, "state_dir", lambda on: tmp_path / "state")
+    monkeypatch.setenv(watcher.WATCHER_KEY_ENV, WATCHER_KEY)
+    monkeypatch.setenv(service_mod.SERVICE_EVERY_ENV, "1")
+    child = "import sys; open(sys.argv[1], 'w', encoding='utf-8').write(sys.argv[2])"
+
+    rc = cli.main(["until", "--on", "spec-review", "--project", "core", "--adapter",
+                   "claude:opus", "--server", "http://gb.invalid", "--repo", str(tmp_path),
+                   "--", sys.executable, "-c", child, str(prompt), "{prompt}"])
+
+    assert rc == 0 and started == ["auth-flow"]
+    text = prompt.read_text(encoding="utf-8")
+    assert "auth-flow" in text and "v1.0" in text
+    assert launches == [{"enrolment_code": "SEAT-1", "host": "spec-host"}]
