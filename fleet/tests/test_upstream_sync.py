@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1326,8 +1327,6 @@ def test_the_project_test_command_is_read_from_get_context():
 
 
 def test_the_test_command_runs_on_the_update_commit_not_the_checkout(monkeypatch, tmp_path):
-    import sys
-
     fork, target, origin = _update_repos(tmp_path)
     monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
     ok, integration_ref, detail = upstream_sync.fetch_integration(fork, "main")
@@ -1371,22 +1370,27 @@ def test_the_update_test_command_cannot_see_server_keys_and_keeps_path_and_home(
     home = tmp_path / "home"
     home.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    monkeypatch.setenv("GBFLEET_API_KEY", "server-key")
-    monkeypatch.setenv("GBFLEET_SERVICE_NAME", "target-moved")
-    monkeypatch.setenv("GBFLEET_SERVICE_EVERY", "30")
-    monkeypatch.setenv("GRAPHBAN_TOKEN", "gb-token")
-    monkeypatch.setenv("GBAN_TOKEN", "gban-token")
-    monkeypatch.setenv("GH_TOKEN", "gh-token")
-    monkeypatch.setenv("GITHUB_TOKEN", "github-token")
-    monkeypatch.setenv("GITLAB_TOKEN", "gitlab-token")
-    monkeypatch.setenv("UPDATE_TEST_MARKER", "visible")
-    command = (
-        'test -z "$GBFLEET_API_KEY" && test -z "$GBFLEET_SERVICE_NAME"'
-        ' && test -z "$GBFLEET_SERVICE_EVERY" && test -z "$GRAPHBAN_TOKEN"'
-        ' && test -z "$GBAN_TOKEN" && test -z "$GH_TOKEN"'
-        ' && test -z "$GITHUB_TOKEN" && test -z "$GITLAB_TOKEN"'
-        ' && test -n "$PATH" && test -n "$HOME" && test "$UPDATE_TEST_MARKER" = visible'
+    dropped = (
+        "GBFLEET_API_KEY", "GBFLEET_SERVICE_NAME", "GBFLEET_SERVICE_EVERY",
+        "GRAPHBAN_TOKEN", "GBAN_TOKEN", "GH_TOKEN", "GITHUB_TOKEN", "GITLAB_TOKEN",
     )
+    for name in dropped:
+        monkeypatch.setenv(name, "hidden")
+    monkeypatch.setenv("UPDATE_TEST_MARKER", "visible")
+    script = tmp_path / "check_environment.py"
+    script.write_text(
+        "import os, sys\n"
+        f"for name in {dropped!r}:\n"
+        "    if name in os.environ:\n"
+        "        print(f'unexpected variable: {name}')\n"
+        "        sys.exit(1)\n"
+        "if not os.getenv('PATH') or not os.getenv('HOME'):\n"
+        "    sys.exit(1)\n"
+        "if os.getenv('UPDATE_TEST_MARKER') != 'visible':\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    command = f'"{sys.executable}" "{script}"'
     result = upstream_sync.run_update_tests(fork, head, command)
     assert result["passed"] is True, result["detail"]
 

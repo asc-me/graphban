@@ -127,9 +127,16 @@ def test_an_admin_can_change_it(client, auth):
     assert r.json()["method"] == "follow"
 
 
-def test_new_fork_defaults_to_automatic_updates_and_keeps_an_opt_out(client, auth):
+@pytest.mark.parametrize("method", ["fork", "follow", "shared"])
+@pytest.mark.parametrize("stored_own", [False, True])
+def test_tracking_defaults_to_automatic_updates_and_keeps_an_opt_out(
+        client, auth, method, stored_own):
     path = "/api/projects/core/contributions"
-    body = {"repo": REPO, "method": "fork", "target_repo": TARGET}
+    if stored_own:
+        own = client.put(path, json={"repo": REPO, "method": "own"}, headers=auth)
+        assert own.status_code == 200, own.text
+        assert own.json()["auto_merge"] is False
+    body = {"repo": REPO, "method": method, "target_repo": REPO if method == "shared" else TARGET}
     created = client.put(path, json=body, headers=auth)
     assert created.status_code == 200, created.text
     assert created.json()["auto_merge"] is True

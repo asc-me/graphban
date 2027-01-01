@@ -198,10 +198,13 @@ def set_contribution(
 
     row = row_for(db, project_id, normalized_repo)
     previous_target = row.target_repo if row is not None else None
-    # P170 defaults new upstream updates to merging after tests pass. An omitted
-    # flag on a subsequent write must preserve a person's opt-out.
+    # Starting to track a target defaults to merging after tests pass. Preserve
+    # the saved choice when the repository already tracks a target.
     if auto_merge is None:
-        auto_merge = row.auto_merge if row is not None else cleaned_method != DEFAULT_METHOD
+        if row is None or row.method == DEFAULT_METHOD:
+            auto_merge = cleaned_method != DEFAULT_METHOD
+        else:
+            auto_merge = row.auto_merge
     if row is None:
         row = RepoContribution(
             id=uuid.uuid4().hex, project_id=project_id, repo=normalized_repo

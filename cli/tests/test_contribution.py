@@ -628,6 +628,21 @@ def test_setup_with_a_stored_setting_asks_nothing_and_writes_nothing(
 
 # ---- set keeps what it was not given -----------------------------------------------------------
 
+@pytest.mark.parametrize("method", ["fork", "follow", "shared"])
+def test_set_from_own_defaults_to_automatic_updates_and_keeps_an_opt_out(home, method):
+    client = Client(_stored(method="own", target_repo=None, target_branch=None,
+                            auto_merge=False, never_sent_paths=[]))
+    target = None if method == "shared" else TARGET
+    saved, human = contribution.set_setting(client, "core", REPO, method=method, target_repo=target)
+    assert saved["auto_merge"] is True
+    assert "auto merge off" not in str(human.details)
+
+    contribution.set_setting(client, "core", REPO, method=method, auto_merge=False)
+    saved, human = contribution.set_setting(client, "core", REPO, method=method)
+    assert saved["auto_merge"] is False
+    assert "auto merge off" in str(human.details)
+
+
 def test_set_without_flags_keeps_auto_merge_and_never_sent_paths(home):
     client = Client(_stored())
     _saved, human = contribution.set_setting(

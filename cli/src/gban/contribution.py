@@ -650,7 +650,7 @@ def set_setting(client, project: str, repo: str, *, method: str, target_repo=Non
     stored = _stored_row(client, project, repo)
     kept: list[str] = []
 
-    if auto_merge is None and stored:
+    if auto_merge is None and stored and stored.get("method") != "own":
         auto_merge = bool(stored.get("auto_merge"))
         kept.append("auto merge on" if auto_merge else "auto merge off")
 
