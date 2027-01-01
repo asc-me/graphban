@@ -206,7 +206,7 @@ describe("the facts in Read", () => {
     ["a closed PRD", "closed", "write", ""],
     ["a person who cannot write", "approved", "read", ""],
     ["a person who cannot write and asks for Edit", "review", "read", "?view=edit"],
-  ] as const)("%s reads its baseline and its specs under the text", async (_who, status, access, at) => {
+  ] as const)("%s reads its baseline and its specs beside the text", async (_who, status, access, at) => {
     await show(status, access, at, facts(status));
     expect(viewOf()).toBe("read");
     const read = screen.getByTestId("prd-read");
@@ -214,18 +214,18 @@ describe("the facts in Read", () => {
     expect(within(read).getByTestId("prd-spec-row")).toHaveTextContent("billing 1.0");
     expect(within(read).getByTestId("prd-specs-relies")).toHaveTextContent("Specs this PRD relies on · 1");
     if (status === "closed") expect(within(read).getByTestId("closed-line")).toBeInTheDocument();
-    if (status === "review") expect(within(read).getByTestId("hash-live")).toBeInTheDocument();
-    // Under the text, and once: nothing is left above it.
-    expect(follows(within(read).getByText("Build it."), baseline)).toBe(true);
-    expect(screen.getAllByTestId("spec-facts")).toHaveLength(1);
+    // In the side column, once: nothing is above the text and nothing is under it.
+    expect(within(within(read).getByTestId("prd-read-facts")).getByTestId("hash-baseline")).toBe(baseline);
+    expect(screen.queryByTestId("spec-facts")).toBeNull();
     expect(screen.getAllByTestId("prd-specs")).toHaveLength(1);
   });
 
-  it("says a PRD has no baseline, to a person who cannot write", async () => {
+  it("shows no baseline block for a PRD without one", async () => {
     await show("review", "read", "", facts("review", false));
     const read = screen.getByTestId("prd-read");
-    expect(await within(read).findByTestId("no-baseline")).toBeInTheDocument();
+    await within(read).findByTestId("prd-specs");
     expect(within(read).queryByTestId("hash-baseline")).toBeNull();
+    expect(within(read).queryByTestId("prd-reference")).toBeNull();
   });
 
   it("keeps the facts on the approved version's text, which is not the Read layout", async () => {

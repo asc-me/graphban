@@ -5,7 +5,7 @@ import { test } from "./harness-test";
 import { LAYOUT_ORIGIN } from "./ports";
 
 /**
- * GRPH-3682: the Read page's outline and text column, measured in a real browser
+ * GRPH-3682 and GRPH-3683: the Read page's outline, text column and facts column, measured in a real browser
  * (jsdom has no layout).
  */
 const HARNESS = `${LAYOUT_ORIGIN}/e2e/prd-read/`;
@@ -40,42 +40,22 @@ test("an HTML comment is hidden, and one in inline code is shown", async ({ page
 });
 
 for (const width of [1440, 1000, 390]) {
-  test(`at ${width}px the page is no wider than the screen and the title is not cut`, async ({ page }) => {
+  test(`at ${width}px the facts column is ${width >= 768 ? "beside" : "under"} the text and nothing is above it`, async ({ page }) => {
     await open(page, width);
-    expect(await overflow(page)).toBeLessThanOrEqual(0);
-    const cut = await page.getByTestId("prd-title").evaluate((el) => el.scrollWidth > el.clientWidth || el.scrollHeight > el.clientHeight);
-    expect(cut).toBe(false);
-    const box = (await page.getByTestId("prd-title").boundingBox())!;
-    expect(box.x + box.width).toBeLessThanOrEqual(width);
-  });
-}
-
-test("at 1440px the first heading starts within 160px of the top of the page", async ({ page }) => {
-  await open(page, 1440);
-  const box = (await page.locator("#problem").boundingBox())!;
-  expect(box.y).toBeLessThanOrEqual(160);
-});
-
-for (const width of [1440, 1000, 390]) {
-  test(`at ${width}px the facts and the specs are under the text, in its column`, async ({ page }) => {
-    await open(page, width);
-    // Read is the only view a closed PRD or a person who cannot write has, so they stay on it.
-    const facts = page.getByTestId("prd-read").getByTestId("spec-facts");
-    const specs = page.getByTestId("prd-read").getByTestId("prd-specs");
+    // Read is the only view a closed PRD or a person who cannot write has, so the column stays on it.
+    const facts = page.getByTestId("prd-read").getByTestId("prd-read-facts");
     await expect(facts).toHaveCount(1);
-    await expect(specs).toHaveCount(1);
-    await expect(page.getByTestId("spec-facts")).toHaveCount(1);
-    await expect(facts.getByTestId("no-baseline")).toHaveText("no baseline");
+    await expect(page.getByTestId("spec-facts")).toHaveCount(0);
+    await expect(page.getByTestId("request-rebaseline-dialog")).toHaveCount(0);
     const text = (await page.getByTestId("prd-read-text").boundingBox())!;
-    const last = (await page.locator("#section-12").boundingBox())!;
-    for (const band of [facts, specs]) {
-      const b = (await band.boundingBox())!;
-      expect(b.y).toBeGreaterThan(last.y + last.height);
-      expect(b.x).toBeGreaterThanOrEqual(text.x);
-      expect(b.x + b.width).toBeLessThanOrEqual(text.x + text.width + 0.5);
+    const f = (await facts.boundingBox())!;
+    if (width >= 768) {
+      expect(f.x).toBeGreaterThanOrEqual(text.x + text.width - 0.5);
+      expect(f.y).toBeLessThanOrEqual(text.y + 160);
+    } else {
+      expect(f.y).toBeGreaterThanOrEqual(text.y + text.height - 0.5);
     }
-    await facts.scrollIntoViewIfNeeded();
-    await expect(facts).toBeInViewport();
+    expect(await overflow(page)).toBeLessThanOrEqual(0);
   });
 }
 

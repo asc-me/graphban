@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +8,13 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/lib/api", () => ({
   api: {
+    specPrd: vi.fn(async () => { throw new Error("down"); }),
+    prdRequests: vi.fn(async () => { throw new Error("down"); }),
+    prdVersions: vi.fn(async () => { throw new Error("down"); }),
+    items: vi.fn(async () => { throw new Error("down"); }),
+    prdRenumbers: vi.fn(async () => { throw new Error("down"); }),
+    specLibrary: vi.fn(async () => { throw new Error("down"); }),
+    myMemberships: vi.fn(async () => { throw new Error("down"); }),
     prdCoverage: vi.fn(async () => ({
       sections: [{ section: "Build", item_count: 3, done: 1, resolved: 0 }],
     })),
@@ -77,5 +84,22 @@ describe("comments", () => {
     const text = screen.getByTestId("prd-read-text");
     expect(text).not.toHaveTextContent("hidden note");
     expect(text).toHaveTextContent("<!-- kept -->");
+  });
+});
+
+describe("the side column", () => {
+  it("keeps the text and the outline when every side call fails", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter>
+          <PrdReadView prd={{ id: "P1", project_id: "core", status: "approved", body: "", linked: [] } as never} body={"## Problem\n\nthe words"} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId("prd-side-history")).toHaveAttribute("data-state", "error"));
+    expect(screen.getByTestId("prd-read-text")).toHaveTextContent("the words");
+    expect(screen.getAllByTestId("prd-outline-link").map((a) => a.textContent)).toEqual(["Problem"]);
+    expect(screen.getByTestId("prd-side-requests")).toHaveTextContent("could not be read");
   });
 });
