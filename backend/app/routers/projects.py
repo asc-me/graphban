@@ -202,9 +202,9 @@ def change_project_link_request(
             db, link, user_id=user.id, forward_actions=body.forward_actions,
             back_actions=body.back_actions, agree_contract=body.agree_contract)
     except PermissionError as e:
-        raise HTTPException(403, str(e)) from e
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
     except ValueError as e:
-        raise HTTPException(409, str(e)) from e
+        raise Refused(409, str(e), rule_id="project_links.actions_link_gone") from e
     except Validation as e:
         raise HTTPException(422, str(e)) from e
     return project_links_svc.as_dict(link)
