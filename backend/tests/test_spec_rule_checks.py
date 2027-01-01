@@ -1,7 +1,9 @@
 """GRPH-3462 (GRPH-P160 S5): rules with a check."""
 from __future__ import annotations
 
+from app.services import scans as scans_svc
 from app.services import spec_evidence as ev
+from app.services import stack as stack_svc
 from tests.test_documents import (  # noqa: F401 — fixtures and builders shared with that module
     _accept, _idea, db, pid)
 from tests.test_spec_match import _map
@@ -68,3 +70,28 @@ def test_rule_check_needs_enforce(db, pid, monkeypatch):
 def test_scan_never_run_is_stale(db, pid, monkeypatch):
     _spec(db, pid, "- No secret is committed. [check: scan secrets]\n")
     assert _one(db, pid)["status"] == "stale"
+
+
+def test_scan_behind_head_with_findings_is_stale(db, pid, monkeypatch):
+    """S5 / D5: a scan behind the head is stale, even when the old run had findings."""
+    _spec(db, pid, "- No secret is committed. [check: scan secrets]\n")
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda *_a, **_k: "headhead")
+    scans_svc.record_scan(
+        db, project_id=pid, scanner_id="gitleaks", path=".", scanned_sha="oldoldold",
+        findings=[{"severity": "high", "summary": "leaked key", "path": ".env"}],
+        result="complete",
+    )
+    got = _one(db, pid)
+    assert got["status"] == "stale"
+    assert got["status"] != "failing"
+
+
+def test_scan_at_head_with_findings_is_failing(db, pid, monkeypatch):
+    _spec(db, pid, "- No secret is committed. [check: scan secrets]\n")
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda *_a, **_k: "headhead")
+    scans_svc.record_scan(
+        db, project_id=pid, scanner_id="gitleaks", path=".", scanned_sha="headhead",
+        findings=[{"severity": "high", "summary": "leaked key", "path": ".env"}],
+        result="complete",
+    )
+    assert _one(db, pid)["status"] == "failing"
