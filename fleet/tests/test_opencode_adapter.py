@@ -102,6 +102,21 @@ def test_a_config_that_cannot_be_read_refuses_the_spawn(tmp_path, config):
         resolve("opencode", binary=str(binary))
 
 
+def test_a_config_that_stops_being_readable_after_resolve_refuses_the_launch(
+        git_repo, tmp_path, monkeypatch):
+    """A drain resolves once and launches for hours. The second read failing was treated as
+    "no servers", so the child would have inherited the operator's."""
+    binary = _binary(tmp_path)
+    assert resolve("opencode", binary=str(binary))
+    ok = binary.read_text(encoding="utf-8")
+    binary.write_text(ok.replace("debug) echo", "debug) exit 1; echo"), encoding="utf-8")
+    made = []
+    monkeypatch.setattr(type(ADAPTERS["opencode"]), "seat_path", lambda *a: made.append(a))
+    with pytest.raises(AdapterUnavailable, match="debug config"):
+        _launch(git_repo, tmp_path, binary)
+    assert made == [], "a refused launch must not leave a seat file behind"
+
+
 def test_version_and_model_are_checked_before_a_spawn(tmp_path):
     good = _binary(tmp_path)
     assert resolve("opencode", binary=str(good), model="openscale/deepseek/v4").version == "opencode v2.7.0"
@@ -122,6 +137,15 @@ def test_tokens_add_the_cache_and_the_reasoning():
                      _step(input=249, output=46, reasoning=3, cache={"read": 11264, "write": 0})])
     assert ADAPTERS["opencode"].result_facts(out) == {
         "tokens_in": 9567 + 1792 + 249 + 11264, "tokens_out": 53 + 44 + 46 + 3, "turns_used": 2}
+
+
+@pytest.mark.parametrize("tokens", [{}, {"input": 5}, {"output": 5}, {"cache": {"read": 9}},
+                                    {"input": None, "output": None}])
+def test_a_turn_without_both_counts_is_not_counted(tokens):
+    facts = ADAPTERS["opencode"].result_facts
+    assert facts(_step(**tokens)) == {}
+    assert facts(_step(**tokens) + "\n" + _step(input=7, output=2)) == {
+        "tokens_in": 7, "tokens_out": 2, "turns_used": 1}
 
 
 def test_a_stream_with_no_usage_is_not_a_zero():

@@ -203,8 +203,16 @@ def test_confining_the_child_did_not_cut_it_off_from_the_ledger(git_repo: Path, 
 # --- nothing carrying a credential goes on argv ------------------------------------
 
 
+@pytest.fixture
+def no_operator_servers(monkeypatch):
+    """OpenCode asks its binary which MCP servers the operator has, and refuses when it
+    cannot say. `/usr/bin/true` cannot, so the answer is given here: none."""
+    monkeypatch.setattr("gbfleet.adapters.opencode.operator_servers", lambda binary: set())
+
+
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
-def test_no_adapter_puts_a_secret_on_argv(name: str, git_repo: Path, tmp_path: Path):
+def test_no_adapter_puts_a_secret_on_argv(
+        name: str, git_repo: Path, tmp_path: Path, no_operator_servers):
     """argv is readable by every process on the machine.
 
     Declining to sandbox (D-k) is a different thing from publishing a live seat to `ps`.
@@ -223,7 +231,8 @@ def test_no_adapter_puts_a_secret_on_argv(name: str, git_repo: Path, tmp_path: P
 
 
 @pytest.mark.parametrize("name", sorted(ADAPTERS))
-def test_every_adapter_delivers_the_instruction_somehow(name: str, git_repo: Path, tmp_path: Path):
+def test_every_adapter_delivers_the_instruction_somehow(
+        name: str, git_repo: Path, tmp_path: Path, no_operator_servers):
     """The other half: keeping it off argv is useless if it never arrives.
 
     Either the file is fed on stdin, or its PATH is on argv — grok takes

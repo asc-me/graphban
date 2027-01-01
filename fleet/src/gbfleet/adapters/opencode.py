@@ -25,7 +25,8 @@ server, and there is no allowlist flag:
 Providers in the global config and in `OPENCODE_CONFIG_CONTENT` are kept. They are why
 somebody picks this harness, and an isolated config directory would lose them.
 
-A config that cannot be read refuses the spawn (`check_catalog`): "no servers found" and
+A config that cannot be read refuses the spawn, when the vendor is resolved and again at
+each launch, because a drain resolves once and launches for hours: "no servers found" and
 "could not look" are different answers, and the second one hands a child somebody's mail.
 """
 
@@ -94,6 +95,16 @@ def operator_servers(binary: Path) -> set[str] | None:
     return server_names(documents) if done.returncode == 0 and isinstance(documents, list) else None
 
 
+def required_servers(binary: Path) -> set[str]:
+    """`operator_servers`, refusing when OpenCode did not say."""
+    servers = operator_servers(binary)
+    if servers is None:
+        raise AdapterUnavailable(
+            f"adapter 'opencode': `{binary} debug config` could not be read, so the MCP "
+            "servers a child would inherit are unknown. Refusing to spawn.")
+    return servers
+
+
 def project_instructions(tree: Path) -> list[str]:
     """The project's own agent guide, `AGENTS.md` before `CLAUDE.md` as OpenCode picks it."""
     for name in ("AGENTS.md", "CLAUDE.md"):
@@ -143,10 +154,7 @@ class OpenCode(Adapter):
         return frozenset(x.strip() for x in lines if "/" in x and " " not in x.strip()) or None
 
     def check_catalog(self, binary: Path, model: str, tuning: Tuning | None = None) -> str:
-        if operator_servers(binary) is None:
-            raise AdapterUnavailable(
-                f"adapter 'opencode': `{binary} debug config` could not be read, so the MCP "
-                "servers a child would inherit are unknown. Refusing to spawn.")
+        required_servers(binary)
         return super().check_catalog(binary, model, tuning)
 
     def seat_config(self, seat: Seat, inherited: set[str] | None = None) -> dict:
@@ -170,13 +178,16 @@ class OpenCode(Adapter):
 
         `input` excludes cache reads and writes (measured: 249 beside a cache read of 11264),
         so both are added back. `reasoning` is reported beside `output` and is billed output.
-        No usage is {}, never zero. No event names the model that answered.
+        A turn without both an input and an output count is not counted, and no such turn at
+        all is {}, never zero. No event names the model that answered.
         """
         tokens_in = tokens_out = turns = 0
         for event in _events(stdout):
             part = event.get("part")
             tokens = part.get("tokens") if isinstance(part, dict) else None
             if event.get("type") != "step_finish" or not isinstance(tokens, dict):
+                continue
+            if not isinstance(tokens.get("input"), int) or not isinstance(tokens.get("output"), int):
                 continue
             cache = tokens.get("cache") if isinstance(tokens.get("cache"), dict) else {}
             turns += 1
@@ -202,13 +213,14 @@ class OpenCode(Adapter):
         model: str = "", tuning: Tuning | None = None, *,
         debug_file: Path | None = None,
     ) -> Launch:
+        # Both can refuse, so both run before the seat file exists.
+        inherited = required_servers(binary)
+        inline = inline_without_mcp(os.environ.get(INLINE, ""))
         seat_file = self.seat_path(tree.path)
         env = {"OPENCODE_CONFIG": str(seat_file), "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
-        inline = inline_without_mcp(os.environ.get(INLINE, ""))
         if inline:
             env[INLINE] = inline
-        # Unreadable was refused in `check_catalog`, which every spawn passes first.
-        config = self.seat_config(seat, operator_servers(binary))
+        config = self.seat_config(seat, inherited)
         config["instructions"] = project_instructions(tree.path)
         return Launch(
             adapter=self.name,
