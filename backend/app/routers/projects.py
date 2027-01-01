@@ -1284,6 +1284,8 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool,
             db, link, surface="rest", user=user,
             action="accept_project_link" if accept else "decline_project_link",
             project_ids=(link.from_project_id, link.to_project_id),
+            extra=({"turned_off_words": project_links_svc.turned_off_words(link)}
+                   if accept else None),
         )
     return project_links_svc.as_dict(link)
 

@@ -308,6 +308,14 @@ def create(
     return link, True
 
 
+def turned_off_words(link: ProjectLink) -> dict:
+    """What the other owner turned off, in words, for the asker's Activity."""
+    from app.services import link_actions as la
+
+    return {"forward": [la.words(a) for a in link.turned_off_forward or []],
+            "back": [la.words(a) for a in link.turned_off_back or []]}
+
+
 def change_request(db: Session, link: ProjectLink, *, user_id: str,
                    forward_actions: list[str] | None = None,
                    back_actions: list[str] | None = None,

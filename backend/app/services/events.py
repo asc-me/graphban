@@ -149,13 +149,8 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
         meta["forward_actions"] = list(link.forward_actions or [])
         meta["back_actions"] = list(link.back_actions or [])
     if action == "accept_project_link":
-        from app.services import link_actions as la
-
-        off = {"forward": list(link.turned_off_forward or []),
-               "back": list(link.turned_off_back or [])}
-        meta["turned_off"] = off
-        # In words, so the asker's Activity names them: "turned off: read tickets".
-        meta["turned_off_words"] = {d: [la.words(a) for a in acts] for d, acts in off.items()}
+        meta["turned_off"] = {"forward": list(link.turned_off_forward or []),
+                              "back": list(link.turned_off_back or [])}
     if action == "create_project_link" and link.agreed_by_user_id:
         meta["agreed_by_user_id"] = link.agreed_by_user_id
     if action == "remove_project_link":
