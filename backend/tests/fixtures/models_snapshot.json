@@ -13579,7 +13579,7 @@
     },
     {
      "name": "confidence",
-     "type": "Double",
+     "type": "Float",
      "nullable": false,
      "primary_key": false,
      "server_default": null,

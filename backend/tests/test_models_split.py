@@ -37,10 +37,18 @@ def _exports() -> dict:
 
 def _type(t) -> str:
     """The type's class and its settings, not `str(t)`: SQLAlchemy 2.0 spells Float "FLOAT" and
-    2.1 spells it "DOUBLE", so the rendered text differs between the locked version and others."""
+    2.1 spells it "DOUBLE", so the rendered text differs between the locked version and others.
+
+    `Mapped[float]` is the class `Double` on SQLAlchemy 2.1 and `Float` on the locked 2.0.51.
+    Recording the class name therefore has the same split as recording the text. No model uses
+    `Double` explicitly, so both classes are recorded as `Float`.
+    """
+    name = type(t).__name__
+    if name in ("Float", "Double"):
+        name = "Float"
     extra = {k: getattr(t, k) for k in ("length", "precision", "scale", "timezone")
              if getattr(t, k, None) not in (None, False)}
-    return type(t).__name__ + (json.dumps(extra, sort_keys=True) if extra else "")
+    return name + (json.dumps(extra, sort_keys=True) if extra else "")
 
 
 def _column(col) -> dict:
@@ -160,6 +168,13 @@ def test_removed_changed_or_reordered_column_fails_and_added_passes():
     assert differences(rec, cur) == []
 
 
+def test_float_and_double_are_recorded_as_float():
+    from sqlalchemy import Double, Float
+
+    assert _type(Float()) == "Float"
+    assert _type(Double()) == "Float"
+
+
 def test_removed_index_constraint_table_or_export_fails():
     rec = _recorded()
     t_idx = next(t for t, v in rec["tables"].items() if v["indexes"])
@@ -218,6 +233,12 @@ def _drift() -> list[str]:
         return sorted({_sig(o) for o in _flat(compare_metadata(ctx, Base.metadata))})
 
 
+def unrecorded_drift(recorded: list[str], current: list[str]) -> list[str]:
+    """Operations in `current` that the record does not name. A recorded difference that is
+    gone is not listed: the comparison fails only on something new, and names it."""
+    return sorted(set(current) - set(recorded))
+
+
 def test_a_fresh_postgres_database_at_head_has_no_new_autogenerate_operations():
     """Anything added during a move shows up as an operation Alembic would write.
 
@@ -229,8 +250,16 @@ def test_a_fresh_postgres_database_at_head_has_no_new_autogenerate_operations():
 
     if engine.url.get_backend_name() != "postgresql":
         pytest.skip("autogenerate is compared against Postgres at head")
-    new = sorted(set(_drift()) - set(_recorded()["alembic_drift"]))
+    new = unrecorded_drift(_recorded()["alembic_drift"], _drift())
     assert new == []
+
+
+def test_unrecorded_alembic_difference_fails_and_a_gone_recorded_one_passes():
+    recorded = ["add_index items.ix_old", "remove_column items.legacy"]
+    extra = "add_column items.moved_during_split"
+    new = unrecorded_drift(recorded, recorded + [extra])
+    assert new == [extra]
+    assert unrecorded_drift(recorded, ["add_index items.ix_old"]) == []
 
 
 def _listeners(fn) -> int:
