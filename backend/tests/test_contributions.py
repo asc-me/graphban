@@ -66,6 +66,8 @@ def test_no_row_reads_as_own(db):
         "target_branch": None,
         "auto_merge": False,
         "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
     }
 
 
@@ -221,3 +223,61 @@ def test_contribution_migration_follows_previous_revision():
     script = ScriptDirectory(str(_BACKEND / "alembic"))
     revision = script.get_revision(_migration().revision)
     assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+def test_a_target_report_records_state_and_time_without_a_login(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(db, "core", REPO, readable=False, checked_at=at)
+    assert saved["target_state"] == "unreadable"
+    assert saved["target_checked_at"] == at.isoformat()
+    # A later readable read replaces both the state and its time.
+    later = datetime(2027, 1, 1, 12, 30, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(db, "core", REPO, readable=True, checked_at=later)
+    assert saved["target_state"] == "readable"
+    assert saved["target_checked_at"] == later.isoformat()
+    assert set(saved) == {"repo", "method", "target_repo", "target_branch", "auto_merge",
+                          "never_sent_paths", "target_state", "target_checked_at"}
+
+
+def test_a_changed_target_forgets_the_old_read(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    contrib.record_target_report(db, "core", REPO, readable=True)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/project")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+
+
+def test_a_target_report_needs_a_stored_target(db):
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, readable=False)
+    contrib.set_contribution(db, "core", REPO, method="own")
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, readable=False)
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO + "/missing", readable=False)
+
+
+def test_target_state_migration_upgrade_and_downgrade_round_trip():
+    import importlib.util
+
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_target_state.py")
+    spec = importlib.util.spec_from_file_location("mig_target_state", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY, project_id VARCHAR, "
+            "repo VARCHAR, method VARCHAR)"))
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"target_state", "target_checked_at"} <= cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert not ({"target_state", "target_checked_at"} & cols)
+    _run(eng, mod.upgrade)
