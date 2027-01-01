@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { Fragment, useState } from "react";
 
 import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import { formatCount } from "@/lib/format";
@@ -11,6 +11,8 @@ import { Stations } from "./Stations";
 import { TicketPill } from "./TicketPill";
 import {
   type RoomTicket,
+  type TicketMove,
+  changeLine,
   roomCounts,
   roomTickets,
   ticketUrgency,
@@ -21,10 +23,16 @@ import {
 
 export type RoomsView = "stage" | "prd";
 
+/** One project a room links to or is linked from: its id to open, and the name to show. */
+export interface RoomLink {
+  id: string;
+  label: string;
+}
+
 /** Projects a room links to or is linked from, named by their tags when known. */
 export interface RoomLinks {
-  to: string[];
-  from: string[];
+  to: RoomLink[];
+  from: RoomLink[];
 }
 
 interface RoomProps {
@@ -40,8 +48,14 @@ interface RoomProps {
   revealNonce?: number;
   /** Tickets that changed stage on the last poll; they travel unless motion is reduced. */
   moved: Set<string>;
+  /** Each moved ticket's previous stage and pill position, for the walkway travel. */
+  travel?: Map<string, TicketMove>;
+  /** The latest hand-off, bounce or escalation in this room, named in words at the bottom. */
+  latest?: TicketMove | null;
   reduced: boolean;
   onOpenAlone: () => void;
+  /** Clicking a linked project's name opens that project's room. */
+  onOpenRoom?: (projectId: string) => void;
   onHide: () => void;
   /** Clicking a ticket id filters the side panel's stream to that ticket (GRPH-2941). */
   onTicket?: (ticketId: string) => void;
@@ -99,8 +113,11 @@ export function Room({
   open,
   revealNonce,
   moved,
+  travel,
+  latest,
   reduced,
   onOpenAlone,
+  onOpenRoom,
   onHide,
   onTicket,
 }: RoomProps) {
@@ -123,6 +140,7 @@ export function Room({
       className={cn(
         "rounded-[11px] border bg-surface-2 p-3.5",
         needsYou > 0 ? "border-st-needs_you" : "border-line-2",
+        reduced && "live-stopped",
       )}
     >
       <header
@@ -152,11 +170,39 @@ export function Room({
             >
               {links.to.length > 0 && (
                 <span data-testid="room-linked-to" className="text-st-next">
-                  Linked to {links.to.join(", ")}
+                  Linked to{" "}
+                  {links.to.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
                 </span>
               )}
               {links.to.length > 0 && links.from.length > 0 && " · "}
-              {links.from.length > 0 && <>Linked from {links.from.join(", ")}</>}
+              {links.from.length > 0 && (
+                <span data-testid="room-linked-from">
+                  Linked from{" "}
+                  {links.from.map((l, i) => (
+                    <Fragment key={l.id}>
+                      {i > 0 && ", "}
+                      <button
+                        type="button"
+                        onClick={() => onOpenRoom?.(l.id)}
+                        className="hover:underline"
+                      >
+                        {l.label}
+                      </button>
+                    </Fragment>
+                  ))}
+                </span>
+              )}
             </span>
           )}
         </div>
@@ -245,6 +291,7 @@ export function Room({
             stages={room.board.stages}
             doneToday={room.board.done_today?.count ?? null}
             moved={moved}
+            travel={travel}
             reduced={reduced}
             onOpenRoom={onOpenAlone}
             onTicket={onTicket}
@@ -260,6 +307,19 @@ export function Room({
             {tickets.length === 0 && <p className="px-1 text-small text-faint">No tickets.</p>}
           </div>
         ))}
+      {!collapsed && (
+        <p
+          data-testid="room-latest-change"
+          data-kind={latest ? (latest.bounced ? "bounced" : latest.escalated ? "escalated" : "hand-off") : undefined}
+          className={cn(
+            "mt-1 truncate px-1 text-small",
+            latest && (latest.bounced || latest.escalated) ? "text-st-review" : "text-muted",
+          )}
+          title={latest ? changeLine(latest) : undefined}
+        >
+          {latest ? changeLine(latest) : ""}
+        </p>
+      )}
       {!collapsed && open && <RoomQueues tickets={tickets} name={room.name} unheld={room.unheld} />}
     </section>
   );

@@ -437,7 +437,16 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
               [tr.left, tr.bottom],
             ] as const) {
               if (!insideRounded(x, y, left, top, right, bottom, radii)) {
-                problems.push(`${id}: "${text}" crosses the pill outline`);
+                const chip = pill.querySelector('[data-testid="ticket-chip-bounces"]')?.getBoundingClientRect();
+                const station = pill.closest('[data-testid="station"]')?.getBoundingClientRect().width ?? 0;
+                const box = (b: DOMRect) =>
+                  `${b.width.toFixed(2)}x${b.height.toFixed(2)} fromRight=${(r.right - b.right).toFixed(2)} fromTop=${(b.top - r.top).toFixed(2)}`;
+                problems.push(
+                  `${id}: "${text}" crosses the pill outline` +
+                  ` pill=${r.width.toFixed(2)}x${r.height.toFixed(2)} pad=${cs.paddingTop}/${cs.paddingRight}` +
+                  ` radius=${cs.borderTopRightRadius} station=${station.toFixed(1)}` +
+                  ` chip=${chip ? box(chip) : "none"} text=${box(tr)} font=${getComputedStyle(parent).fontFamily}`,
+                );
                 break;
               }
             }
@@ -458,6 +467,47 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
     els.map((el) => el.getBoundingClientRect().width),
   );
   expect(Math.min(...widths)).toBeGreaterThanOrEqual(380);
+  await page.evaluate(() => document.fonts.ready);
+
+  // GRPH-3621 failed with the original fixture, which loaded only index.css.
+  // Use the same system stacks even when the app's web fonts are available.
+  const fallback = await page.addStyleTag({
+    content: ":root { --font-sans: system-ui, sans-serif; --font-mono: ui-monospace, monospace; }",
+  });
+  await expect(page.getByTestId("ticket-chip-bounces").first()).toHaveCSS("font-family", "ui-monospace, monospace");
+  await measure();
+  await fallback.evaluate((style) => style.remove());
+  await measure();
+
+  // Check a taller text box even on machines with a short system font. Raise the
+  // ascent of the loaded Plex face on the bounce chips and verify the change.
+  const plexHeight = await page.evaluate(() => {
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    return [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+  });
+  const tall = await page.evaluate(async () => {
+    const names = performance.getEntriesByType("resource").map((e) => e.name);
+    const srcUrl = names.find((n) => n.includes("ibm-plex-mono-latin-400-normal") && n.includes(".woff2"));
+    if (!srcUrl) return { loaded: false, height: 0, files: names.filter((n) => n.includes("woff")).slice(0, 6) };
+    const style = document.createElement("style");
+    style.textContent = `@font-face{font-family:"Tall Fallback";src:url("${srcUrl}") format("woff2");font-weight:400;font-style:normal;font-display:block;ascent-override:110%;descent-override:35%;line-gap-override:0%;}`;
+    document.head.appendChild(style);
+    for (const el of document.querySelectorAll<HTMLElement>('[data-testid="ticket-chip-bounces"]')) {
+      el.style.fontFamily = '"Tall Fallback", ui-monospace, monospace';
+    }
+    await document.fonts.load('400 8.5px "Tall Fallback"');
+    const chip = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    const node = [...(chip?.childNodes ?? [])].find((n) => (n.nodeValue ?? "").trim() === "2");
+    const range = document.createRange();
+    range.selectNodeContents(node!);
+    const height = [...range.getClientRects()].find((b) => b.height > 0)?.height ?? 0;
+    return { loaded: document.fonts.check('400 8.5px "Tall Fallback"'), height };
+  });
+  expect(tall.loaded, JSON.stringify(tall)).toBe(true);
+  expect(tall.height, `taller face did not grow the "2" (plex ${plexHeight}, tall ${tall.height})`).toBeGreaterThan(plexHeight);
   await measure();
 
   await page.setViewportSize({ width: 1568, height: 900 });
@@ -466,6 +516,7 @@ test("no text inside a pill crosses its rounded outline at 380px and full room w
   await first.waitFor({ timeout: 120_000 });
   await first.getByRole("button", { name: "Core Platform", exact: true }).click();
   await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
+  await page.evaluate(() => document.fonts.ready);
   await measure();
 });
 
@@ -738,6 +789,502 @@ test("the dashed walkway runs from In through all seven stations to Done at 380p
   await first.getByRole("button", { name: "Core Platform", exact: true }).click();
   await page.getByTestId("live-room").nth(0).waitFor({ timeout: 120_000 });
   await expect.poll(problems, { timeout: 5_000 }).toEqual([]);
+});
+
+for (const { from, to, rowChange } of [
+  { from: "spec", to: "review", rowChange: false },
+  { from: "review", to: "merge", rowChange: true },
+]) {
+  test(`a moved ticket travels from its old station along the walkway (${from} -> ${to}, GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width: 1568, height: 900 });
+    await page.addInitScript(
+      ({ fromStage, toStage }) => {
+        const state = { calls: 0, fromStage, toStage };
+        (window as unknown as { __floorPathTest: typeof state }).__floorPathTest = state;
+        let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+        Object.defineProperty(window, "fetch", {
+          configurable: true,
+          get() {
+            return async (input: RequestInfo | URL, init?: RequestInit) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+              if (!actual) return new Response("{}", { status: 200 });
+              const response = await actual(input, init);
+              if (!url.includes("/live/rooms")) return response;
+              const body = await response.clone().json() as {
+                rooms?: {
+                  project_id: string;
+                  board: { heartbeat_interval_seconds: number };
+                  unheld?: { tickets: { id: string; stage: string | null }[]; totals: Record<string, unknown> };
+                }[];
+              };
+              state.calls += 1;
+              const core = (body.rooms ?? []).find((r) => r.project_id === "core");
+              if (core) {
+                core.board.heartbeat_interval_seconds = 1;
+                const tickets = core.unheld?.tickets ?? [];
+                const ticket = tickets.find((t) => t.id === "CORE-101");
+                if (ticket) {
+                  ticket.stage = state.calls >= 2 ? state.toStage : state.fromStage;
+                  const totals: Record<string, { total: number; backlog: number }> = {};
+                  for (const t of tickets) {
+                    if (!t.stage) continue;
+                    totals[t.stage] = { total: (totals[t.stage]?.total ?? 0) + 1, backlog: 0 };
+                  }
+                  if (core.unheld) core.unheld.totals = totals;
+                }
+              }
+              return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+            };
+          },
+          set(fn: typeof actual) {
+            actual = fn;
+          },
+        });
+      },
+      { fromStage: from, toStage: to },
+    );
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const selector = '[data-testid="room-ticket"][data-ticket="CORE-101"]';
+    const pill = page.locator(selector);
+    await pill.waitFor({ timeout: 120_000 });
+    const old = await pill.evaluate((el) => {
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    await page.waitForFunction(
+      ({ sel, stage }) => {
+        const el = document.querySelector(sel);
+        return !!el && el.closest('[data-testid="station"]')?.getAttribute("data-stage") === stage;
+      },
+      { sel: selector, stage: to },
+      { timeout: 20_000 },
+    );
+    await page.evaluate(() => document.fonts.ready);
+    const result = await page.evaluate(
+      ({ sel, oldPoint, changeRow }) => {
+        const el = document.querySelector<HTMLElement>(sel);
+        if (!el) return { error: "no pill" };
+        const anims = el.getAnimations();
+        const pathAnim = anims.find((a) =>
+          (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && k.transform !== "none"),
+        );
+        if (!pathAnim) return { error: "no path animation", durations: anims.map((a) => a.effect?.getTiming().duration) };
+        pathAnim.pause();
+        const duration = Number(pathAnim.effect?.getTiming().duration);
+        const samples: { x: number; y: number }[] = [];
+        for (let i = 0; i <= 40; i += 1) {
+          pathAnim.currentTime = (duration * i) / 40;
+          const r = el.getBoundingClientRect();
+          samples.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+        }
+        const ring = !!el.querySelector('[data-testid="ticket-ring"]');
+        const travelling = el.classList.contains("live-travel");
+        pathAnim.cancel();
+        const finalRect = el.getBoundingClientRect();
+        const finalPoint = { x: finalRect.left + finalRect.width / 2, y: finalRect.top + finalRect.height / 2 };
+        const centers: Record<string, { x: number; y: number; right: number }> = {};
+        for (const s of ["spec", "plan", "build", "review", "merge", "release", "learn"]) {
+          const station = document.querySelector<HTMLElement>(
+            `[data-testid="live-room"][data-project="core"] [data-testid="station"][data-stage="${s}"]`,
+          );
+          if (!station) continue;
+          const r = station.getBoundingClientRect();
+          centers[s] = { x: r.left + r.width / 2, y: r.top + r.height / 2, right: r.right };
+        }
+        return {
+          duration,
+          samples,
+          ring,
+          travelling,
+          finalPoint,
+          oldPoint,
+          changeRow,
+          centers,
+          startGap: Math.hypot(samples[0]!.x - oldPoint.x, samples[0]!.y - oldPoint.y),
+          endGap: Math.hypot(
+            samples[samples.length - 1]!.x - finalRect.left - finalRect.width / 2,
+            samples[samples.length - 1]!.y - finalRect.top - finalRect.height / 2,
+          ),
+        };
+      },
+      { sel: selector, oldPoint: old, changeRow: rowChange },
+    );
+    expect(result.error).toBeUndefined();
+    const r = result as Required<typeof result>;
+    expect(r.duration).toBe(1100);
+    expect(r.travelling).toBe(true);
+    expect(r.ring).toBe(true);
+    expect(r.startGap).toBeLessThan(1.5);
+    expect(r.endGap).toBeLessThan(1.5);
+    const topCy = r.centers.review!.y;
+    const bottomCy = r.centers.merge!.y;
+    if (!r.changeRow) {
+      // A same-row move runs along the top walkway row, not diagonally to the destination.
+      const onRow = r.samples.filter((p) => Math.abs(p.y - topCy) < 2.5);
+      expect(onRow.length).toBeGreaterThan(10);
+    } else {
+      // A row change travels down the right bend: it reaches the bottom row on the right
+      // side (at or right of Merge), not diagonally straight across the room.
+      const across = r.samples.filter((p) => p.y > topCy + 8 && p.y < bottomCy - 8);
+      expect(across.length).toBeGreaterThan(0);
+      expect(Math.max(...across.map((p) => p.x))).toBeGreaterThanOrEqual(r.centers.merge!.right - 2);
+      expect(r.samples.some((p) => Math.abs(p.y - bottomCy) < 2.5)).toBe(true);
+    }
+    // The next poll clears the travel style and the landing ring.
+    await page.waitForFunction(
+      (sel) => {
+        const el = document.querySelector(sel);
+        return !!el && !el.classList.contains("live-travel") && !el.querySelector('[data-testid="ticket-ring"]');
+      },
+      selector,
+      { timeout: 8_000 },
+    );
+  });
+}
+
+test("after three missed polls no element in the room has a running animation (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.addInitScript(() => {
+    const state = { calls: 0 };
+    let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get() {
+        return async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!actual) return new Response("{}", { status: 200 });
+          if (url.includes("/live/rooms")) {
+            state.calls += 1;
+            if (state.calls >= 2) throw new TypeError("down");
+            const response = await actual(input, init);
+            const body = await response.clone().json() as { rooms?: { board: { heartbeat_interval_seconds: number } }[] };
+            for (const room of body.rooms ?? []) room.board.heartbeat_interval_seconds = 1;
+            return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+          }
+          return actual(input, init);
+        };
+      },
+      set(fn: typeof actual) {
+        actual = fn;
+      },
+    });
+  });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const core = page.locator('[data-testid="live-room"][data-project="core"]');
+  await core.waitFor({ timeout: 120_000 });
+  await page.waitForSelector('[data-testid="rooms-not-updating"]', { timeout: 20_000 });
+  await expect(core).toHaveClass(/live-stopped/);
+  const moving = await core.evaluate((el) => {
+    const all = typeof el.getAnimations === "function" ? el.getAnimations({ subtree: true }) : [];
+    const running = all.filter((a) => a.playState === "running").length;
+    let css = 0;
+    for (const node of [el, ...el.querySelectorAll<HTMLElement>("*")]) {
+      const cs = getComputedStyle(node);
+      if (cs.animationName !== "none" && cs.animationDuration !== "0s") css += 1;
+    }
+    return { running, css };
+  });
+  expect(moving).toEqual({ running: 0, css: 0 });
+});
+
+/** Hold later room polls until the test has scrolled or hidden a room, then let one through. */
+async function armCore104(page: Page) {
+  await page.addInitScript(() => {
+    const gate = {
+      go: false,
+      stage: null as string | null,
+      armed: false,
+      opened: false,
+      waiters: [] as (() => void)[],
+    };
+    (window as unknown as { __core104: typeof gate }).__core104 = gate;
+    let actual: ((input: RequestInfo | URL, init?: RequestInit) => Promise<Response>) | null = null;
+    Object.defineProperty(window, "fetch", {
+      configurable: true,
+      get() {
+        return async (input: RequestInfo | URL, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (!actual) return new Response("{}", { status: 200 });
+          const response = await actual(input, init);
+          if (!url.includes("/live/rooms")) return response;
+          if (gate.armed && !gate.opened) {
+            await new Promise<void>((resolve) => {
+              gate.waiters.push(resolve);
+            });
+          }
+          if (gate.stage) gate.opened = false;
+          const body = await response.clone().json() as {
+            rooms?: {
+              project_id: string;
+              board: { users?: { agents?: { holdings?: { id: string; stage: string | null }[] }[] }[]; heartbeat_interval_seconds: number };
+            }[];
+          };
+          for (const room of body.rooms ?? []) {
+            if (room.board) room.board.heartbeat_interval_seconds = gate.go ? 60 : 1;
+            if (room.project_id !== "core") continue;
+            for (const user of room.board?.users ?? []) {
+              for (const agent of user.agents ?? []) {
+                for (const holding of agent.holdings ?? []) {
+                  if (holding.id === "CORE-104") holding.stage = gate.stage ?? (gate.go ? "build" : "review");
+                }
+              }
+            }
+          }
+          return new Response(JSON.stringify(body), { status: response.status, headers: response.headers });
+        };
+      },
+      set(fn: typeof actual) {
+        actual = fn;
+      },
+    });
+  });
+}
+
+async function pillCentre(page: Page) {
+  return page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]').evaluate((el) => {
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+}
+
+/** Scroll one scroller by `dy`. The shell and the Live pane can both scroll; moving both shifts the pill by more than `dy`. */
+async function scrollPill(page: Page, dy: number) {
+  return page.evaluate((amount) => {
+    const pill = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!pill) return { delta: 0, room: 0 };
+    const before = pill.getBoundingClientRect().top;
+    const roomOf = (el: HTMLElement) => Math.max(0, el.scrollHeight - el.clientHeight - el.scrollTop);
+    const scrollers: HTMLElement[] = [];
+    let el: HTMLElement | null = pill.parentElement;
+    while (el) {
+      const style = getComputedStyle(el);
+      if ((style.overflowY === "auto" || style.overflowY === "scroll") && roomOf(el) > 20) scrollers.push(el);
+      el = el.parentElement;
+    }
+    const doc = (document.scrollingElement || document.documentElement) as HTMLElement;
+    if (roomOf(doc) > 20) scrollers.push(doc);
+    const pick = scrollers.find((s) => roomOf(s) >= amount) ?? scrollers[0];
+    if (!pick) return { delta: 0, room: 0 };
+    const room = roomOf(pick);
+    if (pick === doc) window.scrollBy(0, amount);
+    else pick.scrollTop += amount;
+    return { delta: pill.getBoundingClientRect().top - before, room };
+  }, dy);
+}
+
+async function releaseCore104(page: Page) {
+  await page.evaluate(() => {
+    const gate = (window as unknown as { __core104: { go: boolean; opened: boolean; waiters: (() => void)[] } }).__core104;
+    gate.go = true;
+    gate.opened = true;
+    for (const resume of gate.waiters) resume();
+    gate.waiters.length = 0;
+  });
+}
+
+for (const width of [1568, 800]) {
+  test(`CORE-104 never flashes at its destination before departure at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`);
+    const selector = '[data-testid="room-ticket"][data-ticket="CORE-104"]';
+    await page.locator(selector).waitFor();
+    const trips = [];
+    for (let i = 0; i < 5; i++) {
+      const to = i % 2 === 0 ? "build" : "merge";
+      const frames = await page.evaluate(async ({ selector, to }) => {
+        const gate = (window as unknown as {
+          __core104: { armed: boolean; opened: boolean; stage: string; waiters: (() => void)[] };
+        }).__core104;
+        gate.armed = true;
+        gate.opened = true;
+        gate.stage = to;
+        const samples = [];
+        // Start before releasing the poll. Waiting for the animation first would miss
+        // a frame in the new station before the browser applies the first transform.
+        for (const resume of gate.waiters.splice(0)) resume();
+        const deadline = performance.now() + 15_000;
+        while (performance.now() < deadline) {
+          await new Promise(requestAnimationFrame);
+          const pill = document.querySelector<HTMLElement>(selector)!;
+          if (pill.closest('[data-testid="station"]')?.getAttribute("data-stage") !== to) continue;
+          const r = pill.getBoundingClientRect();
+          samples.push({ x: r.left + r.width / 2, y: r.top + r.height / 2 });
+          if (pill.getAnimations().some((a) => a.playState === "finished")) return samples;
+        }
+        throw new Error(`CORE-104 did not finish travelling to ${to}`);
+      }, { selector, to });
+      const destination = frames.at(-1)!;
+      const first = frames[0]!;
+      trips.push({ to, frames: frames.length, startGap: Math.hypot(first.x - destination.x, first.y - destination.y) });
+    }
+    expect(trips.filter(({ startGap }) => startGap <= 4), JSON.stringify(trips)).toEqual([]);
+  });
+}
+
+for (const { width, height } of [
+  // At 1568×900 the floor fits. At 640 the pane has only ~128px of room, short of 150.
+  { width: 1568, height: 560 },
+  { width: 800, height: 900 },
+]) {
+  test(`Review to Build starts where the pill is after a 150px scroll at ${width}px (GRPH-3520)`, async ({ page }) => {
+    await page.setViewportSize({ width, height });
+    await armCore104(page);
+    await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+    const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    await pill.waitFor({ timeout: 120_000 });
+    await expect(pill.locator("xpath=ancestor::*[@data-testid='station']")).toHaveAttribute("data-stage", "review");
+    await page.evaluate(() => {
+      (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+    });
+    const scrolled = await scrollPill(page, 150);
+    expect(Math.abs(scrolled.delta + 150), JSON.stringify(scrolled)).toBeLessThan(8);
+    const expected = await pillCentre(page);
+    await releaseCore104(page);
+    await page.waitForFunction(
+      () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+        ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+      { timeout: 15_000 },
+    );
+    const gap = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      if (!el) return { error: "no pill" };
+      const anim = el.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      if (!anim) return { error: "no path animation" };
+      anim.pause();
+      anim.currentTime = 0;
+      const r = el.getBoundingClientRect();
+      return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    });
+    expect(gap).not.toHaveProperty("error");
+    const start = gap as { x: number; y: number };
+    expect(Math.abs(start.x - expected.x)).toBeLessThan(4);
+    expect(Math.abs(start.y - expected.y)).toBeLessThan(4);
+  });
+}
+
+test("Review to Build starts where the pill is after another room is hidden (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  const hide = page.getByRole("button", { name: "Hide Web Console" });
+  await hide.scrollIntoViewIfNeeded();
+  const before = await pillCentre(page);
+  await hide.click();
+  const expected = await pillCentre(page);
+  expect(Math.abs(expected.x - before.x)).toBeGreaterThan(4);
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const start = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  });
+  expect(start).not.toBeNull();
+  expect(Math.abs(start!.x - expected.x)).toBeLessThan(4);
+  expect(Math.abs(start!.y - expected.y)).toBeLessThan(4);
+});
+
+test("clicking another ticket does not restart or replay a trip (GRPH-3520)", async ({ page }) => {
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await armCore104(page);
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  const pill = page.locator('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+  await pill.waitFor({ timeout: 120_000 });
+  await page.evaluate(() => {
+    (window as unknown as { __core104: { armed: boolean } }).__core104.armed = true;
+  });
+  await releaseCore104(page);
+  await page.waitForFunction(
+    () => document.querySelector('[data-testid="room-ticket"][data-ticket="CORE-104"]')
+      ?.closest("[data-testid='station']")?.getAttribute("data-stage") === "build",
+    { timeout: 15_000 },
+  );
+  const changedAt = Date.now();
+  const origin = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return null;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    if (!anim) return null;
+    const at = Number(anim.currentTime);
+    anim.pause();
+    anim.currentTime = 0;
+    const r = el.getBoundingClientRect();
+    const start = { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+    anim.currentTime = at;
+    anim.play();
+    return start;
+  });
+  expect(origin).not.toBeNull();
+  await page.waitForFunction(
+    () => {
+      const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+      const anim = el?.getAnimations().find((a) =>
+        (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+      );
+      return !!anim && Number(anim.currentTime) >= 500;
+    },
+    { timeout: 5_000 },
+  );
+  const mid = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, t: Number(anim?.currentTime ?? 0) };
+  });
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-101" }).click();
+  const afterClick = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]')!;
+    const anim = el.getAnimations().find((a) =>
+      (a.effect?.getKeyframes?.() ?? []).some((k) => "transform" in k && String(k.transform).includes("translate")),
+    );
+    const r = el.getBoundingClientRect();
+    return {
+      x: r.left + r.width / 2,
+      y: r.top + r.height / 2,
+      t: Number(anim?.currentTime ?? -1),
+      state: anim?.playState ?? "missing",
+    };
+  });
+  const toStart = Math.hypot(afterClick.x - origin!.x, afterClick.y - origin!.y);
+  const toMid = Math.hypot(afterClick.x - mid.x, afterClick.y - mid.y);
+  expect(afterClick.t).toBeGreaterThan(400);
+  expect(toStart).toBeGreaterThan(toMid);
+  const waitMs = Math.max(0, 1400 - (Date.now() - changedAt));
+  if (waitMs > 0) await page.waitForTimeout(waitMs);
+  await page.locator('[data-testid="live-room"][data-project="core"]').getByRole("button", { name: "Filter the stream to CORE-102" }).click();
+  const replayed = await page.evaluate(() => {
+    const el = document.querySelector<HTMLElement>('[data-testid="room-ticket"][data-ticket="CORE-104"]');
+    if (!el) return 1;
+    return el.getAnimations().filter((a) => {
+      const frames = a.effect?.getKeyframes?.() ?? [];
+      const path = frames.some((k) => "transform" in k && String(k.transform).includes("translate"));
+      return path && a.playState === "running" && Number(a.currentTime) < 300;
+    }).length;
+  });
+  expect(replayed).toBe(0);
 });
 
 test("refuses a folder inside the repo, directly or through a symlink, and writes nothing", async ({ page }) => {

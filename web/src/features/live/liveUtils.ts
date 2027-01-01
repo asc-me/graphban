@@ -1,3 +1,4 @@
+import { STAGE_LABEL } from "@/components/kit/StageStrip";
 import type { TicketStatusState } from "@/components/kit/TicketStatus";
 import { LIVE_STAGES } from "@/lib/types";
 import type { LiveUnheld, FleetOverview, LiveAgent, LiveBoard, LiveDelegationRow, LiveFeedRow, LiveFileKind, LiveFileState, LiveStage, LiveUser } from "@/lib/types";
@@ -700,6 +701,35 @@ export function plannerDecisions(rows: LiveFeedRow[]): PlannerDecision[] {
   return rows
     .filter((r) => PLANNER_TOOLS.has(r.tool) || plannerVerb(r.tool) !== null)
     .map((row) => ({ row, verb: plannerVerb(row.tool) }));
+}
+
+/** One ticket's change between two polls (GRPH-3520): the old and new stage, and whether the
+ *  change was a bounce or an escalation. The first read produces no change. */
+export interface TicketMove {
+  id: string;
+  from: LiveStage | null;
+  to: LiveStage | null;
+  bounced: boolean;
+  escalated: boolean;
+  /** Pill centre in viewport pixels just before this commit, so travel starts there. */
+  fromPoint?: { x: number; y: number } | null;
+}
+
+/** The words for the latest move line: names the ticket and both stages, and says bounced or
+ *  escalated when that is what happened. Stays empty until a ticket actually changes. */
+export function changeLine(m: TicketMove): string {
+  const from = m.from ? STAGE_LABEL[m.from] : null;
+  const to = m.to ? STAGE_LABEL[m.to] : null;
+  const route = from && to ? ` · ${from} → ${to}` : to ? ` · ${to}` : "";
+  if (m.bounced) return `${m.id} bounced${route}`;
+  if (m.escalated) return `${m.id} escalated${route}`;
+  return `Hand-off · ${m.id}${route}`;
+}
+
+/** True when the move goes back along the stages (e.g. Review to Build): a bounce. */
+export function isBackwardMove(from: LiveStage | null, to: LiveStage | null): boolean {
+  if (!from || !to) return false;
+  return LIVE_STAGES.indexOf(to) < LIVE_STAGES.indexOf(from);
 }
 
 /** Group a room's tickets by PRD; tickets with no PRD fall on the maintenance line. */

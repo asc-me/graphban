@@ -96,103 +96,186 @@ export function changeCount(body: string): number {
 }
 
 /**
- * A "- #1301 [fleet 0.18.12] Title (GRPH-1315)" line split into its PR number, bracketed tags
- * (GRPH-1359: `fleet X` / `cli X` package releases, `feature`), ticket ids and remaining title.
- * Notes published before the tags existed have none, and parse exactly as they always did.
+ * A "- #1301 [fleet 0.18.12] [fix] [ui] Title (GRPH-1315)" line split into its PR number,
+ * bracketed tags, ticket ids and remaining title. Before GRPH-3490 only `fleet X` / `cli X`
+ * and `feature` were tags; notes published then parse exactly as they always did. In grouped
+ * notes (`grouped`) every leading bracket is a tag, so an unknown one is still shown.
  */
-export function parseCall(line: string): { pr: string; tags: string[]; tickets: string[]; title: string } {
+export function parseCall(line: string, grouped = false): { pr: string; tags: string[]; tickets: string[]; title: string } {
   let rest = line.replace(/^-\s+/, "");
   const m = /^(#\d+)\s*/.exec(rest);
   const pr = m ? m[1] : "";
   if (m) rest = rest.slice(m[0].length);
   const tags: string[] = [];
-  for (let t = TAG_RE.exec(rest); t; t = TAG_RE.exec(rest)) {
+  const re = grouped ? ANY_TAG_RE : TAG_RE;
+  for (let t = re.exec(rest); t; t = re.exec(rest)) {
     tags.push(t[1]);
     rest = rest.slice(t[0].length);
   }
   const tickets = rest.match(/\b[A-Z][A-Z0-9]*-\d+\b/g) ?? [];
   let title = rest;
-  for (const t of tickets) title = title.replace(t, "");
+  // A task number lifted from the start leaves "GRPH-1: Title" as ": Title"; drop that colon too.
+  const lead = tickets.length ? /^[A-Z][A-Z0-9]*-\d+\b\s*:?\s*/.exec(title) : null;
+  if (lead) title = title.slice(lead[0].length);
+  // Word boundaries: a lifted id must not match as a prefix of a later, longer id (GRPH-35 vs GRPH-3501).
+  for (const t of tickets) title = title.replace(new RegExp(`\\b${t}\\b`), "");
   title = title.replace(/\(\s*[,\s]*\)/g, "").replace(/\s{2,}/g, " ").trim();
   // "items=GRPH-1329" with the id lifted out leaves a bare "items=" behind; drop it.
   if (tickets.length) title = title.replace(/\s*\bitems=[,\s]*$/, "").trim();
   return { pr, tags, tickets, title };
 }
 
-/** Only the tags the release script writes; any other bracket stays in the title. */
+/** Only the tags the release script wrote before grouping; any other bracket stays in the title. */
 const TAG_RE = /^\[((?:fleet|cli) [^\]\s]+|feature)\]\s*/;
+/** Grouped notes: any leading bracket is a tag. */
+const ANY_TAG_RE = /^\[([^\]]+)\]\s*/;
 
-const isFeature = (tag: string) => tag === "feature";
+const TYPES = ["feature", "fix", "performance", "chore"] as const;
+type ChangeType = (typeof TYPES)[number];
+const isType = (tag: string): tag is ChangeType => (TYPES as readonly string[]).includes(tag);
 
-/** A package-release pill and a feature pill look different from each other and from PR/ticket. */
-function TagPill({ label, feature, testId }: { label: string; feature: boolean; testId?: string }) {
+/** release = a package cut, a type, or an area (any other tag). Words carry the meaning, colour only helps. */
+function tagKind(tag: string): string {
+  if (isType(tag)) return tag;
+  return /^(fleet|cli) \S+$/.test(tag) ? "release" : "area";
+}
+
+const KIND_COLOR: Record<string, string> = {
+  release: "text-purple",
+  feature: "text-ty-feature",
+  fix: "text-ty-bug",
+  performance: "text-ty-enhancement",
+  chore: "text-fg-2",
+  area: "text-fg-2",
+};
+
+function TagPill({ label, kind, testId }: { label: string; kind: string; testId?: string }) {
   return (
-    <span
-      data-testid={testId}
-      data-tag={feature ? "feature" : "release"}
-      className={`u-pill ${feature ? "text-ty-feature" : "text-purple"}`}
-    >
+    <span data-testid={testId} data-tag={kind} className={`u-pill ${KIND_COLOR[kind] ?? "text-fg-2"}`}>
       {label}
     </span>
   );
 }
 
-/** The "Since" list's change lines: the `- ` lines after the Since heading; none without one. */
-function sinceCalls(body: string): string[] {
+type CallGroup = { heading: string | null; calls: string[] };
+type SinceBlock = { before: string; groups: CallGroup[]; after: string; grouped: boolean };
+
+const HEADING_RE = /^\*\*(.+?)\*\*(?:\s+\(.*\))?\s*$/;
+/** The headings the release script writes (`grouped_lines`): each PRD, then these four. */
+const KNOWN_HEADING_RE = /^(PRD\b|(Fixes|Performance|Other changes|Security)$)/;
+
+/**
+ * The "Since" block: its `- ` lines, in the groups the notes put them under. Null without a
+ * Since list.
+ *
+ * The line after "**Since ...**" tells the format. The plain list (every note before GRPH-3490)
+ * starts with a `- ` line: the block is that list and ends at the first other line, so a bold
+ * section written after it ("**Known gaps**" and its bullets in 2026.12.90) stays markdown.
+ * Grouped notes start with a bold heading: there a bold line is a group heading when a change
+ * line follows it, so a trailing "**Verify**" still ends the block and a heading the page does
+ * not know is kept as plain text. The script writes the groups with no blank line between them;
+ * after a blank line only a heading the script writes carries the list on, so a section added
+ * by hand below the groups is not drawn as changes.
+ */
+function parseSince(body: string): SinceBlock | null {
   const lines = body.split("\n");
   const at = lines.findIndex((l) => /^\*\*Since\b.*\*\*\s*$/.test(l.trim()));
-  if (at < 0) return [];
-  const out: string[] = [];
-  for (let i = at + 1; i < lines.length && (lines[i].trim() === "" || lines[i].startsWith("- ")); i++) {
-    if (lines[i].startsWith("- ")) out.push(lines[i]);
+  if (at < 0) return null;
+  const skipBlank = (i: number) => {
+    while (i < lines.length && lines[i].trim() === "") i++;
+    return i;
+  };
+  const first = skipBlank(at + 1);
+  const grouped = first < lines.length && !lines[first].startsWith("- ");
+  const groups: CallGroup[] = [{ heading: null, calls: [] }];
+  let end = at + 1;
+  while (end < lines.length) {
+    const line = lines[end];
+    if (line.trim() === "") { end++; continue; }
+    if (line.startsWith("- ")) { groups[groups.length - 1].calls.push(line); end++; continue; }
+    const m = grouped ? HEADING_RE.exec(line.trim()) : null;
+    const afterBlank = end > first && lines[end - 1].trim() === "";
+    if (m && !(afterBlank && !KNOWN_HEADING_RE.test(m[1]))) {
+      const n = skipBlank(end + 1);
+      if (n < lines.length && lines[n].startsWith("- ")) {
+        groups.push({ heading: line.trim().replace(/\*\*/g, ""), calls: [] });
+        end = n;
+        continue;
+      }
+    }
+    break;
   }
-  return out;
+  const kept = groups.filter((g) => g.calls.length);
+  if (!kept.length) return null;
+  return {
+    before: lines.slice(0, at + 1).join("\n"),
+    groups: kept,
+    after: lines.slice(end).join("\n"),
+    grouped,
+  };
 }
 
-/** The collapsed row's highlights: one pill per package release, then "N feature(s)". */
-export function highlights(body: string): { label: string; feature: boolean }[] {
+const IMPLIED: Record<string, ChangeType> = { Fixes: "fix", Performance: "performance" };
+const PLURAL: Record<ChangeType, [string, string]> = {
+  feature: ["feature", "features"], fix: ["fix", "fixes"],
+  performance: ["performance", "performance"], chore: ["chore", "chores"],
+};
+
+/**
+ * The collapsed row's highlights: one pill per package release, then a count per type. A change
+ * with no type counts as none; Fixes and Performance headings are the type of their lines.
+ */
+export function highlights(body: string): { label: string; feature: boolean; kind: string }[] {
+  const since = parseSince(body);
+  if (!since) return [];
   const releases: string[] = [];
-  let features = 0;
-  for (const l of sinceCalls(body)) {
-    for (const t of parseCall(l).tags) {
-      if (isFeature(t)) features++;
-      else if (!releases.includes(t)) releases.push(t);
+  const counts: Record<ChangeType, number> = { feature: 0, fix: 0, performance: 0, chore: 0 };
+  for (const g of since.groups) {
+    for (const l of g.calls) {
+      const tags = parseCall(l, since.grouped).tags;
+      for (const t of tags) if (tagKind(t) === "release" && !releases.includes(t)) releases.push(t);
+      const type = tags.find(isType) ?? (g.heading ? IMPLIED[g.heading] : undefined);
+      if (type) counts[type]++;
     }
   }
-  const out = releases.map((label) => ({ label, feature: false }));
-  if (features) out.push({ label: `${features} ${features === 1 ? "feature" : "features"}`, feature: true });
+  const out = releases.map((label) => ({ label, feature: false, kind: "release" }));
+  for (const t of TYPES) {
+    if (counts[t]) out.push({ label: `${counts[t]} ${PLURAL[t][counts[t] === 1 ? 0 : 1]}`, feature: t === "feature", kind: t });
+  }
   return out;
 }
 
-/** Body of a release note: the "Since <prev>" list as pill rows, the rest as markdown. */
+function CallRow({ line, grouped }: { line: string; grouped: boolean }) {
+  const c = parseCall(line, grouped);
+  const wip = /^WIP: salvaged/.test(c.title);
+  return (
+    <li className="u-call" data-testid="release-call" data-pr={c.pr || undefined}>
+      {c.pr ? <span className="u-pill text-muted">{c.pr}</span> : null}
+      {c.tags.map((t, i) => <TagPill key={`${t}-${i}`} label={t} kind={tagKind(t)} />)}
+      {c.tickets.map((t) => <span key={t} className="u-pill text-accent">{t}</span>)}
+      <span className={`u-call-title ${wip ? "text-faint" : ""}`}>{c.title}</span>
+    </li>
+  );
+}
+
+/** Body of a release note: the "Since <prev>" list as pill rows under its headings, the rest as markdown. */
 function NotesBody({ body }: { body: string }) {
-  const lines = body.split("\n");
-  const at = lines.findIndex((l) => /^\*\*Since\b.*\*\*\s*$/.test(l.trim()));
-  if (at < 0) return <Markdown source={body} />;
-  let end = at + 1;
-  while (end < lines.length && (lines[end].trim() === "" || lines[end].startsWith("- "))) end++;
-  const calls = lines.slice(at + 1, end).filter((l) => l.startsWith("- "));
-  if (!calls.length) return <Markdown source={body} />;
-  const before = lines.slice(0, at + 1).join("\n");
-  const after = lines.slice(end).join("\n");
+  const since = parseSince(body);
+  if (!since) return <Markdown source={body} />;
   return (
     <>
-      <Markdown source={before} />
-      <ul className="u-calls" aria-label="Changes">
-        {calls.map((l, i) => {
-          const c = parseCall(l);
-          const wip = /^WIP: salvaged/.test(c.title);
-          return (
-            <li key={i} className="u-call" data-testid="release-call" data-pr={c.pr || undefined}>
-              {c.pr ? <span className="u-pill text-muted">{c.pr}</span> : null}
-              {c.tags.map((t) => <TagPill key={t} label={t} feature={isFeature(t)} />)}
-              {c.tickets.map((t) => <span key={t} className="u-pill text-accent">{t}</span>)}
-              <span className={`u-call-title ${wip ? "text-faint" : ""}`}>{c.title}</span>
-            </li>
-          );
-        })}
-      </ul>
-      {after.trim() ? <Markdown source={after} /> : null}
+      <Markdown source={since.before} />
+      {since.groups.map((g, gi) => (
+        <div key={gi} data-testid={g.heading ? "release-group" : undefined}>
+          {g.heading ? (
+            <h4 className="mt-2 text-[12px] font-semibold text-fg" data-testid="release-heading">{g.heading}</h4>
+          ) : null}
+          <ul className="u-calls" aria-label={g.heading ?? "Changes"}>
+            {g.calls.map((l, i) => <CallRow key={i} line={l} grouped={since.grouped} />)}
+          </ul>
+        </div>
+      ))}
+      {since.after.trim() ? <Markdown source={since.after} /> : null}
     </>
   );
 }
@@ -212,7 +295,7 @@ function NotesAccordion({ label, notes }: { label: string; notes: ReleaseNotes }
         {changes > 0 || marks.length ? (
           <span className="flex flex-wrap items-center justify-end gap-1.5 normal-case tracking-normal">
             {marks.map((m) => (
-              <TagPill key={m.label} label={m.label} feature={m.feature} testId="highlight-pill" />
+              <TagPill key={m.label} label={m.label} kind={m.kind} testId="highlight-pill" />
             ))}
             {changes > 0 ? (
               <span
