@@ -2401,7 +2401,8 @@ def test_the_collection_joins_one_record_for_each_head_and_run(monkeypatch, tmp_
     joined = fleet_shadow.collect_small_checks("o/r", "tok")
     assert joined["counts"] == {"artifacts": 5, "expired": 1, "unreadable": 1, "duplicates": 1,
                                 "records": 2, "pr_runs": 6, "missing": 1,
-                                "no_backend_change": 1, "from_cache": 0, "not_read": 0}
+                                "no_backend_change": 1, "superseded": 0, "from_cache": 0,
+                                "not_read": 0}
     assert joined["partial"] is True, "an artifact that could not be read is said"
     assert joined["since"] == "2027-01-02"
     assert [(r["commit"], str(r["run_id"]), r["class"]) for r in joined["records"]] == [
@@ -2496,12 +2497,94 @@ def test_only_a_completed_run_counts_towards_the_switch():
 
 
 def test_the_step_tells_the_record_that_its_run_was_cancelled():
-    """The run's own state reaches the record: `cancelled()` in the workflow."""
+    """The job's own state reaches the record. `job.status`, not `cancelled()`: see below."""
     step = next(s for s in _workflow()["jobs"]["ci"]["steps"]
                 if s.get("name") == "Compare the small check with this run's full results")
-    assert step["env"]["RUN_CANCELLED"] == "${{ cancelled() }}"
+    assert step["env"]["RUN_CANCELLED"] == "${{ job.status == 'cancelled' }}"
     assert '--run-cancelled "$RUN_CANCELLED"' in step["run"]
     assert "always()" in step["if"], "the step still runs in a cancelled run, to say so"
+
+
+_STATUS_CALL = re.compile(r"\$\{\{[^}]*\b(always|cancelled|failure|success)\s*\(")
+
+
+def _status_calls_outside_if(node, where=""):
+    """Every `${{ }}` that calls a status function anywhere but in an `if:`."""
+    found = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key != "if":
+                found += _status_calls_outside_if(value, f"{where}.{key}")
+    elif isinstance(node, list):
+        for n, value in enumerate(node):
+            found += _status_calls_outside_if(value, f"{where}[{n}]")
+    elif isinstance(node, str) and _STATUS_CALL.search(node):
+        found.append(where)
+    return found
+
+
+def test_no_workflow_calls_a_status_function_outside_an_if():
+    """GitHub allows `always()`, `cancelled()`, `failure()` and `success()` only in an `if:`.
+    Anywhere else the whole workflow file is invalid: the push gets one failed run named
+    after the file, and no job runs, so the pull request has no CI at all. The first push
+    of this rework had `RUN_CANCELLED: ${{ cancelled() }}` in a step's `env` and did that.
+
+    Sabotage: put `${{ cancelled() }}` back in the step's `env`.
+    """
+    assert _status_calls_outside_if({"steps": [{"if": "always() && ${{ failure() }}",
+                                                "env": {"A": "${{ job.status }}"}}]}) == []
+    assert _status_calls_outside_if({"steps": [{"env": {"A": "${{ cancelled() }}"}}]}) == [
+        ".steps[0].env.A"]
+    for path in sorted((REPO / ".github" / "workflows").glob("*.yml")):
+        found = _status_calls_outside_if(yaml.safe_load(path.read_text(encoding="utf-8")))
+        assert found == [], f"{path.name}: a status function outside an `if:` at {found}"
+
+
+def test_the_collection_reads_the_runs_own_conclusion(monkeypatch):
+    """A `CI` job that starts after the cancel is not told about it, so its record can say
+    `passed` or `caught` for a run that GitHub concluded as cancelled. The collection lists
+    the cancelled pull request runs and calls those records superseded.
+
+    Sabotage: do not list the cancelled runs and the record stays a completed run.
+    """
+    import io
+    import zipfile
+
+    monkeypatch.setattr(fleet_shadow, "BUDGET", fleet_shadow.Budget())
+
+    def zipped(record):
+        body = io.BytesIO()
+        with zipfile.ZipFile(body, "w") as archive:
+            archive.writestr("small-check.json", json.dumps(record))
+        return body.getvalue()
+
+    bodies = {
+        "https://api.github.com/a/1/zip": zipped(_pr_run(1, full=300.0, run_id="41")),
+        "https://api.github.com/a/2/zip": zipped(_pr_run(2, full=3000.0, run_id="42")),
+    }
+    artifacts = [{"id": n, "created_at": "2027-01-02T00:00:00Z",
+                  "archive_download_url": f"https://api.github.com/a/{n}/zip",
+                  "workflow_run": {"id": 40 + n, "head_sha": f"sha{n}"}} for n in (1, 2)]
+    monkeypatch.setattr(fleet_shadow, "_pages", lambda url, token, key, **kw: (artifacts, ""))
+    monkeypatch.setattr(fleet_shadow, "_github_bytes",
+                        lambda url, token="", **kw: (bodies[url], ""))
+    asked = []
+
+    def list_runs(repo, token, **kw):
+        asked.append((kw["status"], kw["event"]))
+        return ([{"id": 41, "conclusion": "cancelled"}] if kw["status"] == "cancelled" else []), []
+
+    monkeypatch.setattr(fleet_shadow, "list_runs", list_runs)
+    joined = fleet_shadow.collect_small_checks("o/r", "tok")
+    assert ("cancelled", "pull_request") in asked
+    by_run = {str(r["run_id"]): r for r in joined["records"]}
+    assert (by_run["41"]["class"], by_run["41"]["class_in_run"]) == ("superseded", "passed")
+    assert by_run["41"]["run_cancelled"] is True and "cancelled" in by_run["41"]["why"]
+    assert by_run["42"]["class"] == "passed" and "class_in_run" not in by_run["42"]
+    assert joined["counts"]["superseded"] == 1
+    report = fleet_shadow.report(None, joined["records"])
+    assert (report["runs"], report["records"], report["superseded"]) == (1, 2, 1)
+    assert report["today_machine_seconds"] == 3000.0
 
 
 def test_a_stopped_job_whose_log_was_not_read_is_incomplete():

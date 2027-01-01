@@ -544,7 +544,7 @@ def compare_small_check(plan: dict, *, failed_tests: list[str] | None = None, lo
                         logs: dict | None = None, run_cancelled: bool = False) -> dict:
     """One present run: the list, the failures, and what the small check would leave.
 
-    `run_cancelled` is the run's own state (`cancelled()` in the workflow). A newer push
+    `run_cancelled` is the run's own state (`job.status` in the workflow). A newer push
     cancels a PR's older run, and the `CI` job still runs there. That run is `superseded`,
     whatever its jobs say: it is not a completed run and not a failure of the change.
     """
@@ -1523,15 +1523,16 @@ def collect_small_checks(repo: str, token: str, *, since: str = "",
     """Download every run's `small-check` artifact and join them: one record per head and run.
 
     `expired` artifacts can no longer be downloaded. `missing` counts finished pull request
-    runs whose backend test jobs ran and that left no artifact. Without `since`, runs are
+    runs whose backend test jobs ran and that left no artifact. A record whose run GitHub
+    concluded as cancelled becomes `superseded`, whatever the step saw (`class_in_run`). Without `since`, runs are
     counted from the day of the oldest artifact. Reading stops when GitHub's request limit
     is near: what was not read is counted in `not_read`, the result is `partial`, and the
     `cache` lets the next run ask only for the rest.
     """
     cache = cache if cache is not None else Cache()
     counts = {"artifacts": 0, "expired": 0, "unreadable": 0, "duplicates": 0, "records": 0,
-              "pr_runs": 0, "missing": 0, "no_backend_change": 0, "from_cache": 0,
-              "not_read": 0}
+              "pr_runs": 0, "missing": 0, "no_backend_change": 0, "superseded": 0,
+              "from_cache": 0, "not_read": 0}
     unread: list[str] = []
     artifacts, why = _pages(
         f"{API}/repos/{repo}/actions/artifacts?name={ARTIFACT}", token, "artifacts",
@@ -1575,6 +1576,21 @@ def collect_small_checks(repo: str, token: str, *, since: str = "",
         records[pair] = record
     counts["records"] = len(records)
     first = since or min((str(a.get("created_at") or "")[:10] for a in artifacts), default="")
+    if first:
+        # The run's own conclusion decides whether it was superseded. The step cannot always
+        # see that: a `CI` job that starts after the cancel is not told about it.
+        runs, problems = list_runs(repo, token, since=first, status="cancelled",
+                                   event="pull_request", today=today)
+        unread += problems
+        cancelled = {str(run.get("id")) for run in runs}
+        for record in records.values():
+            if str(record.get("run_id")) in cancelled and not record.get("run_cancelled"):
+                record.update({
+                    "class_in_run": record.get("class"), "class": SUPERSEDED,
+                    "run_cancelled": True,
+                    "why": "GitHub's conclusion for this run is cancelled: a newer push "
+                           "supersedes it, and it is not a completed run"})
+    counts["superseded"] = sum(1 for r in records.values() if r.get("run_cancelled"))
     if first:
         for status in ("success", "failure"):
             runs, problems = list_runs(repo, token, since=first, status=status,
@@ -1851,7 +1867,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--run-id", default="", help="the Actions run this record is for")
     ap.add_argument("--run-attempt", default="")
     ap.add_argument("--run-cancelled", default="",
-                    help="`true` when the run was cancelled: the workflow's `cancelled()`")
+                    help="`true` when the run was cancelled: the workflow's `job.status`")
     ap.add_argument("--cache", default="",
                     help="file that keeps what was read, so the next run continues; default "
                          "<out>.cache, `none` for no cache")

@@ -1340,9 +1340,12 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RUN_ID: ${{ github.run_id }}
           RUN_ATTEMPT: ${{ github.run_attempt }}
-          # A newer push cancels this PR's older run, and this job still runs there. That
-          # run is recorded as superseded, so it never counts as a completed run.
-          RUN_CANCELLED: ${{ cancelled() }}
+          # A newer push cancels this PR's older run, and this job still runs there. When
+          # the cancel reaches this job, the record says superseded. `job.status` and not
+          # `cancelled()`: a status function outside an `if:` makes the whole file invalid,
+          # and then no job of this workflow runs. A cancel that came before this job
+          # started is not seen here. `--collect` reads the run's own conclusion for that.
+          RUN_CANCELLED: ${{ job.status == 'cancelled' }}
           NEEDS_JSON: ${{ toJSON(needs) }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}

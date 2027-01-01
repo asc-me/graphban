@@ -230,9 +230,14 @@ backend job, stops reading after 150 seconds, and has a 5-minute limit. The `CI`
 notice on the run, "Small check beside full CI", that gives the class and says whether it
 could read the run's job list.
 
-A newer push cancels the older run of a pull request, and the `CI` job still runs there. The
-step knows that from `cancelled()` and writes the class **superseded**. It reads no log in
-that run.
+A newer push cancels the older run of a pull request, and the `CI` job still runs there.
+When the cancel reaches that job, the step sees it in `job.status` and writes the class
+**superseded**. It reads no log in that run. A job that starts after the cancel is not told
+about it, so `--collect` also reads GitHub's own conclusion for each run, and calls the
+record of a cancelled run superseded whatever the step wrote.
+
+The step's `env` uses `job.status`, not `cancelled()`. GitHub allows a status function only
+in an `if:`. Anywhere else the whole workflow file is invalid and no job runs.
 
 Each record names the head, the run and the attempt, the list, the reasons, the tests that
 failed, which of them the small check would have left to the group, how many logs it read,
