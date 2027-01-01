@@ -20,7 +20,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Validation
+from sqlalchemy.orm import object_session
+
 from app.models import Project, ProjectLink
+from app.services import negotiations
 
 
 def _iso(dt: datetime | None) -> str | None:
@@ -299,6 +302,7 @@ def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
     link.removed_by_agent_id = agent_id
     link.removed_by_key_id = key_id
     link.removed_by_user_id = user_id
+    negotiations.stop_for_link(object_session(link), link.id)
     return True
 
 

@@ -41,6 +41,9 @@
   "CodeScan": "class",
   "CodeSyncState": "class",
   "CollisionDecision": "class",
+  "ContractClause": "class",
+  "ContractNegotiation": "class",
+  "ContractTurn": "class",
   "Credential": "class",
   "CustomRule": "class",
   "DeciderAnswer": "class",
@@ -149,6 +152,7 @@
   "ReindexProgress": "class",
   "Release": "class",
   "RemoteSpec": "class",
+  "RepoContribution": "class",
   "Request": "class",
   "RequestAction": "class",
   "RequestComment": "class",
@@ -169,6 +173,7 @@
   "SpecFinding": "class",
   "SpecPublish": "class",
   "SpecReview": "class",
+  "SpecReviewSetting": "class",
   "SyncFingerprint": "class",
   "SyncLink": "class",
   "SyncManifest": "class",
@@ -5766,6 +5771,349 @@
     }
    ]
   },
+  "contract_negotiation_clauses": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "contract_negotiations.id|None"
+     ]
+    },
+    {
+     "name": "position",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "text",
+     "type": "Text",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "written_by_side",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "state",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "accepted_by",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_contract_clauses_negotiation",
+     "columns": [
+      "negotiation_id",
+      "position"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "negotiation_id"
+     ],
+     "target": [
+      "contract_negotiations.id"
+     ],
+     "ondelete": null
+    }
+   ]
+  },
+  "contract_negotiation_turns": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "contract_negotiations.id|None"
+     ]
+    },
+    {
+     "name": "clause_id",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "contract_negotiation_clauses.id|None"
+     ]
+    },
+    {
+     "name": "round",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "side",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "agent_id",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "verb",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "text",
+     "type": "Text",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "reason",
+     "type": "Text",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "created_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_contract_turns_negotiation",
+     "columns": [
+      "negotiation_id",
+      "round"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "clause_id"
+     ],
+     "target": [
+      "contract_negotiation_clauses.id"
+     ],
+     "ondelete": null
+    },
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "negotiation_id"
+     ],
+     "target": [
+      "contract_negotiations.id"
+     ],
+     "ondelete": null
+    }
+   ]
+  },
+  "contract_negotiations": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "link_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "project_links.id|None"
+     ]
+    },
+    {
+     "name": "base_contract_version",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "state",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "turn_side",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "rounds",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "0",
+     "foreign_keys": []
+    },
+    {
+     "name": "created_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "updated_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "stopped_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "stop_reason",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_contract_negotiations_link_id",
+     "columns": [
+      "link_id"
+     ],
+     "unique": false
+    },
+    {
+     "name": "uq_contract_negotiation_open_link",
+     "columns": [
+      "link_id"
+     ],
+     "unique": true
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "link_id"
+     ],
+     "target": [
+      "project_links.id"
+     ],
+     "ondelete": null
+    }
+   ]
+  },
   "credentials": {
    "columns": [
     {
@@ -7959,6 +8307,30 @@
      "nullable": true,
      "primary_key": false,
      "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "reviewed_by",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "reviewed_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "reviewed_commit",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
      "foreign_keys": []
     },
     {
@@ -12904,6 +13276,14 @@
     },
     {
      "name": "bounced_by",
+     "type": "JSON",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "author_keys",
      "type": "JSON",
      "nullable": true,
      "primary_key": false,
@@ -19105,6 +19485,30 @@
      "primary_key": false,
      "server_default": null,
      "foreign_keys": []
+    },
+    {
+     "name": "forward_actions",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[\"read_prds\", \"read_tickets\", \"read_specs\", \"open_prds\", \"open_tickets\", \"wait_on_tickets\", \"edit_prds\", \"edit_tickets\"]",
+     "foreign_keys": []
+    },
+    {
+     "name": "back_actions",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[\"read_prds\", \"read_tickets\", \"read_specs\", \"open_prds\", \"open_tickets\", \"wait_on_tickets\", \"edit_prds\", \"edit_tickets\"]",
+     "foreign_keys": []
+    },
+    {
+     "name": "back_fixes_only",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "false",
+     "foreign_keys": []
     }
    ],
    "indexes": [
@@ -20493,6 +20897,113 @@
       "project_id",
       "prd_id"
      ]
+    }
+   ]
+  },
+  "repo_contributions": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "project_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "projects.id|CASCADE"
+     ]
+    },
+    {
+     "name": "repo",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "method",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "own",
+     "foreign_keys": []
+    },
+    {
+     "name": "target_repo",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "target_branch",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "auto_merge",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "false",
+     "foreign_keys": []
+    },
+    {
+     "name": "never_sent_paths",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[]",
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_repo_contributions_project_id",
+     "columns": [
+      "project_id"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "unique",
+     "name": "uq_repo_contributions_project_repo",
+     "columns": [
+      "project_id",
+      "repo"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "project_id"
+     ],
+     "target": [
+      "projects.id"
+     ],
+     "ondelete": "CASCADE"
     }
    ]
   },
@@ -22954,6 +23465,98 @@
       "project_id",
       "prd_id"
      ]
+    }
+   ]
+  },
+  "spec_review_settings": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "project_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "projects.id|None"
+     ]
+    },
+    {
+     "name": "slug",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "required",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "1",
+     "foreign_keys": []
+    },
+    {
+     "name": "reason",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "set_by",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "set_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ux_spec_review_settings_spec",
+     "columns": [
+      "project_id",
+      "slug"
+     ],
+     "unique": true
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "project_id"
+     ],
+     "target": [
+      "projects.id"
+     ],
+     "ondelete": null
     }
    ]
   },
