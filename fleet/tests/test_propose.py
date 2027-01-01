@@ -1874,3 +1874,70 @@ def test_a_projects_own_generated_list_replaces_the_built_in_one_in_both_checks(
     assert wave.undeclared == {"gb/w-1": ["AGENTS.md"]}
     details = [f["detail"] for e, f in seen if e == "generated_files_allowed"]
     assert details == ["client/generated/api.ts"]
+
+
+# ---- GRPH-3730: a malformed rollup row is not a pass ----------------------------------------
+
+_ROLLUP_HEAD = "abcdef1234567890"
+_ACTIONS_PASS = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "COMPLETED",
+    "conclusion": "SUCCESS",
+}
+_ACTIONS_FAIL = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "COMPLETED",
+    "conclusion": "FAILURE",
+}
+_ACTIONS_RUNNING = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "IN_PROGRESS",
+    "conclusion": "",
+}
+
+
+def _rollup(monkeypatch, rows):
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    body = json.dumps({
+        "headRefOid": _ROLLUP_HEAD,
+        "baseRefName": "main",
+        "statusCheckRollup": rows,
+    })
+
+    def fake(repo, branch, fields, timeout=60.0):
+        return subprocess.CompletedProcess(["gh"], 0, body, "")
+
+    monkeypatch.setattr(propose_mod, "_pr_view", fake)
+
+
+def test_a_rollup_of_only_malformed_rows_is_unknown(monkeypatch):
+    """No row is a dict means no check was read. Green there is an absence read as a pass.
+
+    Sabotage: restore `continue` without recording the malformed row and this returns green.
+    """
+    _rollup(monkeypatch, ["x", None])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("unknown", _ROLLUP_HEAD, "")
+
+
+def test_a_passing_check_beside_a_malformed_row_is_unknown(monkeypatch):
+    _rollup(monkeypatch, [_ACTIONS_PASS, "x"])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("unknown", _ROLLUP_HEAD, "")
+
+
+def test_a_failed_actions_job_beside_a_malformed_row_is_still_red(monkeypatch):
+    """A readable Actions failure beside a malformed row still bounces the row."""
+    _rollup(monkeypatch, [_ACTIONS_FAIL, None])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == (
+        "red", _ROLLUP_HEAD, "fleet-tests")
+
+
+def test_well_formed_rollups_keep_their_states(monkeypatch):
+    _rollup(monkeypatch, [_ACTIONS_PASS])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("green", _ROLLUP_HEAD, "")
+
+    _rollup(monkeypatch, [_ACTIONS_RUNNING])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("pending", _ROLLUP_HEAD, "")
+
+    _rollup(monkeypatch, [_ACTIONS_FAIL])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == (
+        "red", _ROLLUP_HEAD, "fleet-tests")

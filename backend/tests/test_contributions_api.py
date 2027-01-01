@@ -128,6 +128,27 @@ def test_an_admin_can_change_it(client, auth):
     assert r.json()["method"] == "follow"
 
 
+@pytest.mark.parametrize("method", ["fork", "follow", "shared"])
+@pytest.mark.parametrize("stored_own", [False, True])
+def test_tracking_defaults_to_automatic_updates_and_keeps_an_opt_out(
+        client, auth, method, stored_own):
+    path = "/api/projects/core/contributions"
+    if stored_own:
+        own = client.put(path, json={"repo": REPO, "method": "own"}, headers=auth)
+        assert own.status_code == 200, own.text
+        assert own.json()["auto_merge"] is False
+    body = {"repo": REPO, "method": method, "target_repo": REPO if method == "shared" else TARGET}
+    created = client.put(path, json=body, headers=auth)
+    assert created.status_code == 200, created.text
+    assert created.json()["auto_merge"] is True
+    disabled = client.put(path, json={**body, "auto_merge": False}, headers=auth)
+    assert disabled.json()["auto_merge"] is False
+    changed = client.put(path, json={**body, "target_branch": "release"}, headers=auth)
+    assert changed.json()["auto_merge"] is False
+    stored = client.get(path, params={"repo": REPO}, headers=auth).json()["contributions"][0]
+    assert stored["auto_merge"] is False
+
+
 def test_a_member_who_is_not_owner_or_admin_can_read_but_not_write(client, auth):
     member = _member(client)
     read = client.get("/api/projects/core/contributions", params={"repo": REPO},

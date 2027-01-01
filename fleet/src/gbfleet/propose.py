@@ -608,7 +608,7 @@ def required_contexts(repo: Path, base: str) -> set[str] | None:
     return names
 
 
-def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
+def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str, str, str]:
     """(state, head, failing_job) for `branch`'s PR — the one reading of its check rollup.
 
     state is `green` (every check passed), `pending` (no repo-CI failure, some still
@@ -617,7 +617,10 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
     statuses or other non-required checks — `failing_job` names those; GRPH-1757), or
     `unknown`: no `gh`, no PR, an unreadable answer, or a PR with NO checks. No checks is
     unknown rather than pending (GRPH-1392): a repo without CI would otherwise wait on it
-    forever.
+    forever. A row that is not a dict also makes it `unknown` unless an Actions job failed
+    (GRPH-3730): a malformed or truncated rollup is not a pass.
+    With `for_update`, only a successfully read empty rollup returns `no_checks`.
+    The watcher needs that distinction before it can run a local command instead of CI.
 
     `external` is not green. `ci_green` stays false while a third-party check is red.
     `ci_rollup.required_note` is "" after a read that could see the required set, and
@@ -642,23 +645,27 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
         data = json.loads(done.stdout or "{}")
     except ValueError:
         return "unknown", "", ""
+    if not isinstance(data, dict):
+        return "unknown", "", ""
     head = str(data.get("headRefOid") or "")
-    rollup = data.get("statusCheckRollup") or []
+    rollup = data.get("statusCheckRollup")
     statuses_note = str(data.get("statusesUnread") or "").strip()
     if statuses_note:
         ci_rollup.statuses_note = statuses_note
-    if not head or not isinstance(rollup, list):
+    if not head or not isinstance(rollup, list) or (for_update and statuses_note):
         return "unknown", head, ""
     # No checks is unknown, not pending (GRPH-1392), unless the empty list is an
     # unread status rollup that still has to be compared with the required set.
     if not rollup and not statuses_note:
-        return "unknown", head, ""
+        return ("no_checks" if for_update else "unknown"), head, ""
     actions_failed: list[str] = []
     actions_running = False
     external_failed: list[str] = []
     external_running = False
+    malformed = False
     for check in rollup:
         if not isinstance(check, dict):
+            malformed = True
             continue
         verdict = _check_verdict(check)
         name = _check_name(check)
@@ -678,6 +685,8 @@ def ci_rollup(repo: Path, branch: str) -> tuple[str, str, str]:
         external_failed.append(name)
     if actions_failed:
         return "red", head, actions_failed[0]
+    if malformed:
+        return "unknown", head, ""
     required: set[str] | None = None
     if external_failed or statuses_note:
         required = required_contexts(repo, str(data.get("baseRefName") or ""))
@@ -1111,9 +1120,40 @@ def _listed_checked(repo: Path, state: str, fields: str) -> tuple[list[dict], st
     return ([r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []), ""
 
 
+#: What an open-PR listing is asked for. `baseRefName` and `isCrossRepository` are how a
+#: caller tells a PR this repository opened from one a fork opened with the same words
+#: (GRPH-3562). A row that does not carry them cannot make that call.
+_OPEN_PR_FIELDS = (
+    "number,url,headRefName,headRefOid,baseRefName,isCrossRepository,"
+    "isDraft,title,body,labels"
+)
+
+
+def open_prs_read(repo: Path, *, limit: int | None = None) -> tuple[list[dict] | None, str]:
+    """`(rows, why unread)`.
+
+    By default the watcher needs every open PR. A failed or incomplete read returns
+    None so a missing update on the first pages cannot trigger a second PR (GRPH-3562).
+    Only callers that can work with a partial view should supply a limit.
+    """
+    try:
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(repo, "open", _OPEN_PR_FIELDS, limit, run=_run)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"the open PR listing could not be read: {exc}"[:200]
+    if rows is None:
+        return None, (line or "the open PR listing could not be read")[:200]
+    return rows, ""
+
+
 def open_prs(repo: Path) -> list[dict]:
-    """Every open PR with what is needed to tell whose it is, or [] when it cannot be read."""
-    return _listed(repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    """The 200 most recently updated open PRs, or [] when the listing cannot be read."""
+    rows, _why = open_prs_read(repo, limit=200)
+    return rows or []
 
 
 def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
@@ -1123,8 +1163,7 @@ def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
     out that nothing needs to change. [] when no open listing is stored."""
     from . import github_budget
 
-    rows, version = github_budget.stored(
-        repo, "open", "number,url,headRefName,headRefOid,isDraft,title,body,labels")
+    rows, version = github_budget.stored(repo, "open", _OPEN_PR_FIELDS)
     return rows or [], version
 
 
@@ -1370,8 +1409,11 @@ def _opened(repo: Path, branch: str, url: str,
 
 def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             head: str = "", items: tuple[str, ...] | list[str] = (),
-            tasks: tuple[dict, ...] | list[dict] = ()) -> Proposed:
-    """Open a draft PR for `branch` against `base`, or say why not.
+            tasks: tuple[dict, ...] | list[dict] = (), draft: bool = True) -> Proposed:
+    """Open a PR for `branch` against `base`, or say why not.
+
+    Draft by default. A contribution update PR (GRPH-3562) is opened ready for its
+    tests and merge, with `draft=False`.
 
     Never raises and never fails a wave. The work is committed and pushed by the time this
     runs; a PR that could not be opened is a thing for a person to finish, not a reason to
@@ -1406,6 +1448,13 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
     if not base:
         return Proposed(branch=branch, skipped=True,
                         reason="no base branch to propose against")
+    from .upstream_sync import UPDATE_BRANCH_PREFIX
+
+    # Update bases are already bare branch names, even for origin/release.
+    # Ordinary worktrees can pass a remote-tracking ref such as origin/main.
+    update = branch.startswith(UPDATE_BRANCH_PREFIX)
+    if not update:
+        base = base.removeprefix("origin/")
     merged_before = ""
     try:
         already, limited = _existing(repo, branch)
@@ -1430,6 +1479,10 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     reason=f"head already merged as PR #{number}; not opening a sibling",
                 )
             if state == "CLOSED":
+                if update:
+                    pr, why = read_update_pr(repo, url, branch=branch, base=base, head=head)
+                    if pr is None or pr.get("state") != "CLOSED" or pr.get("number") != number:
+                        return Proposed(branch=branch, reason=why or "update PR changed")
                 # GRPH-1452: a PR closed as superseded, whose branch has since moved,
                 # is reopened here. Leaving it closed is "already has closed PR; not
                 # opening a sibling", and the item then sits in review with no PR.
@@ -1479,8 +1532,12 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                         branch=branch, url=str(pr["url"]), skipped=True,
                         reason=f"head already merged as PR #{pr.get('number')} "
                                f"({pr.get('headRefName')}); not opening a second")
-        done = _gh(repo, "pr", "create", "--draft", "--head", branch,
-                   "--base", base.split("/", 1)[-1], "--title", title, "--body", body)
+        create_args = ["pr", "create"]
+        if draft:
+            create_args.append("--draft")
+        create_args += ["--head", branch,
+                        "--base", base, "--title", title, "--body", body]
+        done = _gh(repo, *create_args)
     except (OSError, subprocess.SubprocessError) as exc:
         return Proposed(branch=branch, reason=f"gh could not run: {exc}")
     if done.returncode != 0:
@@ -1489,12 +1546,16 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
             # `gh pr create --draft` would have sent (GRPH-1752). `-F` so draft is a
             # boolean, not the string "true".
             try:
-                rest = _gh(repo, "api", "-X", "POST", "repos/{owner}/{repo}/pulls",
-                           "-f", f"title={title}",
-                           "-f", f"head={branch}",
-                           "-f", f"base={base.split('/', 1)[-1]}",
-                           "-f", f"body={body}",
-                           "-F", "draft=true")
+                rest_args = [
+                    "api", "-X", "POST", "repos/{owner}/{repo}/pulls",
+                    "-f", f"title={title}",
+                    "-f", f"head={branch}",
+                    "-f", f"base={base}",
+                    "-f", f"body={body}",
+                ]
+                if draft:
+                    rest_args += ["-F", "draft=true"]
+                rest = _gh(repo, *rest_args)
             except (OSError, subprocess.SubprocessError) as exc:
                 return Proposed(branch=branch, reason=f"gh could not run: {exc}")
             if rest.returncode == 0:
@@ -1531,6 +1592,138 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
         # GRPH-1396: this attempt replaces older drafts of the same item.
         return _opened(repo, branch, url, items, merged_before, tasks)
     return Proposed(branch=branch, reason="gh reported success without a URL")
+
+
+def edit_pr_body(repo: Path, selector: str, *, body: str = "",
+                 title: str = "") -> tuple[bool, str]:
+    """Rewrite a PR's body (and optionally title), and say whether GitHub took it.
+
+    A contribution update PR records its target commit and test result in its body
+    (GRPH-3562): the watcher rewrites that body when the target moves or a test run ends.
+    """
+    args = ["pr", "edit", selector]
+    if title:
+        args += ["--title", title]
+    if body:
+        args += ["--body", body]
+    if len(args) == 3:
+        return True, ""
+    try:
+        done = _gh(repo, *args)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"gh could not run: {exc}"
+    if done.returncode == 0:
+        return True, ""
+    tail = (done.stderr or done.stdout or "").strip().splitlines()
+    return False, f"gh pr edit failed: {tail[-1][:200] if tail else done.returncode}"
+
+
+def read_update_pr(repo: Path, selector: str, *, branch: str, base: str,
+                   head: str) -> tuple[dict | None, str]:
+    """Read the exact PR in origin before a write, including after a long test run."""
+    from . import github_pulls
+    from .upstream_sync import is_our_update_pr
+
+    if not _pr_number(selector):
+        return None, "update PR has no numbered URL"
+    # A retarget can happen between the body edit, marking ready and merging.
+    github_pulls.clear()
+    pr, err = view(repo, selector, fields="number,url,state,isDraft,headRefOid,headRefName,"
+                                          "baseRefName,isCrossRepository,mergeCommit")
+    if pr is None:
+        return None, err
+    if (pr.get("url") != selector or not is_our_update_pr(pr, base)
+            or pr.get("headRefName") != branch):
+        return None, f"update PR does not match this repository's {branch} into {base}"
+    pr_head = str(pr.get("headRefOid") or "")
+    if not head or pr_head != head:
+        return None, f"PR head {pr_head[:12]} is not the tested commit {head[:12]}"
+    return pr, ""
+
+
+def merge_update(repo: Path, selector: str, *, branch: str, base: str, head: str,
+                 item_id: str = "target update") -> Merged:
+    """Merge one contribution update PR with a real merge commit (GRPH-3562, GRPH-3564).
+
+    Only the exact tested `head` is merged: a PR that moved since the test result is left
+    open for the next watcher pass to add and test the new commits. The PR is marked ready
+    when it is a draft. GitHub refusing merge commits names the setting to change instead
+    of retrying the same merge forever.
+    """
+    checked: list[str] = []
+    if on_gitlab(repo):
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      checked=tuple(checked),
+                      reason="contribution update PRs are GitHub-only in this version")
+    if not find():
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      reason=f"gh is not installed, so nothing merged {item_id}. {INSTALL}")
+    if not selector:
+        return Merged(item=item_id, selector=selector, skipped=True,
+                      reason="the update PR names no PR and no branch")
+    pr, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
+    if pr is None:
+        return Merged(item=item_id, selector=selector, skipped=True, reason=err)
+    url = str(pr.get("url") or "")
+    state = str(pr.get("state") or "").upper()
+    if state == "MERGED":
+        commit = _merge_commit(pr)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=("state=MERGED",),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    if state != "OPEN":
+        return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                      checked=tuple(checked),
+                      reason=f"PR is {state or 'in an unknown state'}, not open")
+    checked.append("open")
+    if pr.get("isDraft"):
+        try:
+            ready = _gh(repo, "pr", "ready", selector)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return Merged(item=item_id, selector=selector, url=url,
+                          checked=tuple(checked), reason=f"gh could not run: {exc}")
+        if ready.returncode != 0:
+            tail = (ready.stderr or ready.stdout or "").strip().splitlines()
+            return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                          checked=tuple(checked),
+                          reason=f"gh pr ready failed: {tail[-1][:200] if tail else ready.returncode}")
+        checked.append("marked-ready")
+        pr, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
+        if pr is None:
+            return Merged(item=item_id, selector=selector, url=url, skipped=True,
+                          checked=tuple(checked), reason=err)
+        if pr.get("state") != "OPEN":
+            return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                          reason="update PR is no longer open")
+    try:
+        done = _gh(repo, "pr", "merge", selector, f"--{UPDATE_MERGE_METHOD}",
+                   "--match-head-commit", head,
+                   timeout=120.0)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      reason=f"gh could not run: {exc}")
+    if done.returncode != 0:
+        again, _ = read_update_pr(repo, selector, branch=branch, base=base, head=head)
+        if again is not None and str(again.get("state") or "").upper() == "MERGED":
+            commit = _merge_commit(again)
+            return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                          checked=tuple(checked) + ("merged",),
+                          reason="" if commit else "merged, but gh reported no merge commit")
+        if merge_commits_forbidden(_gh_text(done)):
+            return _merge_commits_forbidden(item_id, selector, url, checked)
+        tail = (done.stderr or done.stdout or "").strip().splitlines()
+        return Merged(item=item_id, selector=selector, url=url, checked=tuple(checked),
+                      reason=f"gh pr merge failed: {tail[-1][:200] if tail else done.returncode}")
+    after, err = read_update_pr(repo, selector, branch=branch, base=base, head=head)
+    if after is not None and str(after.get("state") or "").upper() == "MERGED":
+        commit = _merge_commit(after)
+        return Merged(item=item_id, selector=selector, url=url, commit=commit, ok=bool(commit),
+                      checked=tuple(checked) + ("merged",),
+                      reason="" if commit else "merged, but gh reported no merge commit")
+    return Merged(item=item_id, selector=selector, url=url, pending=True,
+                  checked=tuple(checked) + ("merge-requested",),
+                  reason="merge requested; waiting for GitHub to report it merged"
+                         + (f" ({err})" if err else ""))
 
 
 def subject(repo: Path, branch: str, base: str) -> str:
@@ -2266,7 +2459,7 @@ def _url_for_ref(repo: Path, selector: str) -> str:
     return str(existing_any(repo, s).get("url") or "")
 
 
-def view(repo: Path, selector: str) -> tuple[dict | None, str]:
+def view(repo: Path, selector: str, *, fields: str = _PR_FIELDS) -> tuple[dict | None, str]:
     """`(pr, error)`. `pr` is None when there is no PR for `selector` or `gh` could not say.
 
     Two Nones with different `error`s, on purpose: "no PR found for that branch" is a fact about
@@ -2283,7 +2476,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
         from . import gitlab_remote
         return gitlab_remote.view(repo, selector)
     try:
-        done = _pr_view(repo, selector, _PR_FIELDS)
+        done = _pr_view(repo, selector, fields)
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"gh could not run: {exc}"
     if done.returncode != 0:
@@ -2298,7 +2491,7 @@ def view(repo: Path, selector: str) -> tuple[dict | None, str]:
             return None, rate_limit_reason("pr view", text)
         other = _url_for_ref(repo, selector)
         if other:
-            return view(repo, other)
+            return view(repo, other, fields=fields)
         tail = (done.stderr or done.stdout or "").strip().splitlines()
         return None, f"no PR for {selector}: {tail[-1][:200] if tail else done.returncode}"
     try:

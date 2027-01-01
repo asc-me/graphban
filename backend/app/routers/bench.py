@@ -280,3 +280,47 @@ def list_vendor_terms(project_id: str | None = None, db: Session = Depends(get_d
 
     pid = _read_project(principal, project_id, db)
     return {"vendor_terms": bench_snapshot.list_vendor_terms(db, pid)}
+
+
+@router.post("/studies", status_code=201)
+def add_study(body: dict, project_id: str | None = None, db: Session = Depends(get_db),
+              key=Depends(get_agent_key)):
+    """Store an outside study, shown beside the scores and never added to them (GRPH-3695)."""
+    pid = _project(key, project_id, db)
+    try:
+        out = bench_svc.add_study(db, project_id=pid, body=body)
+    except AttemptRefused as e:
+        raise HTTPException(e.status, str(e))
+    db.commit()
+    return out
+
+
+@router.get("/studies")
+def list_studies(project_id: str | None = None, db: Session = Depends(get_db),
+                 principal=Depends(get_user_or_agent_key)):
+    pid = _read_project(principal, project_id, db)
+    return {"studies": bench_svc.list_studies(db, pid)}
+
+
+@router.get("/studies/{study_id}")
+def get_study(study_id: str, project_id: str | None = None, db: Session = Depends(get_db),
+              principal=Depends(get_user_or_agent_key)):
+    pid = _read_project(principal, project_id, db)
+    try:
+        return bench_svc.get_study(db, pid, study_id)
+    except AttemptRefused as e:
+        raise HTTPException(e.status, str(e))
+
+
+@router.post("/studies/{study_id}/replace")
+def replace_study(study_id: str, body: dict, project_id: str | None = None,
+                  db: Session = Depends(get_db), key=Depends(get_agent_key)):
+    """Mark a study replaced by a bench run that measured the same thing; it stays readable."""
+    pid = _project(key, project_id, db)
+    try:
+        out = bench_svc.replace_study(db, project_id=pid, study_id=study_id,
+                                      run_id=body.get("run_id"))
+    except AttemptRefused as e:
+        raise HTTPException(e.status, str(e))
+    db.commit()
+    return out
