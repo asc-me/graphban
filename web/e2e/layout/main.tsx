@@ -8,6 +8,7 @@ import { AuthProvider } from "@/features/auth/AuthContext";
 import { DiagramCanvas } from "@/features/canvas/DiagramCanvas";
 import { PerformanceGrid } from "@/features/harness/PerformanceGrid";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { SpecsLibraryView } from "@/features/prds/SpecsLibraryView";
 import { ItemDetailPanel } from "@/features/tracker/ItemDetailPanel";
 import { Markdown } from "@/lib/markdown";
 import type { HarnessCell, HarnessReport, Item } from "@/lib/types";
@@ -64,6 +65,31 @@ function answer(path: string): unknown {
   if (path === "/api/sync/status") return { cloud_url: "" };
   if (path === "/api/config") return { hosted_mode: false };
   if (path === "/api/auth/me/onboarding") return { onboarding: { quickstart_finished_at: "2026-01-01T00:00:00Z", tour_completed_at: "2026-01-01T00:00:00Z", tour_offered_at: "2026-01-01T00:00:00Z" } };
+  // `?view=specs-list` (GRPH-3646): an unchanged, a changed and a no-baseline PRD.
+  if (path === "/api/specs/library") {
+    const base = { version: "v1.0", sync_state: "in_sync", conflict: null };
+    return {
+      prds: [
+        { ...base, id: "GRPH-P9", title: "An unchanged PRD", status: "approved", content_hash: "sha256:dddddddddddd", baseline_hash: "sha256:dddddddddddd", baseline_version: "v1.0" },
+        { ...base, id: "GRPH-P110", title: "A changed PRD whose title must stay readable", status: "approved", content_hash: "sha256:cccccccccccc", baseline_hash: "sha256:bbbbbbbbbbbb", baseline_version: "v1.0" },
+        { ...base, id: "GRPH-P101", title: "A PRD with no baseline", status: "draft", content_hash: "sha256:aaaaaaaaaaaa", baseline_hash: null, baseline_version: null },
+      ],
+      preamble: null,
+      documents: [],
+      conflict_ids: [],
+    };
+  }
+  if (path === "/api/platform/sync-storage") {
+    const fact = { path: "", exists: false, writable: false, project_path: "" };
+    return {
+      folder: fact,
+      blob_dir: fact,
+      index: { available: false, reason: "", chunks: null, mode: null },
+      rows: [],
+      report: null,
+      last_run: { at: null, export_status: null, error: "" },
+    };
+  }
   if (path.startsWith("/api/projects")) return [PROJECT];
   if (path.startsWith("/api/assistant/providers")) return { providers: PROVIDERS };
   // The panel's own Activity list (GRPH-1199) reads an EventPage, not a bare array.
@@ -228,6 +254,16 @@ createRoot(document.getElementById("root")!).render(
             </Route>
           </Routes>
         </AuthProvider>
+      </MemoryRouter>
+    </QueryClientProvider>
+  ) : view === "specs-list" ? (
+    <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+      <MemoryRouter initialEntries={["/p/CP/prds"]}>
+        <ProjectProvider>
+          <main className="p-4">
+            <SpecsLibraryView />
+          </main>
+        </ProjectProvider>
       </MemoryRouter>
     </QueryClientProvider>
   ) : view === "markdown-table" ? (
