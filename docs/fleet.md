@@ -390,7 +390,12 @@ The signed-off read is `search_items` with `fields=full`. That row has no `pr` a
 `head_commit`: the pull request comes from the item's evidence, and the signed-off head
 is the commit of the newest `fleet.sign_off` attestation whose `independent_review`
 predicate passed. A later CI attestation is not that head. A push after sign-off, where
-`origin/<branch>` is no longer that commit, is left out.
+`origin/<branch>` is no longer that commit, is left out. A pull request that GitHub says
+merged or closed in a `forge: pull request #N merged on GitHub at …` note (GRPH-3237) is
+not a candidate either: that note is not the drain's merge receipt, and a squash merge
+leaves the signed-off head off the base, so the note is what tells the trial it is done.
+Such a task is dropped as `merged or closed`, not counted in `ungrouped`, and an open pull
+request whose dependency names it is not held back by that dependency.
 
 Results persist in the drain state directory as `group-trial.json` (or
 `<repo-key>.group-trial.json` under the default state root). The file holds `results`,
