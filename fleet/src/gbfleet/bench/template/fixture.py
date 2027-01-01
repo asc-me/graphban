@@ -169,7 +169,8 @@ _UNKNOWN = "    out.append('unknown command: ' + cmd)"
 
 
 def _sub(text: str, old: str, new: str) -> str:
-    assert old in text, old
+    if old not in text:
+        raise ValueError(f"fixture edit does not apply: {old!r}")
     return text.replace(old, new, 1)
 
 
