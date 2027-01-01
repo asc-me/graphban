@@ -5267,6 +5267,56 @@ def _is_pending_decisions_heading(title: str) -> bool:
 #: `classify_section`.
 _FRAMING_MARKER = re.compile(r"<!--\s*framing\s*-->", re.IGNORECASE)
 _BUILDABLE_MARKER = re.compile(r"<!--\s*buildable\s*-->", re.IGNORECASE)
+#: A backslash escape, an HTML comment or a backtick run: whichever starts first wins.
+_MARKER_TOKEN = re.compile(r"\\.|(?P<comment><!--.*?-->)|(?P<ticks>`+)", re.DOTALL)
+#: A code fence, indented or not. A backtick fence's info string cannot hold a backtick, so
+#: a line starting with a ```` ```span``` ```` is prose.
+_MARKER_FENCE = re.compile(r"\s*(?P<fence>`{3,}(?=[^`]*$)|~{3,})")
+#: A line that starts a new block, which an inline code span cannot reach across.
+_BLOCK_START = re.compile(r"\s*(?:$|<!--|#{1,6}\s|[-*+]\s|\d+[.)]\s|[>|])")
+
+
+def _marker_blocks(body: str) -> list[str]:
+    """`body` without its fenced code, cut where an inline code span has to end."""
+    blocks: list[list[str]] = [[]]
+    fence = ""
+    for line in body.splitlines():
+        if fence:
+            closer = line.strip()
+            if closer.startswith(fence) and not closer.strip(fence[0]):
+                fence = ""
+            continue
+        opened = _MARKER_FENCE.match(line)
+        if opened:
+            fence = opened.group("fence")
+            blocks.append([])
+            continue
+        if _BLOCK_START.match(line):
+            blocks.append([])
+        blocks[-1].append(line)
+    return ["\n".join(lines) for lines in blocks]
+
+
+def _section_marker(body: str) -> str | None:
+    """The first real marker in a section: "framing", "buildable" or None (GRPH-3663).
+
+    A marker quoted in inline code or a fenced block is an example, not a declaration.
+    """
+    for block in _marker_blocks(body):
+        pos = 0
+        while token := _MARKER_TOKEN.search(block, pos):
+            pos = token.end()
+            if comment := token.group("comment"):
+                if _FRAMING_MARKER.search(comment):
+                    return "framing"
+                if _BUILDABLE_MARKER.search(comment):
+                    return "buildable"
+            elif ticks := token.group("ticks"):
+                # A run with no closer of the same length is literal text.
+                closer = re.compile(rf"(?<!`){ticks}(?!`)").search(block, pos)
+                if closer:
+                    pos = closer.end()
+    return None
 
 
 def classify_section(title: str, body: str = "") -> tuple[bool, str]:
@@ -5277,6 +5327,9 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     buildable section read as framing is work that silently stops being counted. Anyone
     disbelieving a coverage report should be able to see WHY, rather than reading the
     allowlist and guessing.
+
+    A marker inside inline code or a fenced block does not count, and of two real markers
+    the first wins (GRPH-3663).
 
     **The marker wins over the name** (GRPH-247). An allowlist of exact headings cannot keep
     up with prose sections people invent — three approved PRDs already carry framing
@@ -5301,9 +5354,10 @@ def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     as work because `goalsandnongoals` is not a key. A part that is not a framing key
     keeps the heading buildable. The markers above still win.
     """
-    if _FRAMING_MARKER.search(body or ""):
+    marker = _section_marker(body or "")
+    if marker == "framing":
         return False, "marked <!-- framing -->"
-    if _BUILDABLE_MARKER.search(body or ""):
+    if marker == "buildable":
         return True, "marked <!-- buildable -->"
     if _section_key(title) in _PROSE_SECTIONS:
         return False, "a conventional framing heading"
