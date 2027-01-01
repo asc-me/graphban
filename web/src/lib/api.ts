@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionSetting, ContributionWrite } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1159,6 +1159,15 @@ export const api = {
     request<ContributionSetting>(`/projects/${encodeURIComponent(projectId)}/contributions`, {
       method: "PUT",
       body: JSON.stringify(body),
+    }),
+  /** GRPH-3504: the review-key level and the last 14 days' counts. */
+  reviewKey: (projectId: string) =>
+    request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),
+  /** GRPH-3504: switch the level. A signed-in owner or admin only. */
+  setReviewKey: (projectId: string, level: "advise" | "enforce") =>
+    request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`, {
+      method: "PUT",
+      body: JSON.stringify({ level }),
     }),
   gitops: (projectId: string) => request<GitopsView>(`/projects/${projectId}/gitops`),
   updateGitops: (projectId: string, body: GitopsPatch) =>

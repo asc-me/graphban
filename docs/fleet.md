@@ -390,7 +390,12 @@ The signed-off read is `search_items` with `fields=full`. That row has no `pr` a
 `head_commit`: the pull request comes from the item's evidence, and the signed-off head
 is the commit of the newest `fleet.sign_off` attestation whose `independent_review`
 predicate passed. A later CI attestation is not that head. A push after sign-off, where
-`origin/<branch>` is no longer that commit, is left out.
+`origin/<branch>` is no longer that commit, is left out. A pull request that GitHub says
+merged or closed in a `forge: pull request #N merged on GitHub at …` note (GRPH-3237) is
+not a candidate either: that note is not the drain's merge receipt, and a squash merge
+leaves the signed-off head off the base, so the note is what tells the trial it is done.
+Such a task is dropped as `merged or closed`, not counted in `ungrouped`, and an open pull
+request whose dependency names it is not held back by that dependency.
 
 Results persist in the drain state directory as `group-trial.json` (or
 `<repo-key>.group-trial.json` under the default state root). The file holds `results`,
@@ -921,6 +926,8 @@ Fleet shows only what is running: live agents, and running drains in the Wave ta
 ## A review runs on a different key than the build (GRPH-P168)
 
 The project setting `review_key_rule` is `advise` (default) or `enforce`. At `enforce`, a reviewer on the same API key as any author of the item, or on the renewed form of that key, is refused at `claim_review` and at `sign_off`; two seats on one key no longer make it independent. The refusal names the rule and says to get a review key (a drain mints one per reviewer). At `advise` nothing is refused that is accepted today.
+
+At `advise`, a review on the build's key is accepted and marked "same key as the build": a note on the item and a `review_same_key` activity event. Settings → Project → Review key shows how many of the last 14 days' reviews used the same key, a different key or an unrecorded one (`not_recorded`, never counted as different), and which drains still produce same-key reviews. Only a signed-in project owner or admin changes the level; an agent never does. Switching to `enforce` leaves an item already in review in place; it waits for a reviewer on another key. Existing projects stay at `advise`; new projects also start at `advise` until the released fleet version supports `enforce`, and creating a project shows the setting.
 
 A drain mints a review-seat key per reviewer. That key authenticates no one once the item leaves review, its seat is revoked or its wave ends, the unused seat expires, or one day passes since it was made. The server checks this on every call.
 

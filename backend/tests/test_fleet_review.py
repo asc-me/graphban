@@ -733,7 +733,9 @@ def test_the_full_record_carries_its_evidence(client, agent_key):
 
     details = _ok(client, agent_key, "get_item_details", {"id": item_key})
 
-    assert [e["detail"] for e in details["evidence"]] == ["42 passed"]
+    # At advise a same-key review is also marked (GRPH-3504); this test reads the receipt.
+    assert [e["detail"] for e in details["evidence"] if e["detail"] != "same key as the build"] \
+        == ["42 passed"]
 
 
 # ---- a review claim is a lease, not a permanent mark (GRPH-395) -------------------------------

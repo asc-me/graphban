@@ -2724,6 +2724,45 @@ def refuse_build_only_review(db: Session, *, agent_id: str | None = None,
                       hint="review on a review key, not the builder's key")
 
 
+#: GRPH-3504. The mark a same-key review carries on the item and in the activity.
+SAME_KEY_MARK = "same key as the build"
+REVIEW_KEY_WINDOW_DAYS = 14
+
+
+def review_key_counts(db: Session, project_id: str) -> dict:
+    """Last 14 days' signed-off reviews by how the reviewer's key relates to the build's:
+    `same`, `different` or `not_recorded`, plus the drains that produced same-key reviews."""
+    from app.models import Drain, DrainScope
+
+    since = datetime.now(timezone.utc) - timedelta(days=REVIEW_KEY_WINDOW_DAYS)
+    items = db.scalars(select(Item).where(
+        Item.project_id == project_id, Item.status == "done", Item.done_at >= since,
+        Item.reviewed_by.is_not(None), Item.built_by.is_not(None))).all()
+    counts = {"same": 0, "different": 0, "not_recorded": 0}
+    drains: dict[str, int] = {}
+    scope_drain = {}
+    for sc, name in db.execute(select(DrainScope, Drain.name).join(
+            Drain, Drain.id == DrainScope.drain_id).where(Drain.project_id == project_id)):
+        if sc.prd_id:
+            scope_drain[("prd", sc.prd_id)] = name
+        if sc.line_id:
+            scope_drain[("line", sc.line_id)] = name
+    for it in items:
+        reviewer = db.get(Agent, it.reviewed_by)
+        if reviewer is None:
+            counts["not_recorded"] += 1
+            continue
+        rel = review_key_relation(db, reviewer.api_key_id, it)
+        counts[rel] += 1
+        if rel == "same":
+            name = (scope_drain.get(("prd", it.prd_id)) or scope_drain.get(("line", it.line_id))
+                    or "")
+            if name:
+                drains[name] = drains.get(name, 0) + 1
+    return {"days": REVIEW_KEY_WINDOW_DAYS, **counts,
+            "same_key_drains": [{"drain": n, "reviews": c} for n, c in sorted(drains.items())]}
+
+
 #: Shown when an author has no key kept on the item. Never reported as a different key.
 AUTHOR_KEY_NOT_RECORDED = "author's key not recorded"
 
@@ -6105,6 +6144,15 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
                       "was available to review it",
         }])
         fresh, merged = fresh + note, merged + note
+    same_key_marked = False
+    if not danger and review_key_rule(db, item.project_id) == REVIEW_KEY_ADVISE:
+        # GRPH-3504: at advise a review on the build's key is accepted, and marked.
+        _me = db.get(Agent, agent_id)
+        _rk = _me.api_key_id if _me is not None else getattr(api_key, "id", None)
+        if review_key_relation(db, _rk, item) == "same":
+            note = items_svc.normalize_evidence([{"kind": "note", "detail": SAME_KEY_MARK}])
+            fresh, merged = fresh + note, merged + note
+            same_key_marked = True
     if fresh:
         # Normalised on the way in, so a sabotage receipt is validated here exactly as it is
         # on `update_item` — one definition of what a receipt is.
@@ -6113,6 +6161,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
     item.claimed_at = None
     db.commit()
     db.refresh(item)
+    if same_key_marked:
+        from app.services import events as events_svc
+        events_svc.record(db, actor_type="agent", actor_id=agent_id, surface="api",
+                          action="review_same_key", target_type="item",
+                          target_id=item.id, project_id=item.project_id,
+                          meta={"note": SAME_KEY_MARK, "item": item.key})
     # GRPH-3575. A bug reaching `done` confirms its misses, and a later evidence-only save
     # no longer re-reads them.
     harness_svc.on_bug_updated(db, item)
