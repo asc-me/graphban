@@ -296,6 +296,51 @@ def test_a_report_spelled_with_git_or_ssh_matches_the_stored_target(db):
         assert saved["target_checked_at"] == at.isoformat()
 
 
+def test_for_agent_reads_the_setting_and_reports_an_unreadable_target(db):
+    """GRPH-3557: an agent reads method, target and branch; unknown is not readable.
+
+    Sabotage: return the default `own` view from `for_agent` regardless of the row -> the
+    method/target assertions fail; drop `target_state` -> the unreadable assertion fails.
+    """
+    assert contrib.for_agent(db, "core", None) == {
+        "repo": None,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
+    }
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    before = contrib.for_agent(db, "core", REPO)
+    assert before["method"] == "fork"
+    assert before["target_repo"] == TARGET
+    assert before["target_branch"] == "trunk"
+    assert before["target_state"] == "unknown"
+    contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    after = contrib.for_agent(db, "core", REPO)
+    assert after["target_state"] == "unreadable"
+    assert after["target_checked_at"] is not None
+
+
+def test_for_agent_treats_an_unparseable_address_as_no_repository(db):
+    """An older address that `_key` still refuses reads as own with repo null.
+
+    Sabotage: remove the Validation catch in for_agent -> Validation is raised.
+    Loosening `_key` would let set_contribution accept "app".
+    """
+    with pytest.raises(Validation):
+        contrib.set_contribution(db, "core", "app", method="own")
+    for raw in ("app", "/Users/me/code/app"):
+        seen = contrib.for_agent(db, "core", raw)
+        assert seen["repo"] is None
+        assert seen["method"] == "own"
+        assert seen["target_state"] == "unknown"
+        assert seen["target_repo"] is None
+
+
 def test_target_state_migration_upgrade_and_downgrade_round_trip():
     import importlib.util
 

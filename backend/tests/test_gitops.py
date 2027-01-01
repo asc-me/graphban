@@ -558,6 +558,201 @@ def test_global_key_get_context_still_has_gitops(client):
     assert "control" not in g
 
 
+# ---- GRPH-3557: contribution setting beside the gitops fields at get_context -------------
+
+
+def test_get_context_reports_the_contribution_method_target_and_branch(client, auth):
+    """Acceptance: get_context returns method, target repository and target branch.
+
+    Sabotage: drop `"contribution"` from tool_get_context -> KeyError.
+    """
+    key = _mcp_key(client, auth)
+    ctx = _ctx(client, key)
+    assert ctx["contribution"]["method"] == "own"
+    assert ctx["contribution"]["target_state"] == "unknown"
+    assert ctx["contributions"] == []
+
+    r = client.patch("/api/projects/core", json={"repo_url": "github.com/acme/app"},
+                     headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "https://github.com/Acme/App.git",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    ctx = _ctx(client, key)
+    c = ctx["contribution"]
+    assert c["method"] == "fork"
+    assert c["target_repo"] == "github.com/upstream/project"
+    assert c["target_branch"] == "trunk"
+
+
+def test_get_context_reports_an_unreadable_target_as_unreadable(client, auth):
+    """Acceptance: an unreadable target is reported as unreadable, not as readable."""
+    key = _mcp_key(client, auth)
+    r = client.patch("/api/projects/core", json={"repo_url": "github.com/acme/app"},
+                     headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/app",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.post("/api/projects/core/contributions/target-report", json={
+        "repo": "github.com/acme/app",
+        "target_repo": "github.com/upstream/project",
+        "readable": False,
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    assert _ctx(client, key)["contribution"]["target_state"] == "unreadable"
+
+
+def test_get_context_lists_a_fork_on_a_second_repository(client, auth):
+    """A project with two repositories reports the main one and every stored setting.
+
+    repo_url is github.com/acme/main; the fork is stored on github.com/acme/app.
+    `contribution` stays own for the main repository. `contributions` lists the fork
+    with its target and branch.
+
+    Sabotage: return only the main repository (drop `contributions`) -> KeyError.
+    """
+    key = _mcp_key(client, auth)
+    # zeta is listed before app on the project, so a list that followed `repos`
+    # would put zeta first. Stored settings are ordered by repository instead.
+    r = client.patch("/api/projects/core", json={"repos": [
+        "github.com/acme/main", "github.com/acme/zeta", "github.com/acme/app",
+    ]}, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/zeta",
+        "method": "follow",
+        "target_repo": "github.com/upstream/zeta",
+        "target_branch": "develop",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/app",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    ctx = _ctx(client, key)
+    assert ctx["contribution"]["repo"] == "github.com/acme/main"
+    assert ctx["contribution"]["method"] == "own"
+    assert [row["repo"] for row in ctx["contributions"]] == [
+        "github.com/acme/app", "github.com/acme/zeta",
+    ]
+    fork = ctx["contributions"][0]
+    assert fork["method"] == "fork"
+    assert fork["target_repo"] == "github.com/upstream/project"
+    assert fork["target_branch"] == "trunk"
+
+
+def test_get_context_says_a_second_repositorys_target_is_unreadable(client, auth):
+    """The fork's row in `contributions` says unreadable after the watcher reports it."""
+    key = _mcp_key(client, auth)
+    r = client.patch("/api/projects/core", json={"repos": [
+        "github.com/acme/main", "github.com/acme/app",
+    ]}, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/app",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    r = client.post("/api/projects/core/contributions/target-report", json={
+        "repo": "github.com/acme/app",
+        "target_repo": "github.com/upstream/project",
+        "readable": False,
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    ctx = _ctx(client, key)
+    assert ctx["contributions"][0]["repo"] == "github.com/acme/app"
+    assert ctx["contributions"][0]["target_state"] == "unreadable"
+    assert ctx["contribution"]["method"] == "own"
+
+
+def test_get_context_contributions_is_empty_when_nothing_is_stored(client, auth):
+    """No stored setting: `contributions` is [], not a missing field."""
+    ctx = _ctx(client, _mcp_key(client, auth))
+    assert ctx["contributions"] == []
+    assert ctx["contribution"]["method"] == "own"
+
+
+def test_get_context_keeps_own_when_the_project_records_no_repository(client, auth, monkeypatch):
+    """No recorded repository: `contribution` is own with repo null, and `contributions`
+    still names the stored setting. Substituting that one row back into `contribution`
+    hides the distinction the bounce removed. The stored list is read once.
+    """
+    import app.mcp_server as mcp
+
+    calls = {"n": 0}
+    real = mcp.contributions_svc.list_for_project
+
+    def _counted(db, project_id):
+        calls["n"] += 1
+        return real(db, project_id)
+
+    monkeypatch.setattr(mcp.contributions_svc, "list_for_project", _counted)
+    key = _mcp_key(client, auth)
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": "github.com/acme/app",
+        "method": "fork",
+        "target_repo": "github.com/upstream/project",
+        "target_branch": "trunk",
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+
+    ctx = _ctx(client, key)
+    assert ctx["contribution"]["repo"] is None
+    assert ctx["contribution"]["method"] == "own"
+    assert ctx["contribution"]["target_state"] == "unknown"
+    assert ctx["contributions"][0]["repo"] == "github.com/acme/app"
+    assert ctx["contributions"][0]["method"] == "fork"
+    assert ctx["contributions"][0]["target_branch"] == "trunk"
+    assert calls["n"] == 1
+
+
+def test_get_context_survives_a_repo_url_that_does_not_parse(client, auth):
+    """An older repo_url of "app" must not take get_context down.
+
+    Sabotage: remove the Validation catch in for_agent -> the call returns only
+    the error and project_id never comes back.
+    """
+    from app.db import SessionLocal
+    from app.models import Project
+
+    key = _mcp_key(client, auth)
+    db = SessionLocal()
+    try:
+        project = db.get(Project, "core")
+        project.repo_url = "app"
+        db.commit()
+    finally:
+        db.close()
+
+    ctx = _ctx(client, key)
+    assert ctx["project_id"] == "core"
+    assert "gitops" in ctx
+    g = ctx["gitops"]
+    for f in FIELDS:
+        assert f in g
+    assert ctx["contribution"]["method"] == "own"
+    assert ctx["contribution"]["repo"] is None
+    assert ctx["contribution"]["target_state"] == "unknown"
+
+
 # ---- org GET is resolve_org; roster includes unreadable ----------------------------------
 
 

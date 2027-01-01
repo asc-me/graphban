@@ -135,19 +135,24 @@ def test_a_week_of_attempts_rolls_to_one_row_per_cell_and_rerolling_is_idempoten
     for i in range(3):
         _attempt(client, key, db, planner, f"a{i}", outcome="signed_off" if i < 2 else "bounced")
 
-    assert hsvc.roll(db, proj) == 1
+    assert hsvc.roll(db, proj) == 2
     db.commit()
-    rows = db.scalars(select(HarnessRollup)).all()
-    assert len(rows) == 1
-    assert (rows[0].finished, rows[0].signed_off, rows[0].bounced) == (3, 2, 1)
-    assert rows[0].median_seconds is not None
+    rows = {r.capability: r for r in db.scalars(select(HarnessRollup)).all()}
+    assert set(rows) == {"other", "E1"}
+    assert (rows["other"].finished, rows["other"].signed_off, rows["other"].bounced) == (3, 2, 1)
+    # E1 scores protocol, not the ticket: the bounce still reached a verdict.
+    assert (rows["E1"].finished, rows["E1"].signed_off, rows["E1"].bounced) == (3, 2, 1)
+    assert rows["E1"].protocol_passed == 3
+    assert rows["other"].median_seconds is not None
 
-    assert hsvc.roll(db, proj) == 1
+    assert hsvc.roll(db, proj) == 2
     db.commit()
     db.expire_all()
-    again = db.scalars(select(HarnessRollup)).all()
-    assert len(again) == 1
-    assert (again[0].finished, again[0].signed_off, again[0].bounced) == (3, 2, 1)
+    again = {r.capability: r for r in db.scalars(select(HarnessRollup)).all()}
+    assert set(again) == {"other", "E1"}
+    assert (again["other"].finished, again["other"].signed_off, again["other"].bounced) == (3, 2, 1)
+    assert (again["E1"].finished, again["E1"].signed_off, again["E1"].bounced) == (3, 2, 1)
+    assert again["E1"].protocol_passed == 3
 
 
 def test_two_cells_in_one_week_roll_to_two_rows(client, key, db, proj):
@@ -159,7 +164,7 @@ def test_two_cells_in_one_week_roll_to_two_rows(client, key, db, proj):
     hsvc.roll(db, proj)
     db.commit()
     caps = sorted(r.capability for r in db.scalars(select(HarnessRollup)).all())
-    assert caps == ["B5", "other"]
+    assert caps == ["B5", "E1", "other"]
 
 
 def test_a_thin_week_is_written_and_an_empty_week_is_absent(client, key, db, proj):
@@ -174,7 +179,7 @@ def test_a_thin_week_is_written_and_an_empty_week_is_absent(client, key, db, pro
     hsvc.roll(db, proj)
     db.commit()
 
-    weeks = sorted(r.week for r in db.scalars(select(HarnessRollup)).all())
+    weeks = sorted({r.week for r in db.scalars(select(HarnessRollup)).all()})
     assert len(weeks) == 2, weeks
     assert hsvc.week_of(old) in weeks
     # The week between them had no attempts and is simply not there — the chart draws that
@@ -190,10 +195,12 @@ def test_tokens_are_summed_with_the_count_that_reported_them(client, key, db, pr
     _attempt(client, key, db, planner, "silent")
     hsvc.roll(db, proj)
     db.commit()
-    row = db.scalars(select(HarnessRollup)).all()[0]
-    assert (row.tokens_in, row.tokens_out) == (1000, 100)
-    assert row.tokens_reported == 1 and row.finished == 2
-    assert row.signed_off_reported == 1
+    rows = db.scalars(select(HarnessRollup)).all()
+    assert {r.capability for r in rows} == {"other", "E1"}
+    for row in rows:
+        assert (row.tokens_in, row.tokens_out) == (1000, 100)
+        assert row.tokens_reported == 1 and row.finished == 2
+        assert row.signed_off_reported == 1
 
 
 def test_a_read_rolls_the_weeks_whose_rows_have_moved(client, key, db, proj, auth):
@@ -297,14 +304,15 @@ def test_a_rate_below_the_floor_is_served_as_below_floor(client, key, db, proj, 
     for i in range(4):
         _attempt(client, key, db, planner, f"thin{i}")
     report = _report(client, auth, proj)
-    cell = _cell(report, vendor="gbagent")
+    cell = _cell(report, vendor="gbagent", capability="other")
     assert cell["finished"] == 4 and cell["below_floor"] is True
-    assert report["below_floor_count"] == 1
+    # `other` and family E (E1 on every finished attempt) are both thin.
+    assert report["below_floor_count"] == 2
     assert report["floor"] == hsvc.FLOOR
 
     _attempt(client, key, db, planner, "fifth")
     after = _report(client, auth, proj)
-    assert _cell(after, vendor="gbagent")["below_floor"] is False
+    assert _cell(after, vendor="gbagent", capability="other")["below_floor"] is False
     assert after["below_floor_count"] == 0
 
 
@@ -320,6 +328,8 @@ def test_pooling_two_cells_would_cross_the_floor_and_neither_cell_does(
     report = _report(client, auth, proj)
     assert _cell(report, capability="other")["below_floor"] is True
     assert _cell(report, capability="B")["below_floor"] is True
+    # E1 rides on every finished attempt, so family E has all eight and is over the floor.
+    assert _cell(report, capability="E")["below_floor"] is False
     assert report["below_floor_count"] == 2
 
 
@@ -331,7 +341,7 @@ def test_a_lopsided_cell_carries_the_skew_badge_and_keeps_its_denominator(
         _attempt(client, key, db, planner, f"pref{i}", sampled="first_choice")
     _attempt(client, key, db, planner, "odd", sampled="explicit", outcome="bounced")
 
-    cell = _cell(_report(client, auth, proj), vendor="gbagent")
+    cell = _cell(_report(client, auth, proj), vendor="gbagent", capability="other")
     assert cell["sampling"] == {"first_choice": 9, "fallback": 0, "explicit": 1,
                                 "unknown": 0, "probe": 0}
     assert cell["skew"] == {"reason": "first_choice", "share": 0.9}
@@ -345,7 +355,7 @@ def test_an_evenly_sampled_cell_carries_no_badge(client, key, db, proj, auth):
     for i in range(3):
         _attempt(client, key, db, planner, f"fc{i}", sampled="first_choice")
         _attempt(client, key, db, planner, f"fb{i}", sampled="fallback")
-    assert _cell(_report(client, auth, proj), vendor="gbagent")["skew"] is None
+    assert _cell(_report(client, auth, proj), vendor="gbagent", capability="other")["skew"] is None
 
 
 def test_the_cost_proxy_is_suppressed_when_most_attempts_reported_nothing(
@@ -355,7 +365,7 @@ def test_the_cost_proxy_is_suppressed_when_most_attempts_reported_nothing(
     _attempt(client, key, db, planner, "loud", tokens=(1000, 100))
     for i in range(3):
         _attempt(client, key, db, planner, f"quiet{i}")
-    cost = _cell(_report(client, auth, proj), vendor="gbagent")["cost"]
+    cost = _cell(_report(client, auth, proj), vendor="gbagent", capability="other")["cost"]
     assert cost["comparable"] is False
     assert "1 of 4 attempts reported tokens" in cost["reason"]
 
@@ -364,7 +374,7 @@ def test_the_cost_proxy_is_suppressed_when_most_attempts_reported_nothing(
     for i in range(4):
         _attempt(client, key, db, planner2, f"full{i}", vendor="anthropic", model="sonnet",
                  tokens=(1000, 0))
-    cost2 = _cell(_report(client, auth, proj), vendor="anthropic")["cost"]
+    cost2 = _cell(_report(client, auth, proj), vendor="anthropic", capability="other")["cost"]
     assert cost2["comparable"] is True and cost2["tokens_per_signed_off"] == 1000.0
 
 
@@ -382,7 +392,7 @@ def test_the_cost_proxy_divides_by_the_signed_off_attempts_that_reported(
              tokens=(1000, 0), outcome="bounced")
     _attempt(client, key, db, planner, "free-win", vendor="cursor", model="composer")
 
-    cost = _cell(_report(client, auth, proj), vendor="cursor")["cost"]
+    cost = _cell(_report(client, auth, proj), vendor="cursor", capability="other")["cost"]
     assert cost["comparable"] is True
     assert cost["reported"] == 4 and cost["finished"] == 5
     assert cost["tokens_per_signed_off"] == round(4000 / 3, 1)
@@ -401,17 +411,17 @@ def test_two_binary_versions_are_two_cells_and_current_wins_by_default(
     _attempt(client, key, db, planner, "new", version="0.100.0")
 
     default = _report(client, auth, proj)
-    versions = sorted(c["key"]["binary_version"] for c in default["cells"])
+    versions = sorted({c["key"]["binary_version"] for c in default["cells"]})
     assert versions == ["0.100.0", "0.23.0"]
-    current = next(c for c in default["cells"] if c["key"]["binary_version"] == "0.100.0")
-    previous = next(c for c in default["cells"] if c["key"]["binary_version"] == "0.23.0")
+    current = _cell(default, binary_version="0.100.0", capability="other")
+    previous = _cell(default, binary_version="0.23.0", capability="other")
     assert current["is_current_version"] is True
     assert previous["is_current_version"] is False
     assert current["versions_seen"] == ["0.23.0", "0.100.0"]
 
     every = _report(client, auth, proj, versions="all")
-    assert sorted(c["key"]["binary_version"] for c in every["cells"]) == ["0.100.0", "0.23.0"]
-    assert [c["is_current_version"] for c in every["cells"] if c["key"]["binary_version"] == "0.23.0"] == [False]
+    assert sorted({c["key"]["binary_version"] for c in every["cells"]}) == ["0.100.0", "0.23.0"]
+    assert _cell(every, binary_version="0.23.0", capability="other")["is_current_version"] is False
 
 
 def test_the_series_carries_a_floor_verdict_per_week(client, key, db, proj, auth):
@@ -421,7 +431,7 @@ def test_the_series_carries_a_floor_verdict_per_week(client, key, db, proj, auth
     _attempt(client, key, db, planner, "back-then", when=old)
     for i in range(5):
         _attempt(client, key, db, planner, f"lately{i}")
-    series = _cell(_report(client, auth, proj), vendor="gbagent")["series"]
+    series = _cell(_report(client, auth, proj), vendor="gbagent", capability="other")["series"]
     assert len(series) == 2
     assert series[0]["below_floor"] is True and series[0]["finished"] == 1
     assert series[-1]["below_floor"] is False and series[-1]["finished"] == 5
@@ -433,8 +443,9 @@ def test_the_window_cuts_the_series_and_the_totals(client, key, db, proj, auth):
     _attempt(client, key, db, planner, "ancient",
              when=datetime.now(timezone.utc) - timedelta(days=200))
     _attempt(client, key, db, planner, "recent")
-    assert _cell(_report(client, auth, proj), vendor="gbagent")["finished"] == 1
-    assert _cell(_report(client, auth, proj, window_days=365), vendor="gbagent")["finished"] == 2
+    assert _cell(_report(client, auth, proj), vendor="gbagent", capability="other")["finished"] == 1
+    assert _cell(_report(client, auth, proj, window_days=365), vendor="gbagent",
+                 capability="other")["finished"] == 2
 
 
 def test_the_read_is_project_scoped_and_refuses_a_stranger(client, auth, key, db, proj):
