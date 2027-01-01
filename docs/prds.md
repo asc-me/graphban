@@ -54,6 +54,26 @@ is the editor below. Read shows the rendered text in one column.
   draft of the next version. Version N is the approved one." with a link to that
   version's text (from the versions the page loads) and a way back.
 
+### Read layout
+
+At 1100 px and wider: the outline (about 220 px) and the text (at most about 75 characters a
+line); a facts column (about 300 px) is a later ticket and is left out until it has
+something. Until then Read shows the facts and the specs (`PrdFacts`: the status line, the
+baseline and live hashes, the design set, and the specs the PRD changes, relies on and
+mentions) under the text at every width, so the text starts near the top of the page. Edit
+keeps them above the text. A closed PRD and a person who cannot write have only Read, so
+Read never drops them. The title wraps and is never cut.
+
+- **Outline** (`PrdOutline.tsx`): every `##` heading in order, staying in view while the
+  text scrolls. The heading being read has `aria-current`. Choosing one scrolls to it,
+  moves focus there and puts it in the address (reduced motion: it jumps). A `##` inside a
+  code block is not a heading. A section with open work shows how many, from the coverage
+  call. Below 768 px the outline is a menu at the top that closes after a choice.
+- **Anchors:** two headings with the same words: the first keeps `sectionAnchor`'s id, the
+  second and later get `-2`, `-3` (`uniqueAnchors` in `lib/markdown.tsx`).
+- **Comments:** an HTML comment in the body is not shown, except inside code (a fence or an
+  inline code span), where it is part of the text.
+
 ## PRD editor (`/prds/:id`, Edit)
 
 - **Scroll together** (`useScrollTogether.ts`): with the Preview tab open, scrolling the

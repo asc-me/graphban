@@ -155,13 +155,23 @@ function ExistingPrd({ id }: { id: string }) {
     <div className="flex h-full min-h-0 flex-col max-md:overflow-y-auto" data-testid="prd-view" data-view={view}>
       <ReaderHeader kind="PRD">
         <span className="font-mono text-small text-faint">{prd.id}</span>
-        <input
-          value={title}
-          readOnly={closed || view === "read"}
-          onChange={(e) => setTitle(e.target.value)}
-          aria-label="PRD title"
-          className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none max-md:order-last max-md:basis-full"
-        />
+        {view === "read" || closed ? (
+          // Read wraps the title and never cuts it (GRPH-3682); the field is for Edit.
+          <h1
+            aria-label="PRD title"
+            data-testid="prd-title"
+            className="min-w-0 flex-1 text-[15px] font-semibold [overflow-wrap:anywhere] max-md:order-last max-md:basis-full"
+          >
+            {title}
+          </h1>
+        ) : (
+          <input
+            value={title}
+            onChange={(e) => setTitle(e.target.value)}
+            aria-label="PRD title"
+            className="min-w-0 flex-1 bg-transparent text-[15px] font-semibold outline-none max-md:order-last max-md:basis-full"
+          />
+        )}
         {canWrite ? (
           <StatusMenu status={prd.status} onChange={setStatus} complete={!!grill?.complete} />
         ) : (
@@ -205,7 +215,12 @@ function ExistingPrd({ id }: { id: string }) {
           </Button>
         )}
       </ReaderHeader>
-      <PrdBands prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh} />
+      {/* Edit has the facts above the text; Read shows them under it (`PrdReadView`). The
+          approved version's text is not `PrdReadView`, so it keeps them above. */}
+      <PrdBands
+        prd={prd} body={body} saveErr={saveErr} broken={broken} refresh={refresh}
+        factsAboveText={view === "edit" || (readingApproved && !!approvedText)}
+      />
       {serverMoved && dirty && (
         <p className="mx-5 mt-2 text-small text-st-blocked" data-testid="prd-server-changed">
           This PRD changed on the server. Your unsaved text is kept; saving replaces the server's text with yours.
