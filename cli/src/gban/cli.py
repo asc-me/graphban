@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from gban import output as output_mod
-from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
+from gban import adopt as adopt_mod, clean as clean_mod, clean_worktrees, codemap, codemap_service, config, contribution as contribution_mod, doctor as doctor_mod, flow as flow_mod, gitignore as gitignore_mod, harness as harness_mod, machine as machine_mod, mcp as mcp_mod, playbooks, prd as prd_mod, rules as rules_mod, scan as scan_mod, server as server_mod, setup as setup_mod, stackmap, swamp as swamp_mod
 from gban import output as out_mod
 from gban.client import (EXIT_NO_SESSION, EXIT_NO_SUPERVISOR, EXIT_REFUSED, EXIT_UNREACHABLE,
                        Client, NoSession,
@@ -159,6 +159,39 @@ def _parser() -> argparse.ArgumentParser:
               "always included. A working key that lacks a name given here is replaced, "
               "because tiers are fixed at mint. "
               f"Valid: {', '.join(setup_mod.KNOWN_TIERS)}"))
+
+    contribution_cmd = sub.add_parser(
+        "contribution", help="where this checkout's finished work goes",
+        description=("Show or change this repository's contribution method: `own` keeps work "
+                     "here, `fork` sends it to a target repository by PR, `follow` tracks the "
+                     "target without sending, and `shared` integrates into the repository "
+                     "itself. The setting is stored per project and repository; changing it "
+                     "is signed in as a person."))
+    contribution_do = contribution_cmd.add_subparsers(dest="act", required=True)
+    contribution_show = contribution_do.add_parser(
+        "show", help="print the setting and how far apart the fork and target are")
+    contribution_show.add_argument(
+        "--repo", default=None, metavar="ADDRESS",
+        help="repository address (default: this checkout's origin)")
+    contribution_set = contribution_do.add_parser(
+        "set", help="change the contribution method, signed in as a person")
+    contribution_set.add_argument("method", choices=contribution_mod.METHODS,
+                                  help="own, fork, follow or shared")
+    contribution_set.add_argument(
+        "--target", default=None, metavar="REPO",
+        help="target repository (required for fork and follow), e.g. owner/name or a URL")
+    contribution_set.add_argument(
+        "--branch", default=None, metavar="BRANCH",
+        help="target branch the work goes to")
+    contribution_set.add_argument(
+        "--auto-merge", action="store_true",
+        help="let clean updates merge by themselves once tests pass")
+    contribution_set.add_argument(
+        "--never-sent", action="append", default=None, metavar="PATH",
+        help="a path pattern never sent to the target (repeatable)")
+    contribution_set.add_argument(
+        "--repo", default=None, metavar="ADDRESS",
+        help="repository address (default: this checkout's origin)")
 
     adopt_cmd = sub.add_parser(
         "adopt", help="move this repo onto Graphban, with a manifest of everything it changes",
@@ -1009,6 +1042,14 @@ def cmd_setup(args) -> int:
                                       install=not args.no_install,
                                       permissions=not args.no_permissions,
                                       tiers=list(args.tier or []))
+    # Ask GitHub about the contribution target before reporting, so the setup report carries
+    # its line. Without a terminal this stores nothing and only prints the command.
+    contrib = setup_mod.contribution_step(
+        client, project, Path.cwd(), url=url,
+        interactive=False if args.as_json else None)
+    lines += contrib
+    if any(l["status"] == doctor_mod.FAIL for l in contrib):
+        code = 1
     # The bridge before the report, so the report carries its token (GRPH-2125).
     bridge = setup_mod.harness_step(url, install=not args.no_install)
     lines += bridge
@@ -1034,6 +1075,45 @@ def cmd_setup(args) -> int:
     _out({"lines": lines, "ok": code == 0, "project": project, **made},
          human, args.as_json)
     return code
+
+
+def cmd_contribution(args) -> int:
+    """`gban contribution show` / `set` (GRPH-3558, P170)."""
+    act = f"contribution {args.act}"
+    url = _server(args)
+    client = authenticated(url, act=act)
+    project, source = _reading_project(args, client)
+    if not project:
+        return _refuse(
+            args, f"`{PROG} {act}` needs a project. Pass --project or set "
+                  f"${config.PROJECT_ENV}.",
+            "name a default project once by passing --project to `gban login`",
+            result=f"{PROG} {act} did not run.")
+    here = Path.cwd()
+    try:
+        repo = contribution_mod.repo_address(here, args.repo)
+    except ValueError as exc:
+        return _refuse(
+            args, str(exc),
+            "run this inside a git checkout with a github.com origin, or pass "
+            "--repo host/owner/name",
+            result=f"{PROG} {act} did not run.")
+    if args.act == "show":
+        payload, human = contribution_mod.show(client, project, repo, cwd=here)
+        _out(payload, human, args.as_json)
+        return 0
+    try:
+        saved, human = contribution_mod.set_setting(
+            client, project, repo, method=args.method, target_repo=args.target,
+            target_branch=args.branch, auto_merge=args.auto_merge,
+            never_sent_paths=args.never_sent)
+    except ValueError as exc:
+        return _refuse(
+            args, str(exc),
+            f"run `{PROG} contribution set --help` to see the method and target flags",
+            result=f"{PROG} {act} did not run.")
+    _out(saved, human, args.as_json)
+    return 0
 
 
 def _checks_output(result: str, lines: list[dict]) -> "output_mod.Output":
@@ -3423,7 +3503,7 @@ def cmd_update(args) -> int:
 
 
 COMMANDS = {"update": cmd_update, "login": cmd_login, "logout": cmd_logout, "whoami": cmd_whoami,
-            "doctor": cmd_doctor, "setup": cmd_setup, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
+            "doctor": cmd_doctor, "setup": cmd_setup, "contribution": cmd_contribution, "adopt": cmd_adopt, "fleet": cmd_fleet, "mcp": mcp_mod.cmd_mcp, "seats": cmd_seats,
             "flow": cmd_flow, "agents": cmd_agents, "keys": cmd_keys, "swamp": cmd_swamp, "stack": cmd_stack, "code": cmd_code, "scan": cmd_scan,
             "clean": cmd_clean, "rules": cmd_rules, "prd": cmd_prd, "harness": cmd_harness,
             "server": cmd_server}
