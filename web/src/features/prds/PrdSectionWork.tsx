@@ -36,7 +36,7 @@ export function SectionChip({ section, active, onOpen }: { section: PrdCoverageS
       aria-expanded={active}
       data-testid="prd-section-chip"
       data-section={section.section}
-      className="rounded-md border border-line-2 bg-surface-2 px-2 py-0.5 font-mono text-[10.5px] text-muted hover:text-fg"
+      className="rounded-md border border-control bg-surface-2 px-2 py-0.5 font-mono text-[10.5px] text-muted hover:text-fg"
     >
       {chipText(section)}
     </button>
