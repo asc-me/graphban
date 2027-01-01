@@ -235,7 +235,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       )}
 
       <section className="py-4" data-testid="enforced-key">
-        <h2 className="mb-2 text-[14px] font-medium">What is enforced</h2>
+        <h2 className="mb-2 text-lead font-medium">What is enforced</h2>
         <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-1 text-small">
           <dt><Tag level="enforce" /></dt><dd>A rule check at enforce: a sign-off that breaks it is refused.</dd>
           <dt><Tag level="observe" /></dt><dd>A rule check at observe: breaking it is recorded, but nothing is refused.</dd>
