@@ -27,7 +27,10 @@ from app.services.harness import CAPABILITY_LEAVES, FAMILIES, AttemptRefused
 OUTCOMES = ("never_registered", "no_branch", "check_red", "check_green", "timed_out",
             "harness_error", "bounce", "sign_off", "vendor_refused")
 PLUMBING = ("never_registered", "harness_error", "vendor_refused")
-MAX_TASKS = 200
+#: Live limit for `open_run` and `adopt_tasks`. The request block below used to rebind
+#: this name to 500, so a change here never took effect; that limit is now
+#: `MAX_REQUEST_TASKS`. 500 is the value those two functions have actually enforced.
+MAX_TASKS = 500
 #: The column widths in `bench_runs` / `bench_baselines`: a longer value is refused by name
 #: rather than reaching Postgres as a truncation error.
 FIELD_MAX = {"vendor": 32, "model": 64, "binary_version": 32, "suite_id": 64,
@@ -264,22 +267,30 @@ def _is_green(o: dict) -> bool:
 
 
 def _rollups(outcomes: list[dict]) -> dict:
-    """Per capability: scored `n`, `green`, and the plumbing excluded. Server-computed.
+    """Per capability: `n` scored tasks, `runs` scored runs, `green` passing runs, `mixed` tasks
+    whose scored runs disagree, and the plumbing runs `excluded`. Server-computed.
 
-    A task that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
+    A task may carry several runs (`--repeats`), each its own entry. The sample floor counts
+    `n` tasks, not runs; a task with no scored run is not in `n`. A rollup stored before
+    repeats has no `runs` and reads as one run per task.
+
+    A run that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
     leaf it claims but has no verdict for, or whose verdict is `excluded`, leaves that leaf's
-    n with the reason. A task that posted none (an older client) is scored on its check.
+    n with the reason. A run that posted none (an older client) is scored on its check.
     """
     out: dict[str, dict] = {}
+    seen: dict[str, dict[str, list[bool]]] = {}
     for o in outcomes:
         leaves = o.get("leaves")
         for cap in o["capabilities"] or ["uncategorised"]:
             cell = out.setdefault(cap, {"n": 0, "green": 0, "excluded": 0})
+            hits = seen.setdefault(cap, {})
             if o["outcome"] in PLUMBING:
                 cell["excluded"] += 1
             elif leaves is None:
-                cell["n"] += 1
+                cell["runs"] = cell.get("runs", 0) + 1
                 cell["green"] += _is_green(o)
+                hits.setdefault(o["task_id"], []).append(bool(_is_green(o)))
             else:
                 v = leaves.get(cap)
                 if v is None or v["verdict"] == "excluded":
@@ -288,9 +299,23 @@ def _rollups(outcomes: list[dict]) -> dict:
                     cell.setdefault("excluded_reasons", []).append(
                         {"task_id": o["task_id"], "reason": reason})
                 else:
-                    cell["n"] += 1
+                    cell["runs"] = cell.get("runs", 0) + 1
                     cell["green"] += v["verdict"] == "pass"
+                    hits.setdefault(o["task_id"], []).append(v["verdict"] == "pass")
+    for cap, cell in out.items():
+        per_task = seen.get(cap, {})
+        cell["n"] = len(per_task)
+        runs = cell.pop("runs", 0)
+        if runs != cell["n"]:
+            # Repeats: one run per task is the shape every older record has, and it is left bare.
+            cell["runs"] = runs
+            cell["mixed"] = sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
     return out
+
+
+def cell_runs(roll: dict) -> int:
+    """Scored runs of a rollup cell; a cell stored before repeats is one run per task."""
+    return int(roll["runs"]) if "runs" in roll else int(roll.get("n", 0))
 
 
 def _leaves(task_id: str, raw) -> dict | None:
@@ -391,8 +416,13 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         for name, v in (("tokens", tokens), ("wall_seconds", wall)):
             if v is not None and (isinstance(v, bool) or not isinstance(v, (int, float)) or v < 0):
                 raise AttemptRefused(f"{name} must be a non-negative number or null", status=422)
+        run_no = o.get("run", 1)
+        if isinstance(run_no, bool) or not isinstance(run_no, int) or run_no < 1:
+            raise AttemptRefused(f"run for {o['task_id']} must be a positive integer", status=422)
         entry = {"task_id": o["task_id"], "outcome": o["outcome"], "capabilities": caps,
                  "tokens": tokens, "wall_seconds": wall}
+        if run_no > 1 or o.get("run") is not None:
+            entry["run"] = run_no
         leaves = _leaves(o["task_id"], o.get("leaves"))
         if leaves is not None:
             entry["leaves"] = leaves
@@ -412,22 +442,41 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
     if not isinstance(quick, bool):
         raise AttemptRefused("quick must be true or false", status=422)
     run_id = body.get("run_id")
+    raw_ids = body.get("run_ids")
+    run_ids: list[str] = []
+    if raw_ids is not None:
+        if (not isinstance(raw_ids, list) or not raw_ids
+                or not all(isinstance(i, str) and i for i in raw_ids)):
+            raise AttemptRefused("run_ids must be a non-empty list of ids", status=422)
+        run_ids = list(dict.fromkeys(raw_ids))
     if run_id is not None:
-        run = db.get(BenchRun, run_id)
+        if not isinstance(run_id, str) or not run_id:
+            raise AttemptRefused("run_id must be a non-empty string", status=422)
+        if run_id not in run_ids:
+            run_ids.insert(0, run_id)
+    elif run_ids:
+        run_id = run_ids[0]
+    runs = []
+    for rid in run_ids:
+        run = db.get(BenchRun, rid)
         if run is None or run.source_project_id != project_id:
             raise AttemptRefused("run not found", status=404)
-    if run_id is not None:
+        runs.append(run)
+    scratch_keys = []
+    if runs:
         from app.models import ApiKey
-        scratch_keys = list(db.scalars(select(ApiKey).where(
-            ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
         from app.security.apikey import mark_revoked
 
-        for k in scratch_keys:
-            # The run posted its baseline; no person pressed Revoke (GRPH-2780).
-            mark_revoked(k, "bench_ending")
-        # A run posts once. Completeness is the baseline row later posts join, not
-        # this post's outcome count (GRPH-2656).
-        _archive_scratch(db, run)
+        for run in runs:
+            keys = list(db.scalars(select(ApiKey).where(
+                ApiKey.project_id == run.project_id, ApiKey.revoked.is_(False))).all())
+            for k in keys:
+                # The run posted its baseline; no person pressed Revoke (GRPH-2780).
+                mark_revoked(k, "bench_ending")
+            scratch_keys.extend(keys)
+            # A run posts once. Completeness is the baseline row later posts join, not
+            # this post's outcome count (GRPH-2656).
+            _archive_scratch(db, run)
     if planned is not None:
         # A row accumulates: outcomes posted for the same pair, suite and quick flag join the
         # unfinished one, a repeated task replacing its earlier outcome. Rollups are recomputed.
@@ -453,7 +502,7 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             open_row.adapter = adapter
             open_row.gbfleet_version = gbfleet_version or open_row.gbfleet_version
             db.flush()
-            if run_id is not None:
+            if runs:
                 # GRPH-2632 (P134 owner decision 7): the revoked scratch credentials take
                 # their outstanding GitHub tokens with them. After the flush, so the
                 # revocation's commit publishes the whole post, not the revocation alone.
@@ -472,7 +521,7 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
         wall_seconds=float(sum(walls)) if walls else None, **ident)
     db.add(row)
     db.flush()
-    if run_id is not None:
+    if runs:
         # GRPH-2632: as on the join path above — the post and the token revocation commit
         # together, so a failed post never leaves a revoked key behind.
         from app.services import drains as drains_svc
@@ -535,7 +584,8 @@ def attach_baselines(db: Session, project_id: str, cells: list[dict], *,
             latest.setdefault((canonical_vendor(r.vendor), r.model, r.binary_version, cap), {
                 "suite_id": r.suite_id, "suite_version": r.suite_version,
                 "binary_version": r.binary_version, "n": roll["n"], "green": roll["green"],
-                "rate": round(roll["green"] / roll["n"], 3) if roll["n"] else None,
+                **({"runs": cell_runs(roll), "mixed": roll.get("mixed", 0)} if "runs" in roll else {}),
+                "rate": round(roll["green"] / cell_runs(roll), 3) if cell_runs(roll) else None,
                 "below_floor": roll["n"] < FLOOR,
                 "excluded": roll.get("excluded", 0),
                 "excluded_reasons": (roll.get("excluded_reasons") or [])[:3]})
@@ -797,7 +847,9 @@ PAIR_STATES = ("pending", "running") + PAIR_SETTLED
 DEFAULT_LEASE_SECONDS = 300
 MAX_LEASE_SECONDS = 3600
 MAX_PAIRS = 200
-MAX_TASKS = 500
+#: Bench-request task-id lists. Named apart from `MAX_TASKS` so a run-limit edit is not
+#: overwritten at import (GRPH-3700 bounce).
+MAX_REQUEST_TASKS = 500
 TASK_SETTLED = ("done", "skipped")
 
 
@@ -1118,8 +1170,9 @@ def _pair(raw) -> dict:
     out["vendor"] = canonical_vendor(out["vendor"])
     ids = raw.get("tasks")
     if ids is not None:
-        if not isinstance(ids, list) or len(ids) > MAX_TASKS:
-            raise AttemptRefused(f"tasks must be a list of at most {MAX_TASKS} task ids", status=422)
+        if not isinstance(ids, list) or len(ids) > MAX_REQUEST_TASKS:
+            raise AttemptRefused(
+                f"tasks must be a list of at most {MAX_REQUEST_TASKS} task ids", status=422)
         out["task_ids"] = [str(i["task_id"] if isinstance(i, dict) else i) for i in ids]
     return out
 

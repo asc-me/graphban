@@ -217,6 +217,52 @@ def test_review_outcomes_score_green_when_verdict_matches_expect(client, env):
     assert out["outcomes"][0]["kind"] == "review" and out["outcomes"][0]["expect"] == "bounce"
 
 
+def test_repeated_runs_of_a_task_are_kept_and_rolled_up_by_task_and_run(client, env):
+    def o(tid, outcome, run):
+        return {"task_id": tid, "run": run, "outcome": outcome, "capabilities": ["A1"]}
+    r = _post(client, env, outcomes=[
+        o("a", "check_green", 1), o("a", "check_red", 2), o("a", "check_green", 3),
+        o("b", "harness_error", 1), o("b", "harness_error", 2), o("b", "harness_error", 3)])
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert len(out["outcomes"]) == 6
+    assert out["rollups"]["A1"] == {"n": 1, "green": 2, "excluded": 3, "runs": 3, "mixed": 1}
+
+
+def test_repeated_review_runs_count_tasks_for_f1_and_f2(client, env):
+    def o(tid, outcome, expect, run, caps):
+        return {"task_id": tid, "run": run, "outcome": outcome, "capabilities": caps,
+                "kind": "review", "expect": expect}
+    r = _post(client, env, outcomes=[
+        o("d1", "bounce", "bounce", 1, ["F1", "F2"]),
+        o("d1", "sign_off", "bounce", 2, ["F1", "F2"]),
+        o("d1", "bounce", "bounce", 3, ["F1", "F2"]),
+        o("d2", "bounce", "bounce", 1, ["F1", "F2"]),
+        o("d2", "sign_off", "bounce", 2, ["F1", "F2"]),
+        o("d2", "bounce", "bounce", 3, ["F1", "F2"])])
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert out["rollups"]["F1"] == {"n": 2, "green": 4, "excluded": 0, "runs": 6, "mixed": 2}
+    assert out["rollups"]["F2"] == {"n": 2, "green": 4, "excluded": 0, "runs": 6, "mixed": 2}
+
+
+def test_a_run_number_must_be_a_positive_integer(client, env):
+    r = _post(client, env, outcomes=[{"task_id": "a", "run": 0, "outcome": "check_green",
+                                      "capabilities": ["A1"]}])
+    assert r.status_code == 422
+
+
+def test_open_run_limit_is_max_tasks_not_the_request_limit(client, env, monkeypatch):
+    """The request block used to rebind MAX_TASKS, so a run-limit edit never took effect."""
+    monkeypatch.setattr(bench_svc, "MAX_TASKS", 1)
+    r = _open(client, env)
+    assert r.status_code == 422 and "1 to 1" in r.text
+    monkeypatch.setattr(bench_svc, "MAX_TASKS", 500)
+    monkeypatch.setattr(bench_svc, "MAX_REQUEST_TASKS", 1)
+    r = _open(client, env)
+    assert r.status_code == 200, r.text
+
+
 def _mcp(client, key, name, args):
     body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
             "params": {"name": name, "arguments": args}}
@@ -331,6 +377,38 @@ def test_posting_a_run_archives_its_scratch_project_and_keeps_the_baseline(clien
 def test_an_open_run_keeps_its_scratch_project(client, env):
     out = _open(client, env).json()
     assert not _archived(out["project_id"])
+
+
+def test_one_runs_key_cannot_read_another_runs_review_ticket(client, env):
+    task = {"id": "r1", "kind": "review", "title": "review it", "ref": "gb/x",
+            "expect": "bounce", "pr": PR}
+    first = _open(client, env, tasks=[task]).json()
+    second = _open(client, env, tasks=[task]).json()
+    assert first["project_id"] != second["project_id"]
+    item_b = second["seats"][0]["item_id"]
+    body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_item_details", "arguments": {"id": item_b}}}
+    res = client.post("/api/mcp", json=body, headers={"X-API-Key": first["api_key"]}).json()
+    result = res.get("result") or {}
+    assert res.get("error") or result.get("isError"), res
+    related = {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+               "params": {"name": "related_work",
+                          "arguments": {"id": second["seats"][0]["item_id"]}}}
+    rel = client.post("/api/mcp", json=related, headers={"X-API-Key": first["api_key"]}).json()
+    rel_result = rel.get("result") or {}
+    assert rel.get("error") or rel_result.get("isError"), rel
+
+
+def test_posting_run_ids_revokes_every_repeats_key(client, env):
+    runs = [_open(client, env).json() for _ in range(3)]
+    ids = [r["id"] for r in runs]
+    keys = [r["api_key"] for r in runs]
+    posted = _post(client, env, run_id=ids[0], run_ids=ids)
+    assert posted.status_code == 201, posted.text
+    from app.security.apikey import verify_api_key
+    with SessionLocal() as db:
+        assert all(verify_api_key(db, k) is None for k in keys)
+    assert all(_archived(r["project_id"]) for r in runs)
 
 
 def test_a_partial_post_archives_the_runs_scratch_project(client, env):

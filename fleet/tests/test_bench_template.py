@@ -29,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.0.0" and len(tpl.tasks) == 40
+    assert tpl.version == "2.1.0" and len(tpl.tasks) == 40
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -190,3 +190,12 @@ def test_old_tiny_build_tasks_are_gone_from_the_fixture(repo):
     assert not [t for t in tags if re.fullmatch(r"m\d-ref", t)]
     assert not (subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "root"],
                                capture_output=True, text=True, check=True).stdout.count("pkg/m"))
+
+
+def test_a_build_task_claims_only_capabilities_a_rule_scores():
+    from gbfleet.bench import run as run_mod
+
+    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1"}
+    bad = {t.id: sorted(set(t.capabilities) - scored) for t in _ALL_TASKS
+           if t.kind == "build" and set(t.capabilities) - scored}
+    assert not bad, f"no rule scores these claims: {bad}"
