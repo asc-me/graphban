@@ -10,6 +10,12 @@ unknown is treated as private. The GitHub check itself runs in the background lo
 an anonymous GET. The loop asks again at `REFRESH_AFTER`, an hour before `RECHECK_AFTER`
 expires the answer, so a still-public repository does not lose its links while the next
 pass is due.
+
+A check that could not tell is asked again after `RETRY_AFTER` (15 minutes), not the
+five-hour refresh wait — still well inside GitHub's 60 unauthenticated requests an hour.
+A failed check does not replace an earlier definite answer still inside `RECHECK_AFTER`:
+that answer keeps its own `checked_at`, so it still expires on schedule, while `failed_at`
+schedules the retry (GRPH-3719).
 """
 # area: core
 from __future__ import annotations
@@ -24,6 +30,7 @@ from app.models import Project, utcnow
 
 RECHECK_AFTER = timedelta(hours=6)
 REFRESH_AFTER = timedelta(hours=5)
+RETRY_AFTER = timedelta(minutes=15)
 
 
 def _fetch(repo_url: str) -> bool | None:
@@ -111,8 +118,16 @@ def _needs_check(project: Project, repo: str) -> bool:
     entry = _entry(project, repo)
     if not entry:
         return True
+    now = utcnow()
     checked = _parse_checked(entry.get("checked_at"))
-    return checked is None or utcnow() - checked >= REFRESH_AFTER
+    failed = _parse_checked(entry.get("failed_at"))
+    if failed is not None and (checked is None or failed >= checked):
+        return now - failed >= RETRY_AFTER
+    if checked is None:
+        return True
+    if entry.get("public") is None:
+        return now - checked >= RETRY_AFTER
+    return now - checked >= REFRESH_AFTER
 
 
 def refresh(db: Session, project: Project) -> dict[str, bool | None]:
@@ -123,7 +138,26 @@ def refresh(db: Session, project: Project) -> dict[str, bool | None]:
     for repo in owned_repos(project):
         answer = _fetch(repo)
         answers[repo] = answer
-        vis[repo] = {"public": answer, "checked_at": now.isoformat()}
+        if answer is None:
+            previous = vis.get(repo)
+            previous = previous if isinstance(previous, dict) else None
+            checked = _parse_checked(previous.get("checked_at")) if previous else None
+            keep = (
+                previous is not None
+                and isinstance(previous.get("public"), bool)
+                and checked is not None
+                and now - checked < RECHECK_AFTER
+            )
+            if keep:
+                vis[repo] = {**previous, "failed_at": now.isoformat()}
+            else:
+                vis[repo] = {
+                    "public": None,
+                    "checked_at": now.isoformat(),
+                    "failed_at": now.isoformat(),
+                }
+        else:
+            vis[repo] = {"public": answer, "checked_at": now.isoformat()}
     owned = set(owned_repos(project))
     project.repo_visibility = {repo: entry for repo, entry in vis.items() if repo in owned}
     _sync_primary(project)
