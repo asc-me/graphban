@@ -1195,6 +1195,7 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["slug", "commit", "sound", "not_checked"],
         },
+        "outputSchema": {"type": "object"},
     },
     {
         "name": "recommend_ruling",

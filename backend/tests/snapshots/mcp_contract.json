@@ -129,6 +129,7 @@
         "fidelity",
         "found_during",
         "idempotency_key",
+        "issue",
         "kind",
         "line_id",
         "options",
@@ -136,11 +137,17 @@
         "prd_section",
         "project_id",
         "question",
+        "question_kind",
+        "recommended",
+        "recommended_reason",
+        "recommended_text",
         "severity",
         "status",
+        "subject",
         "tags",
         "title",
-        "touchpoints"
+        "touchpoints",
+        "waiting_item_id"
       ],
       "required": [
         "title"
@@ -302,6 +309,12 @@
       ],
       "required": []
     },
+    "list_projects": {
+      "params": [
+        "include_archived"
+      ],
+      "required": []
+    },
     "mint_enrolment": {
       "params": [
         "agent_id",
@@ -366,15 +379,20 @@
     },
     "put_document": {
       "params": [
+        "accept",
+        "accepted_by",
+        "base",
         "body",
+        "commit",
         "item_id",
         "kind",
         "prd_id",
         "project_id",
-        "title"
+        "slug",
+        "title",
+        "unlink"
       ],
       "required": [
-        "body",
         "kind"
       ]
     },
@@ -417,6 +435,25 @@
         "path",
         "scanned_sha",
         "scanner_id"
+      ]
+    },
+    "record_spec_review": {
+      "params": [
+        "agent_id",
+        "commit",
+        "decisions",
+        "findings",
+        "not_checked",
+        "not_true",
+        "project_id",
+        "slug",
+        "sound"
+      ],
+      "required": [
+        "commit",
+        "not_checked",
+        "slug",
+        "sound"
       ]
     },
     "register_agent": {
@@ -489,7 +526,8 @@
         "agent_id",
         "count",
         "kind",
-        "project_id"
+        "project_id",
+        "wave"
       ],
       "required": [
         "count",
@@ -575,7 +613,8 @@
         "status",
         "tags",
         "title",
-        "touchpoints"
+        "touchpoints",
+        "withdraw"
       ],
       "required": [
         "id"
@@ -588,7 +627,8 @@
         "prd_id",
         "section",
         "status",
-        "title"
+        "title",
+        "withdraw"
       ],
       "required": [
         "prd_id"
