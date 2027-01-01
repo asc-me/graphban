@@ -190,10 +190,12 @@ def _flags(prd, items: list, deps: dict[str, list], prds_by_id: dict) -> list[di
 
 
 def repo_known_public(db: Session, project_id: str | None) -> bool:
-    """Whether the project's repository is KNOWN to be public. The box records no repository
-    visibility, so this is False: a public reply then carries no pull request link or number.
-    The one place to change when visibility is recorded; unknown must stay False."""
-    return False
+    """Whether the project's repository is KNOWN to be public: GitHub said so within the last
+    `repo_visibility.RECHECK_AFTER`. Never checked, a failed check and a stale answer all read
+    False; unknown must stay False. See services/repo_visibility."""
+    from app.services import repo_visibility
+
+    return repo_visibility.known_public(db, project_id)
 
 
 def _delivery(items: list, index, has_releases: bool, *, public: bool, show_prs: bool) -> dict:

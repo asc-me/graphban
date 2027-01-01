@@ -429,3 +429,69 @@ def test_shipped_depends_only_on_closing(client, auth, db):
     _merged(db, pid, _n[0] * 10 + 5, SHA_A)
     _release(db, "2026.12.2", [SHA_A])
     assert _card(_lanes(client, auth), pid)["lane"] != "shipped"
+
+
+# --- GRPH-3716: repository visibility recorded from GitHub's answer ---------------------------
+
+def _set_repo(db, answer_box, monkeypatch, *, repo="github.com/acme/app"):
+    from app.models import Project
+
+    p = db.get(Project, PROJ)
+    p.repo_url, p.repo_public, p.repo_public_checked_at = repo, None, None
+    db.commit()
+    monkeypatch.setattr("app.services.repo_visibility._fetch", lambda url: answer_box[0])
+
+
+def _public_prs(client, db, num):
+    pid = _prd(db, items=["backlog"])
+    _merged(db, pid, num, SHA_A)
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    return _card(r.json(), pid)["delivery"]["pull_requests"]
+
+
+def test_public_repository_lists_merged_prs_with_links(client, auth, db, monkeypatch):
+    _set_repo(db, [True], monkeypatch)
+    prs = _public_prs(client, db, _n[0] * 10 + 5)
+    assert prs and prs[0]["url"] == PR_URL
+
+
+@pytest.mark.parametrize("answer", [False, None])
+def test_private_unchecked_or_failed_repository_sends_no_prs(client, auth, db, monkeypatch, answer):
+    _set_repo(db, [answer], monkeypatch)  # False = private, None = the check failed
+    assert _public_prs(client, db, _n[0] * 10 + 5) == []
+
+
+def test_never_checked_repository_sends_no_prs(client, auth, db, monkeypatch):
+    from app.models import Project
+
+    _set_repo(db, [True], monkeypatch, repo=None)  # no repository: nothing to check
+    assert db.get(Project, PROJ).repo_public_checked_at is None
+    assert _public_prs(client, db, _n[0] * 10 + 5) == []
+
+
+def test_repository_turning_private_stops_links_after_next_check(client, auth, db, monkeypatch):
+    from app.models import Project
+    from app.services import repo_visibility
+
+    box = [True]
+    _set_repo(db, box, monkeypatch)
+    assert _public_prs(client, db, _n[0] * 10 + 5) != []
+    box[0] = False
+    # Inside the recheck window the recorded answer stands; once it passes, GitHub is asked again.
+    assert _public_prs(client, db, _n[0] * 10 + 5) != []
+    p = db.get(Project, PROJ)
+    p.repo_public_checked_at = utcnow() - repo_visibility.RECHECK_AFTER - timedelta(minutes=1)
+    db.commit()
+    assert _public_prs(client, db, _n[0] * 10 + 5) == []
+    assert db.get(Project, PROJ).repo_public is False
+
+
+def test_security_task_stays_off_public_list_until_released_when_repo_public(client, auth, db, monkeypatch):
+    _set_repo(db, [True], monkeypatch)
+    pid = _prd(db, items=["backlog"])
+    _merged(db, pid, _n[0] * 10 + 5, SHA_A, kind="fix", severity="security")
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert _card(r.json(), pid)["delivery"]["pull_requests"] == []
+    _release(db, "2026.12.4", [SHA_A])
+    r = client.get(f"/api/public/roadmap?token={TOKEN}&view=lanes")
+    assert len(_card(r.json(), pid)["delivery"]["pull_requests"]) == 1

@@ -194,6 +194,10 @@ class Project(Base):
     # normalize_repo_url). `gban setup` matches a checkout's git remote against it before it falls
     # back to the name match. NULL = never set — not "no repository".
     repo_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Whether GitHub reported `repo_url` public at `repo_public_checked_at` (GRPH-3716). NULL =
+    # never checked, or the check failed: unknown, and unknown is treated as private.
+    repo_public: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    repo_public_checked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Every repository this project owns, normalized, `repo_url` first (GRPH-2689). A checkout
     # whose remote is ANY of them resolves to this project. Written only through
     # services/projects.set_repos / set_repo_url, which keep `repo_url == repos[0]`. [] = never set.
