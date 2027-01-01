@@ -154,6 +154,24 @@ class World:
     worker: str
 
 
+def legacy_link(src, dst):
+    """Make the link the kind that existed before the action lists: the linked side opens
+    only fixes and edits what it opened (`back_fixes_only`, GRPH-3664)."""
+    from app.db import SessionLocal
+    from app.models import ProjectLink
+    from app.services import link_actions
+
+    db = SessionLocal()
+    try:
+        row = db.scalar(select(ProjectLink).where(
+            ProjectLink.from_project_id == src, ProjectLink.to_project_id == dst))
+        row.back_fixes_only = True
+        row.back_actions = list(link_actions.LEGACY_BACK_ACTIONS)
+        db.commit()
+    finally:
+        db.close()
+
+
 def world(client, auth, *, link=True, line=True, source="Reach Source", target="Reach Target"):
     src = _project(client, auth, source)
     dst = _project(client, auth, target)
@@ -164,6 +182,7 @@ def world(client, auth, *, link=True, line=True, source="Reach Source", target="
         _ok(client, planner_key, "create_project_link", {
             "to_project_id": dst, "agent_id": planner,
         })
+        legacy_link(src, dst)
     worker_key, worker_key_id = _key(client, auth, src)
     worker = _register(client, worker_key, "worker")
     return World(src, dst, line_id, planner_key, planner, worker_key, worker_key_id, worker)
@@ -967,7 +986,7 @@ def test_the_linked_project_files_only_a_fix_and_reads_nothing_else(client, auth
     })
     code, text = _err(client, key, "get_item_details", {"id": theirs["id"], "agent_id": agent})
     assert code == "unauthorized", text
-    assert "outside this key's project scope" in text
+    assert "read_tickets" in text and "is off" in text  # the stored list says so (GRPH-3665)
     code, text = _err(client, key, "update_item", {
         "id": theirs["id"], "agent_id": agent,
         "evidence": [{"kind": "note", "detail": "not ours"}],
@@ -976,7 +995,7 @@ def test_the_linked_project_files_only_a_fix_and_reads_nothing_else(client, auth
     for tool in ("search_items", "get_backlog"):
         code, text = _err(client, key, tool, {"project_id": w.source, "agent_id": agent})
         assert code == "unauthorized", text
-        assert REVERSE in text
+        assert "read_tickets" in text
     prd_id = _prd(client, auth, w.source)
     code, text = _err(client, key, "get_prd", {"prd_id": prd_id, "agent_id": agent})
     assert code == "unauthorized", text

@@ -246,49 +246,99 @@ def filed_kind(args: dict) -> str:
     return ""
 
 
-def _through_reverse(db: Session, back, home: str, target: str, tool: str,
-                     kind: str | None) -> str | None:
-    """What a link target→home lets a key on `home` do in `target` (GRPH-2806).
+#: The stored action a tool across a link needs (GRPH-3665). One table for both
+#: directions: the list on the side that gives the call its reach decides.
+TOOL_ACTION: dict[str, str] = {
+    "get_prd": "read_prds", "prd_coverage": "read_prds", "prd_acceptance": "read_prds",
+    "get_item_details": "read_tickets", "search_items": "read_tickets",
+    "get_backlog": "read_tickets", "related_work": "read_tickets",
+    "get_document": "read_specs", "search_docs": "read_specs",
+    "create_prd": "open_prds", "create_item": "open_tickets",
+    "update_prd": "edit_prds", "update_item": "edit_tickets",
+    "link_items": "wait_on_tickets",
+}
 
-    The linked side files a fix back (`file`), reads an item it filed
-    (`read_filed` — `_scoped_item` checks the item), and edits, withdraws or
-    notes that item (`edit` — `linked_item_write` checks the field). A draft PRD
-    files back the same way (GRPH-2914): `get_prd` is `read_filed` and `update_prd`
-    is `edit`, and `linked_prd_write` checks the row and the field. A removed
-    link refuses a filing and a read with the gone sentence. Anything else on a
-    live link is refused naming the rule.
+#: Reads that stay open with the action off, for what the caller's own project opened
+#: (the handler checks the row).
+_OWN_FILED_READS = frozenset({"get_item_details", "get_prd"})
+
+
+def link_side(db: Session, home: str, target: str):
+    """`(row, direction)` of the live link that gives `home` reach into `target`.
+
+    ``forward`` is a row home→target (its `forward_actions`), ``back`` a row
+    target→home (its `back_actions`). Forward wins when both are live. ``None``
+    when neither is live.
     """
     from app.services import project_links as project_links_svc
 
-    if not back.is_live:
-        if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
-            raise Refused(
-                403, project_links_svc.filing_block(db, target, home) or "",
-                rule_id=LINK_REACH_RULE,
-            )
-        return None
-    if tool == "create_item":
-        if (kind or "") != "fix":
-            raise Refused(
-                403,
-                f"a link from {target} to {home} lets {home} file only a fix on "
-                f"{target} (kind is {kind or 'empty'!r})",
-                rule_id=LINK_REACH_RULE,
-                hint=REVERSE_FIX_HINT,
-            )
-        return "file"
-    if tool == "create_prd":
-        return "file"
-    if tool in ("get_item_details", "get_prd"):
-        return "read_filed"
-    if tool in ("update_item", "update_prd"):
-        return "edit"
-    raise Refused(
+    fwd = project_links_svc.find(db, home, target)
+    if fwd is not None and fwd.is_live:
+        return fwd, "forward"
+    back = project_links_svc.find(db, target, home)
+    if back is not None and back.is_live:
+        return back, "back"
+    return None
+
+
+def side_actions(row, direction: str) -> frozenset[str]:
+    """The actions the stored list turns on for this side. A link that existed before
+    the lists keeps its fixes-only limit on the linked side."""
+    from app.services import link_actions
+
+    if direction == "forward":
+        return frozenset(row.forward_actions or [])
+    if row.back_fixes_only:
+        return frozenset(link_actions.LEGACY_BACK_ACTIONS)
+    return frozenset(row.back_actions or [])
+
+
+def action_off_refusal(home: str, target: str, direction: str, tool: str,
+                       action: str) -> Refused:
+    from app.services import link_actions
+
+    src, dst = (home, target) if direction == "forward" else (target, home)
+    return Refused(
         403,
-        f"a link from {target} to {home} does not allow {tool} from {home}",
+        f"a link from {src} to {dst} does not allow {tool} from {home}: "
+        f"{action} ({link_actions.words(action)}) is off",
         rule_id=LINK_REACH_RULE,
-        hint=REVERSE_FIX_HINT,
+        hint=(f"{LINK_REACH_RULE}: {action} is off on the {direction} side of this link. "
+              f"A planner or owner of {src} or {dst} can turn {action} on in the link's "
+              "actions; a call then goes through"),
     )
+
+
+def require_link_action(db: Session, home: str, target: str, action: str,
+                        tool: str) -> None:
+    """Refuse naming `action` when the live link giving `home` reach into `target`
+    has it off. No live link: nothing to decide here."""
+    side = link_side(db, home, target)
+    if side is None:
+        return
+    row, direction = side
+    on = side_actions(row, direction)
+    if action not in on or (action == "wait_on_tickets" and "read_tickets" not in on):
+        raise action_off_refusal(home, target, direction, tool, action)
+
+
+def link_action_refusal(db: Session, key: ApiKey, tool: str, target: str) -> Refused | None:
+    """The refusal naming the off action for `tool` in `target`, or None."""
+    home = key.project_id or ""
+    action = TOOL_ACTION.get(tool)
+    side = link_side(db, home, target) if home and action else None
+    if side is None or action in side_actions(*side):
+        return None
+    return action_off_refusal(home, target, side[1], tool, action)
+
+
+def back_waitable_ids(db: Session, home: str) -> list[str]:
+    """Projects whose live link to `home` lets `home` wait on their tickets."""
+    from app.models import ProjectLink
+
+    rows = db.scalars(select(ProjectLink).where(ProjectLink.to_project_id == home)).all()
+    return [r.from_project_id for r in rows if r.is_live
+            and {"wait_on_tickets", "read_tickets"} <= side_actions(r, "back")]
 
 
 _LINK_HOME_TOOLS = LINKED_READ_TOOLS | LINKED_FILING_TOOLS | frozenset(
@@ -356,35 +406,58 @@ def through_link(db: Session, key: ApiKey, tool: str,
         return None
     from app.services import project_links as project_links_svc
 
-    row = project_links_svc.find(db, home, target)
-    back = None
-    if row is None or not row.is_live:
-        back = project_links_svc.find(db, target, home)
-    if (row is not None or back is not None) and tool in _LINK_HOME_TOOLS:
+    fwd = project_links_svc.find(db, home, target)
+    back = project_links_svc.find(db, target, home)
+    if (fwd is not None or back is not None) and tool in _LINK_HOME_TOOLS:
         _require_home_access(db, key, home, target, tool)
-    if row is None or not row.is_live:
-        if back is not None and (row is None or back.is_live):
-            return _through_reverse(db, back, home, target, tool, kind)
-    if row is None:
-        return None
-    if not row.is_live:
+    side = link_side(db, home, target)
+    if side is None:
+        if fwd is None and back is None:
+            return None
+        src, dst = (target, home) if fwd is None else (home, target)
         if tool in LINKED_READ_TOOLS or tool in LINKED_FILING_TOOLS:
             raise Refused(
-                403, project_links_svc.filing_block(db, home, target) or "",
+                403, project_links_svc.filing_block(db, src, dst) or "",
                 rule_id=LINK_REACH_RULE,
             )
         return None
+    row, direction = side
+    forward = direction == "forward"
+    on = side_actions(row, direction)
+    action = TOOL_ACTION.get(tool)
     if tool in LINKED_READ_TOOLS:
-        refuse_if_narrowed(db, row, "read")
-        return "read"
+        if forward:
+            refuse_if_narrowed(db, row, "read")
+        if action in on:
+            return "read"
+        if tool in _OWN_FILED_READS:
+            return "read_filed"
+        raise action_off_refusal(home, target, direction, tool, action)
     if tool in LINKED_FILING_TOOLS:
-        refuse_if_narrowed(db, row, "file")
+        if forward:
+            refuse_if_narrowed(db, row, "file")
+        if action not in on:
+            raise action_off_refusal(home, target, direction, tool, action)
+        if tool == "create_item" and not forward and row.back_fixes_only and (kind or "") != "fix":
+            raise Refused(
+                403,
+                f"a link from {target} to {home} lets {home} file only a fix on "
+                f"{target} (kind is {kind or 'empty'!r})",
+                rule_id=LINK_REACH_RULE,
+                hint=REVERSE_FIX_HINT,
+            )
         return "file"
     if tool in ("update_item", "update_prd"):
         # The specific act (edit, withdraw, note) is checked in `linked_item_write`
-        # and `linked_prd_write`.
-        # Refusing "edit" here would also refuse a note the rule still allows.
+        # and `linked_prd_write`; a note stays allowed with the edit action off.
         return "edit"
+    if not forward:
+        raise Refused(
+            403,
+            f"a link from {target} to {home} does not allow {tool} from {home}",
+            rule_id=LINK_REACH_RULE,
+            hint=REVERSE_FIX_HINT,
+        )
     _refuse_link(
         home, target, tool,
         f"{LINK_REACH_RULE}: a link allows reading items, PRDs and specs, "
@@ -539,6 +612,8 @@ def linked_item_write(db: Session, key: ApiKey, item: Item, args: dict) -> str:
     row = project_links_svc.find(db, home, target)
     if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
+    if act != "note":
+        require_link_action(db, home, target, "edit_tickets", "update_item")
     if act == "withdraw":
         return "withdraw"
     if act == "edit":
@@ -625,6 +700,7 @@ def linked_prd_write(db: Session, key: ApiKey, prd: Prd, args: dict) -> str:
     row = project_links_svc.find(db, home, target)
     if row is not None and row.is_live:
         refuse_if_narrowed(db, row, act)
+    require_link_action(db, home, target, "edit_prds", "update_prd")
     return "withdraw" if act == "withdraw" else "text"
 
 
