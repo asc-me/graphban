@@ -226,6 +226,11 @@ class Project(Base):
     # what it holds hashes differently. Empty = never reported, which the console reads as
     # unavailable, so the first protocol 2 sync always reports.
     spec_held_digest: Mapped[str] = mapped_column(String, default="", server_default="")
+    # GRPH-P168 "The rule": does a review need a different API key than the build? `advise`
+    # (default, and every existing project) refuses nothing that was accepted before; `enforce`
+    # refuses a reviewer on the same key (or its renewed form) as any author of the item.
+    review_key_rule: Mapped[str] = mapped_column(
+        String, default="advise", server_default="advise", nullable=False)
     # The arbiter (GRPH-P153 "Starting the arbiter", GRPH-3110): may a `ruling-wanted` watcher
     # start an agent that recommends an answer to a question already handed to a person? Off
     # until a signed-in project owner or admin turns it on; an API key cannot
@@ -957,6 +962,11 @@ class Item(Base):
     # standard). NULL when the reviewer named none, and NULL stays unknown: the review gate rows
     # leave such a bounce out rather than guess its class from the reason text.
     bounce_kind: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Who sent this item back the last time (GRPH-3544): `{"kind": "reviewer" | "program",
+    # "agent": <agent id or null>}`. A reviewer's bounce names its agent; a delivery bounce or
+    # a server return (red CI, conflict, gone branch) is `program`. NULL means never returned,
+    # or returned before this column existed: unknown, not "nobody".
+    bounced_by: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
     # Spec traceability (feature D): the PRD + section this item implements.
     prd_id: Mapped[str | None] = mapped_column(String, nullable=True)
     # The project's maintenance line this item belongs to (GRPH-1681). Holds the line's

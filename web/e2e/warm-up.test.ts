@@ -23,6 +23,8 @@ const OPENED = [
   "/e2e/layout/?view=harness-grid",
   "/e2e/layout/?view=markdown-table",
   "/e2e/layout/?view=mermaid-contrast",
+  "/e2e/layout/?view=shell&page=roadmap",
+  "/e2e/layout/?view=shell&page=tracker",
   "/e2e/rules-found-bug/?state=absent",
   "/e2e/rules-found-bug/?state=off",
   "/e2e/rules-found-bug/?state=on",
