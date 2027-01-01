@@ -617,7 +617,9 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
     statuses or other non-required checks — `failing_job` names those; GRPH-1757), or
     `unknown`: no `gh`, no PR, an unreadable answer, or a PR with NO checks. No checks is
     unknown rather than pending (GRPH-1392): a repo without CI would otherwise wait on it
-    forever. With `for_update`, only a successfully read empty rollup returns `no_checks`.
+    forever. A row that is not a dict also makes it `unknown` unless an Actions job failed
+    (GRPH-3730): a malformed or truncated rollup is not a pass.
+    With `for_update`, only a successfully read empty rollup returns `no_checks`.
     The watcher needs that distinction before it can run a local command instead of CI.
 
     `external` is not green. `ci_green` stays false while a third-party check is red.
@@ -660,8 +662,10 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
     actions_running = False
     external_failed: list[str] = []
     external_running = False
+    malformed = False
     for check in rollup:
         if not isinstance(check, dict):
+            malformed = True
             continue
         verdict = _check_verdict(check)
         name = _check_name(check)
@@ -681,6 +685,8 @@ def ci_rollup(repo: Path, branch: str, *, for_update: bool = False) -> tuple[str
         external_failed.append(name)
     if actions_failed:
         return "red", head, actions_failed[0]
+    if malformed:
+        return "unknown", head, ""
     required: set[str] | None = None
     if external_failed or statuses_note:
         required = required_contexts(repo, str(data.get("baseRefName") or ""))
