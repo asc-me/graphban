@@ -279,6 +279,9 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: `get_arbiter_wanted`, `post_arbiter_start`, `post_arbiter_server_try` and `put_arbiter_watcher`
 #: (GRPH-3431) call the whole-server arbiter's four routes with the watcher key, which reaches
 #: those and nothing else. Claim nothing.
+#: `mint_spec_review_key` (GRPH-3468) POSTs to FLEET_KEYS_PATH, admitted only for a body naming one
+#: review-only seat and one spec (`_is_spec_review_key_mint`); `get_spec_reviews_waiting` GETs the
+#: specs waiting for a review. Claim nothing.
 #: `post_seat_launch` (GRPH-3117) POSTs the fixed SEAT_LAUNCHES_PATH through the checked `_post`:
 #: the vendor, model and tier about to run on a seat this key minted.
 #: `get_contributions` GETs /api/projects/<project>/contributions with the watcher key and
@@ -290,7 +293,7 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "post_unstick", "post_watcher_report", "post_merger_lease", "post_cluster_lease", "post_drain_host", "post_drain_cycle", "post_github_token", "post_gitlab_token", "claim_bench_request", "bench_request_heartbeat",
                  "bench_request_progress", "claim_bench_task", "bench_task_heartbeat",
                  "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
-                 "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
+                 "mint_arbiter_key", "mint_spec_review_key", "get_spec_reviews_waiting", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
                  "get_contributions", "post_target_report"}
 
@@ -336,7 +339,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "bench_request_heartbeat", "bench_request_progress",
                               "claim_bench_task", "bench_task_heartbeat", "bench_task_outcome",
                               "read_bench_request", "mint_review_seat_key",
-                              "mint_arbiter_key", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
+                              "mint_arbiter_key", "mint_spec_review_key", "get_spec_reviews_waiting", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
                  "get_contributions", "post_target_report"}
 

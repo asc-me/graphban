@@ -159,6 +159,20 @@ def _is_arbiter_key_mint(path: str, payload: dict) -> bool:
             and bool(str(payload.get("question") or "").strip()))
 
 
+def _is_spec_review_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a spec-review key (GRPH-3467, GRPH-3468): a
+    `worker` key naming its review-only seat and its one system spec, with no extra role."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also") and not payload.get("review_seat")
+            and not payload.get("arbiter_seat")
+            and bool(str(payload.get("spec_review_seat") or "").strip())
+            and bool(str(payload.get("spec_slug") or "").strip()))
+
+
+#: The specs waiting for a security review, read by the `spec-review` watcher (GRPH-3468).
+SPEC_REVIEWS_WAITING_PATH = "/api/specs/reviews/waiting"
+
+
 def _is_build_key_mint(path: str, payload: dict) -> bool:
     """A POST to the key route that can only yield a build-only key (GRPH-3503): a `worker`
     key flagged `build_only`, with no extra role and no review or arbiter binding."""
@@ -1634,6 +1648,55 @@ class Graphban:
                 "returned is not used")
         return key
 
+    def mint_spec_review_key(self, *, seat: str, slug: str, wave: str,
+                             project_id: str = "", timeout: float = 20.0) -> str:
+        """Mint the key one spec reviewer holds (GRPH-3467): bound to the review-only seat
+        `seat` (its id) and to the one system spec `slug`. Asked on the credential whose
+        agent minted the seat — the watcher's. Returns the key; it goes to the child's
+        environment and MCP config only. Raises ObservationRefused when the server refused,
+        and ArbiterKeyUnsupported when the reply is not bound to this seat and spec."""
+        project = project_id or self.project_id
+        if not (seat and slug and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a spec-review key needs its seat, its spec and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": f"spec review of {slug}", "spec_review_seat": seat,
+                   "spec_slug": slug}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("spec_review_seat") == seat
+                 and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ArbiterKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} and spec "
+                f"{slug} — this server does not mint spec-review keys (GRPH-3467); the key "
+                "it returned is not used")
+        return key
+
+    def get_spec_reviews_waiting(self, project_id: str = "", *, timeout: float = 20.0) -> dict:
+        """`{wanted: [{slug, spec_version}]}`: the specs waiting for a security review
+        (GRPH-3468). Raises ObservationRefused on any failure; `status` 404 or 405 is a box
+        without the route."""
+        project = project_id or self.project_id
+        path = SPEC_REVIEWS_WAITING_PATH
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path,
+                                       params={"project_id": project}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
     def mint_build_key(self, *, wave: str, project_id: str = "", label: str = "",
                        timeout: float = 20.0) -> str:
         """Mint the key one builder holds (GRPH-3503): a worker key that can build and
@@ -1840,6 +1903,7 @@ class Graphban:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
                 and not _is_review_seat_key_mint(path, payload)
                 and not _is_arbiter_key_mint(path, payload)
+                and not _is_spec_review_key_mint(path, payload)
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and not _is_contribution_target_report(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):

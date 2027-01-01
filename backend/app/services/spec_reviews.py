@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Agent, Item, SpecFinding, SpecReview, SpecReviewSetting
+from app.models import Agent, Document, Item, SpecFinding, SpecReview, SpecReviewSetting
 from app.services import citations as cites
 from app.services import documents as docs
 from app.services import items as items_svc
@@ -485,3 +485,26 @@ def set_review_required(db: Session, *, project_id: str, slug: str, required: bo
     row.set_at = datetime.now(timezone.utc)
     db.commit()
     return review_setting(db, project_id=project_id, slug=slug)
+
+
+def waiting(db: Session, *, project_id: str) -> dict:
+    """The specs whose security review is required and has not been made on their newest
+    version (GRPH-3468): what `gban fleet until --on spec-review` starts a reviewer for.
+
+    `{wanted: [{slug, spec_version}]}`, by slug. A spec whose newest review is on its newest
+    version is not waiting; one with no review is."""
+    slugs = sorted(set(db.scalars(select(Document.slug).where(
+        Document.project_id == project_id, Document.kind == docs.SYSTEM_SPEC,
+        Document.slug.is_not(None)))))
+    wanted: list[dict] = []
+    for slug in slugs:
+        rows = docs._spec_rows(db, project_id, slug)
+        if not rows or not review_setting(db, project_id=project_id, slug=slug)["required"]:
+            continue
+        version = docs.spec_label(rows[-1])
+        newest = db.scalars(select(SpecReview).where(
+            SpecReview.project_id == project_id, SpecReview.slug == slug
+        ).order_by(SpecReview.created_at.desc())).first()
+        if newest is None or newest.spec_version != version:
+            wanted.append({"slug": slug, "spec_version": version})
+    return {"wanted": wanted}
