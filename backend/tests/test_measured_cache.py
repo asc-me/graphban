@@ -115,7 +115,16 @@ def _delegation(db, proj, *, item_id, delegator, child, ident, minutes):
 
 
 def _project_n(rows) -> int:
+    """Sum of project-layer quality.n.
+
+    A finished attempt is one capability cell and one E1 cell, so one signed-off
+    attempt sums to 2. Filtering E1 out would hide a missing protocol cell.
+    """
     return sum(c["quality"]["n"] for c in rows if c["layer"] == "project")
+
+
+def _project_caps(rows) -> set[str]:
+    return {c["capability"] for c in rows if c["layer"] == "project"}
 
 
 def test_cached_output_matches_uncached(db, client, auth, key, proj):
@@ -139,13 +148,15 @@ def test_a_new_attempt_shows_up_straight_away(db, client, auth, key, proj):
     _delegation(db, proj, item_id=first, delegator=delegator, child=child, ident="d-new-1",
                 minutes=5)
     before = dsvc.measured(db, proj)
-    assert _project_n(before) == 1
+    assert _project_caps(before) == {"other", "E1"}
+    assert _project_n(before) == 2
 
     second = _item(client, auth, proj, "two")
     _delegation(db, proj, item_id=second, delegator=delegator, child=child, ident="d-new-2",
                 minutes=6)
     after = dsvc.measured(db, proj)
-    assert _project_n(after) == 2
+    assert _project_caps(after) == {"other", "E1"}
+    assert _project_n(after) == 4
     assert after == dsvc._measured_uncached(db, proj)
     assert after != before
 
@@ -171,7 +182,8 @@ def test_second_call_runs_no_aggregate_until_a_new_attempt(db, client, auth, key
                 minutes=8)
     with _Sql(db) as again:
         third = dsvc.measured(db, proj)
-    assert _project_n(third) == 2
+    assert _project_caps(third) == {"other", "E1"}
+    assert _project_n(third) == 4
     assert _rebuilds(again.sql), again.sql
 
 
@@ -211,7 +223,8 @@ def test_a_warm_fleet_status_does_not_rebuild_the_matrix(db, client, auth, key, 
     _delegation(db, proj, item_id=item, delegator=delegator, child=child, ident="d-fleet-1",
                 minutes=5)
     cold = fleet_svc.fleet_status(db, proj)
-    assert _project_n(cold["measured"]) == 1
+    assert _project_caps(cold["measured"]) == {"other", "E1"}
+    assert _project_n(cold["measured"]) == 2
     with _Sql(db) as warm:
         again = fleet_svc.fleet_status(db, proj)
     assert again["measured"] == cold["measured"]
@@ -256,7 +269,8 @@ def test_projects_do_not_share_a_memo(db, client, auth, key, proj):
     item = _item(client, auth, proj, "one")
     _delegation(db, proj, item_id=item, delegator=delegator, child=child, ident="d-scope-1",
                 minutes=5)
-    assert _project_n(dsvc.measured(db, proj)) == 1
+    assert _project_caps(dsvc.measured(db, proj)) == {"other", "E1"}
+    assert _project_n(dsvc.measured(db, proj)) == 2
     assert _project_n(dsvc.measured(db, other)) == 0
 
 
