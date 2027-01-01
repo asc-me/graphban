@@ -1571,3 +1571,126 @@ test("refuses a folder inside the repo, directly or through a symlink, and write
   expect(() => screenshotTargets(tmp)).toThrow("is a symlink");
   expect(readdirSync(E2E).sort()).toEqual(before);
 });
+
+test("legend waiting and bounce marks match the room, and no mark overlaps its words", async ({ page }) => {
+  const appearance = () => page.evaluate(() => {
+    const styleOf = (el: Element) => {
+      const cs = getComputedStyle(el);
+      return {
+        borderStyle: cs.borderTopStyle,
+        borderColor: cs.borderTopColor,
+        radius: cs.borderTopLeftRadius,
+        background: cs.backgroundColor,
+        color: cs.color,
+        font: cs.fontFamily,
+      };
+    };
+    const legendWait = document.querySelector('[data-testid="legend-waiting"] [data-testid="ticket-pill-waiting"]');
+    const roomWait = document.querySelector('[data-ticket="CORE-101"] [data-testid="ticket-pill-waiting"]');
+    const legendBounce = document.querySelector('[data-testid="legend-bounced"] [data-testid="ticket-chip-bounces"]');
+    const roomBounce = document.querySelector('[data-ticket="CORE-1030"] [data-testid="ticket-chip-bounces"]');
+    if (!legendWait || !roomWait || !legendBounce || !roomBounce) {
+      return { missing: true, legendWait: !!legendWait, roomWait: !!roomWait, legendBounce: !!legendBounce, roomBounce: !!roomBounce };
+    }
+    return {
+      missing: false,
+      wait: { legend: styleOf(legendWait), room: styleOf(roomWait) },
+      bounce: { legend: styleOf(legendBounce), room: styleOf(roomBounce) },
+      glyph: {
+        legend: legendBounce.textContent ?? "",
+        room: roomBounce.textContent ?? "",
+      },
+    };
+  });
+
+  const overlaps = () => page.evaluate(() => {
+    const problems: string[] = [];
+    const button = document.querySelector<HTMLElement>('[data-testid="live-legend"] button');
+    if (!button?.textContent?.includes("Legend") || button.querySelector(".sr-only")) {
+      problems.push(`legend control text is "${button?.textContent ?? ""}"`);
+    }
+    const buttonBox = button?.getBoundingClientRect();
+    let sharesRow = false;
+    const items = document.querySelectorAll<HTMLElement>(
+      '[data-testid="legend-face-shape"], [data-testid="legend-ticket-color"], [data-testid="legend-waiting"], [data-testid="legend-needs-you"], [data-testid="legend-bounced"], [data-testid="legend-unstick"], [data-testid="legend-escalation"]',
+    );
+    for (const item of items) {
+      const marks = [
+        ...item.querySelectorAll<HTMLElement>(
+          '[data-testid="ticket-status-ring"], [data-testid="ticket-pill-waiting"], [data-testid="agent-face"], [data-testid="ticket-chip-bounces"]',
+        ),
+      ];
+      const range = document.createRange();
+      let text: { left: number; top: number; right: number; bottom: number } | null = null;
+      const words: string[] = [];
+      const walker = document.createTreeWalker(item, NodeFilter.SHOW_TEXT);
+      let node: Node | null;
+      while ((node = walker.nextNode())) {
+        const value = node.nodeValue?.trim() ?? "";
+        if (!value || node.parentElement?.closest(".sr-only")) continue;
+        // A bounce mark is the glyph and the count. Those characters sit inside the mark,
+        // so measuring them as the words reports the mark overlapping itself. The words
+        // are the label beside the mark, such as "bounced back".
+        if (marks.some((mark) => mark.contains(node))) continue;
+        words.push(value);
+        range.selectNodeContents(node);
+        for (const rect of range.getClientRects()) {
+          if (rect.width <= 0 || rect.height <= 0) continue;
+          text = text
+            ? {
+                left: Math.min(text.left, rect.left),
+                top: Math.min(text.top, rect.top),
+                right: Math.max(text.right, rect.right),
+                bottom: Math.max(text.bottom, rect.bottom),
+              }
+            : { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom };
+        }
+      }
+      if (!text || marks.length === 0) {
+        problems.push(`${item.getAttribute("data-testid")}: no mark or no words`);
+        continue;
+      }
+      if (item.getAttribute("data-testid") === "legend-bounced" && !words.join(" ").includes("bounced back")) {
+        problems.push(`legend-bounced words are "${words.join(" ")}"`);
+      }
+      for (const mark of marks) {
+        const box = mark.getBoundingClientRect();
+        if (buttonBox && Math.abs(box.top - buttonBox.top) < 8) sharesRow = true;
+        const gap = text.left - box.right;
+        const beside = box.bottom > text.top + 1 && box.top < text.bottom - 1;
+        if (beside && gap < 1) {
+          problems.push(
+            `${item.getAttribute("data-testid")} ${mark.getAttribute("data-testid")}: gap ${gap.toFixed(1)}px`,
+          );
+        }
+      }
+    }
+    if (buttonBox && !sharesRow) problems.push("legend control sits on a row with no mark");
+    return { problems, items: items.length };
+  });
+
+  await page.setViewportSize({ width: 1568, height: 900 });
+  await page.goto(`${LAYOUT_ORIGIN}/e2e/live-floor/`, { timeout: 120_000 });
+  await page.getByTestId("live-room").first().waitFor({ timeout: 120_000 });
+  await page.getByTestId("legend-waiting").waitFor();
+  const look = await appearance();
+  expect(look.missing, JSON.stringify(look)).toBe(false);
+  if (look.missing) return;
+  expect(look.wait.legend.borderStyle).toBe("dashed");
+  expect(look.wait.room.borderStyle).toBe("dashed");
+  expect(look.wait.legend.borderColor).toBe(look.wait.room.borderColor);
+  expect(look.wait.legend.radius).toBe(look.wait.room.radius);
+  expect(look.wait.legend.background).toBe(look.wait.room.background);
+  expect(look.wait.legend.color).toBe(look.wait.room.color);
+  expect(look.bounce.legend.font).toBe(look.bounce.room.font);
+  expect(look.bounce.legend.color).toBe(look.bounce.room.color);
+  expect(look.glyph.legend).toContain("↺");
+  expect(look.glyph.room).toContain("↺");
+
+  for (const width of [1568, 800, 420]) {
+    await page.setViewportSize({ width, height: 900 });
+    const hit = await overlaps();
+    expect(hit.items).toBeGreaterThan(0);
+    expect(hit.problems, `${width}px`).toEqual([]);
+  }
+});
