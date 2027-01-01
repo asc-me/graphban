@@ -7,7 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { docFor } from "@/features/docs/content";
 import { ProjectProvider } from "@/features/ProjectContext";
 import { SettingsView } from "@/features/settings/SettingsView";
-import { installTiming, pageReload } from "@/features/settings/UpdatesPanel";
+import { installTiming, pageReload, parseCall } from "@/features/settings/UpdatesPanel";
 import { api } from "@/lib/api";
 import { settingsPath } from "@/lib/routes";
 import { readFileSync } from "node:fs";
@@ -531,6 +531,19 @@ describe("Updates nav source", () => {
     expect(src).toContain('settingsPath("deployment/updates")');
   });
 
+  it("stacks Settings below md so Updates notes can be read at phone width", () => {
+    const sources = import.meta.glob("../features/settings/SettingsView.tsx", {
+      query: "?raw",
+      import: "default",
+      eager: true,
+    }) as Record<string, string>;
+    const src = Object.values(sources)[0] ?? "";
+    expect(src.match(/grid-cols-1 grid-rows-\[auto_minmax\(0,1fr\)\] md:grid-cols-\[200px_1fr\]/g)?.length).toBe(2);
+    const css = readFileSync("src/index.css", "utf8");
+    expect(css).toMatch(/@media \(max-width: 767px\) \{[\s\S]*\.u-call \{ flex-wrap: wrap;/);
+    expect(css).toMatch(/@media \(max-width: 767px\) \{[\s\S]*\.u-call-title \{ white-space: normal;/);
+  });
+
   it("puts Check and Install in the Status header, before the release notes", async () => {
     updateCheckSpy.mockResolvedValue(available());
     renderPage();
@@ -1007,6 +1020,56 @@ describe("Updates panel layout pass (design audit)", () => {
     expect(screen.getByTestId("changes-pill").closest("details")).not.toHaveAttribute("open");
   });
 
+  // Produced by scripts/graphban_release.py grouped_lines + highlights_section (GRPH-3490).
+  const GROUPED = [
+    "CalVer cut.", "",
+    "**Highlights**",
+    "* fleet 0.18.12 released (#1359)",
+    "* PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "",
+    "**Since 2026.12.1**",
+    "**PRD GRPH-P9: Attached boxes** (completes this PRD's tasks)",
+    "- #1347 [feature] [ui] Attached box fetches its own notes (GRPH-1344)",
+    "**Fixes**",
+    "- #1348 [ui] Fix the summary pill (GRPH-1345)",
+    "**Performance**",
+    "- #1349 [api] Speed up the board (GRPH-1346)",
+    "**Other changes**",
+    "- #1359 [fleet 0.18.12] Bump graphban-fleet (GRPH-1347)",
+    "- #1360 [weird-tag] Plain chore",
+    "- #1361 [chore] Untyped neighbour",
+    "**Mystery**",
+    "- #1362 Under a heading the page does not know", "",
+    "**Verify**", "Run it.", "",
+  ].join("\n");
+
+  it("grouped notes: headings, type and area pills, every change visible", async () => {
+    withNotes(GROUPED);
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("release-heading").map((h) => h.textContent)).toEqual([
+      "PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "Fixes", "Performance", "Other changes", "Mystery",
+    ]);
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(7);
+    const row = (pr: string) => rows.find((r) => r.getAttribute("data-pr") === pr)!;
+    expect(pills(row("#1347"))).toEqual(["#1347", "feature", "ui", "GRPH-1344"]);
+    expect(row("#1347").querySelector("[data-tag=area]")).not.toBeNull();
+    expect(pills(row("#1360"))).toEqual(["#1360", "weird-tag"]);
+    expect(row("#1360").querySelector(".u-call-title")!.textContent).toBe("Plain chore");
+    expect(row("#1362")).toHaveTextContent("Under a heading the page does not know");
+    expect(screen.getByText("Run it.")).toBeInTheDocument();
+  });
+
+  it("grouped notes: the collapsed row counts by type, untyped changes count as none", async () => {
+    withNotes(GROUPED);
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("highlight-pill").map((m) => m.textContent)).toEqual([
+      "fleet 0.18.12", "1 feature", "1 fix", "1 performance", "1 chore",
+    ]);
+    expect(screen.getByTestId("changes-pill")).toHaveTextContent("7 changes");
+  });
+
   it("the untagged 2026.11.9 notes render as before: no tag pills, no empty highlight pills", async () => {
     withNotes(UNTAGGED_2026_11_9);
     renderPage();
@@ -1017,6 +1080,64 @@ describe("Updates panel layout pass (design audit)", () => {
     expect(rows.map(pills)).toEqual([["#1355", "GRPH-1373"], ["#1359"], ["#1356", "GRPH-1363"]]);
     expect(rows[1].querySelector(".u-call-title")!.textContent).toBe("Bump graphban-fleet to 0.18.12");
     expect(screen.getByTestId("changes-pill")).toHaveTextContent("3 changes");
+  });
+
+  // The published 2026.12.90 body, byte for byte (GitHub releases API). Its plain Since list
+  // is followed by a "**Known gaps**" section with three bullets, written by hand.
+  const REAL_2026_12_90 = readFileSync("src/__tests__/fixtures/release-2026.12.90.md", "utf8");
+  const GAP = "A note dragged on a board saved as an idea is not kept after a reload.";
+
+  it("the real 2026.12.90 notes render as before: 41 rows, no group heading, Known gaps stays a list", async () => {
+    withNotes(REAL_2026_12_90);
+    renderPage();
+    await screen.findByText("This release");
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(41);
+    expect(rows[0].getAttribute("data-pr")).toBe("#4183");
+    expect(rows[40].getAttribute("data-pr")).toBe("#4228");
+    expect(screen.queryAllByTestId("release-heading")).toHaveLength(0);
+    expect(screen.queryAllByTestId("release-group")).toHaveLength(0);
+    // Only the tags the plain list ever had: one package release and eight features.
+    expect(Array.from(document.querySelectorAll("li [data-tag]")).map((e) => e.textContent).sort()).toEqual(
+      [...Array(8).fill("feature"), "fleet 0.18.78rc24"],
+    );
+    const gap = screen.getByText(GAP);
+    expect(gap.closest("[data-testid=release-call]")).toBeNull();
+    expect(gap.closest("li")).not.toBeNull();
+    expect(screen.getByText("Known gaps").closest("[data-testid=release-heading]")).toBeNull();
+    expect(screen.getAllByTestId("highlight-pill").map((m) => m.textContent)).toEqual(["fleet 0.18.78rc24", "8 features"]);
+    expect(screen.getByTestId("changes-pill")).toHaveTextContent("44 changes");
+  });
+
+  it("a plain list followed by a bold section keeps a leading bracket in the title, not as a tag", async () => {
+    withNotes([
+      "**Since 2026.12.1**",
+      "- #1401 [ui] A title that starts with a bracket (GRPH-1401)", "",
+      "**Known gaps**", `- ${GAP}`, "",
+    ].join("\n"));
+    renderPage();
+    await screen.findByText("This release");
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows.map(pills)).toEqual([["#1401", "GRPH-1401"]]);
+    expect(rows[0].querySelector(".u-call-title")!.textContent).toBe("[ui] A title that starts with a bracket");
+    expect(screen.queryAllByTestId("release-heading")).toHaveLength(0);
+  });
+
+  it("grouped notes: a section written by hand below the groups is not drawn as changes", async () => {
+    // A blank line the script never writes: a heading it does write still carries the list on.
+    withNotes(GROUPED.replace("**Mystery**", "\n**Security**").replace("**Verify**", `**Known gaps**\n- ${GAP}\n\n**Verify**`));
+    renderPage();
+    await screen.findByText("This release");
+    expect(screen.getAllByTestId("release-heading").map((h) => h.textContent)).toEqual([
+      "PRD GRPH-P9: Attached boxes (completes this PRD's tasks)", "Fixes", "Performance", "Other changes", "Security",
+    ]);
+    const rows = screen.getAllByTestId("release-call");
+    expect(rows).toHaveLength(7);
+    expect(rows[6].getAttribute("data-pr")).toBe("#1362");
+    const gap = screen.getByText(GAP);
+    expect(gap.closest("[data-testid=release-call]")).toBeNull();
+    expect(gap.closest("li")).not.toBeNull();
+    expect(screen.getByText("Run it.")).toBeInTheDocument();
   });
 
   it("a view change fades the old card content out for 220ms before the new content mounts", async () => {
@@ -1133,5 +1254,29 @@ describe("Updates panel layout pass (design audit)", () => {
     await userEvent.click(await screen.findByRole("radio", { name: /^Beta/ }));
     await waitFor(() => expect(api.setUpdateChannel).toHaveBeenCalledWith("beta"));
     await waitFor(() => expect(updateCheckSpy).toHaveBeenCalledWith(true));
+  });
+});
+
+describe("parseCall title colon", () => {
+  it("drops the colon left after a leading task number", () => {
+    const c = parseCall("- #4417 [feature] GRPH-3433: what the Arbiter page reads");
+    expect(c.tickets).toEqual(["GRPH-3433"]);
+    expect(c.title).toBe("what the Arbiter page reads");
+    expect(parseCall("- GRPH-1: Do the thing").title).toBe("Do the thing");
+  });
+  it("keeps a colon elsewhere in the title", () => {
+    expect(parseCall("- GRPH-1: Page: do the thing").title).toBe("Page: do the thing");
+    expect(parseCall("- Page: do the thing").title).toBe("Page: do the thing");
+  });
+  it("leaves a trailing bracketed task number as it was", () => {
+    expect(parseCall("- Do the thing (GRPH-1)").title).toBe("Do the thing");
+  });
+  it("does not eat a later id that starts with the leading id", () => {
+    const a = parseCall("- GRPH-35: follow up on GRPH-3501");
+    expect(a.tickets).toEqual(["GRPH-35", "GRPH-3501"]);
+    expect(a.title).toBe("follow up on");
+    const b = parseCall("- #1 [feature] GRPH-1: Fix GRPH-12 too");
+    expect(b.tickets).toEqual(["GRPH-1", "GRPH-12"]);
+    expect(b.title).toBe("Fix too");
   });
 });
