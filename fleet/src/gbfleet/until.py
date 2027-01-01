@@ -1374,6 +1374,9 @@ def registration_capabilities(drain: dict | None, host: str | None = None,
         text = str(version).strip().replace("\n", "").replace("\r", "")[:64]
         if text:
             caps["gbfleet"] = text
+            # GRPH-3503. Next to the version: this binary can mint a review key per
+            # reviewer. The server decides from this flag, never from the version.
+            caps["review_keys"] = True
     return caps
 
 

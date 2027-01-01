@@ -19,6 +19,28 @@ import { MixAllocation } from "./MixAllocation";
  * landing underneath it is how an operator loses an edit. Both are keyed on the same project
  * id, so they cannot disagree about which deployment they are describing.
  */
+function StaleReviewKeyDrains({ rows }: {
+  rows?: { agent_id: string; name: string; version: string }[] | null;
+}) {
+  if (!rows || rows.length === 0) return null;
+  return (
+    <section className="mb-6 rounded-[11px] border border-st-review/40 p-3" data-testid="stale-review-key-drains">
+      <h2 className="mb-1 text-lead font-semibold text-fg">Drains too old to mint a review key</h2>
+      <p className="mb-2 text-[12px] text-muted">
+        These drains did not declare the review_keys capability. Each is named with the fleet version it reported.
+      </p>
+      <ul className="space-y-1">
+        {rows.map((row) => (
+          <li key={row.agent_id} className="text-small">
+            <span className="font-medium text-fg">{row.name}</span>
+            <span className="ml-2 font-mono text-faint">{row.version}</span>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
 export function FleetV2View() {
   const { activeId, active } = useProjectCtx();
   const { data: config } = useConfig();
@@ -47,6 +69,7 @@ export function FleetV2View() {
       <FleetPageTabs active="harness" />
       <div className="min-h-0 flex-1 overflow-y-auto p-6">
         <div data-testid="fleet-v2-content">
+          <StaleReviewKeyDrains rows={data?.stale_review_key_drains} />
           {/* Design order: Harness catalog → Tier map → Allocation. */}
           <MatrixTable
             rows={data?.matrix?.rows ?? []}

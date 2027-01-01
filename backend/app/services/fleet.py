@@ -1510,6 +1510,9 @@ def fleet_status(db: Session, project_id: str | None = None, *,
         # supervisor already makes each cycle, so a scope `add_to_drain` wrote lands with no
         # restart. Always present: `[]` means this project has no drain, not "not looked at".
         "drains": drains_svc.list_drains(db, project_id),
+        # GRPH-3503: live drains that did not declare `review_keys`. Always present:
+        # `[]` means it looked and found none, not that nobody looked.
+        "stale_review_key_drains": drains_svc.stale_review_key_drains(agents),
     }
 
 

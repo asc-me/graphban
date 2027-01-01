@@ -1072,7 +1072,12 @@ class ServerRecord:
 
     def _identity(self) -> str:
         if not self.agent_id:
-            got = self.client.call("register_agent", label=self.label, role_hint="planner")
+            from . import __version__ as fleet_version
+            caps = {"review_keys": True}
+            if fleet_version:
+                caps["gbfleet"] = str(fleet_version)
+            got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   capabilities=caps)
             off = set(got.get("tools_off_limits") or [])
             if "add_to_drain" in off:
                 raise ToolFailed("register_agent", "forbidden",
@@ -3413,7 +3418,12 @@ class Minter:
 
     def register(self) -> str:
         if not self.agent_id:
+            from . import __version__ as fleet_version
+            caps = {"review_keys": True}
+            if fleet_version:
+                caps["gbfleet"] = str(fleet_version)
             got = self.client.call("register_agent", label=self.label, role_hint="planner",
+                                   capabilities=caps,
                                    **({"worktree": self.worktree} if self.worktree else {}))
             if "mint_enrolment" in set(got.get("tools_off_limits") or []):
                 raise ToolFailed("register_agent", "forbidden",

@@ -336,8 +336,11 @@ def test_minter_registers_once_as_a_planner_then_mints_through_that_agent():
     assert mint(_item("GRPH-1")).startswith("WORKER-")
     assert mint(_item("GRPH-2", prd=None, line="GRPH-L1")).startswith("WORKER-")
     regs = [kw for tool, kw in server.calls if tool == "register_agent"]
-    assert regs == [{"label": "gbfleet until --on review-ready (claude)",
-                     "role_hint": "planner", "worktree": "/repo"}]
+    assert len(regs) == 1
+    assert regs[0]["label"] == "gbfleet until --on review-ready (claude)"
+    assert regs[0]["role_hint"] == "planner"
+    assert regs[0]["worktree"] == "/repo"
+    assert regs[0]["capabilities"]["review_keys"] is True
     mints = [kw for tool, kw in server.calls if tool == "mint_enrolment"]
     assert mints == [
         {"agent_id": "GRPH-W1", "role": "worker", "review_only": True,
