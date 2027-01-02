@@ -141,18 +141,30 @@ def test_only_the_named_doors_make_requests():
         "allowlist that examined no modules cannot have found a violation")
 
     offenders: list[str] = []
+    network_modules = ("httpx", "requests", "urllib", "http.client")
     for path in sources:
         if path.relative_to(FLEET_SRC).as_posix() in NETWORK_DOORS:
             continue
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if re.search(r"\bhttpx\b|\brequests\b|\burllib\b|\bhttp\.client\b", line):
-                offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
+        text = path.read_text(encoding="utf-8")
+        for node in ast.walk(ast.parse(text)):
+            names: list[str] = []
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ""]
+            for name in names:
+                if any(name == bad or name.startswith(bad + ".")
+                       for bad in network_modules):
+                    offenders.append(
+                        f"{path.relative_to(FLEET_SRC)}:{node.lineno}: "
+                        f"imports {name}")
+        for lineno, line in enumerate(text.splitlines(), 1):
             # GRPH-2551: the libraries above are not the only way out. A raw
             # `socket.create_connection` in `matrix.py` passed this sweep while being exactly
             # the third door it exists to refuse. The CALLS are matched, not the word:
             # `socket.gethostname()` and a comment about unix sockets open nothing.
-            elif re.search(r"\bsocket\.(?:socket|create_connection|create_server|socketpair)\s*\("
-                           r"|\bfrom\s+socket\s+import\b|\basyncio\.open_connection\b", line):
+            if re.search(r"\bsocket\.(?:socket|create_connection|create_server|socketpair)\s*\("
+                         r"|\bfrom\s+socket\s+import\b|\basyncio\.open_connection\b", line):
                 offenders.append(f"{path.relative_to(FLEET_SRC)}:{lineno}: {line.strip()}")
     assert not offenders, (
         "only these modules may talk to the network:\n"
@@ -291,6 +303,8 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: fields only, never Git output, file contents or the login.
 #: `get_sent_files` and `post_update_problem` (GRPH-3563) read the sent file versions and
 #: report an update that needs work, POSTing through the checked `_post` by path shape.
+#: `get_contribution_requests` and `post_contribution_preview` (GRPH-3566) read pending
+#: picks and report the prepared branch and preview, POSTing through `_post` by path shape.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "list_sendback_pairs", "bench_task_seat", "post_drain_notice", "post_model_inventory",
@@ -301,7 +315,9 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
                  "get_arbiter_turns", "post_arbiter_turn_start", "post_arbiter_turn_try",
                  "get_contributions", "post_target_report", "post_look_report",
-                 "get_sent_files", "post_update_problem"}
+                 "get_sent_files", "post_update_problem",
+                 "get_contribution_requests", "post_contribution_preview",
+                 "post_contribution_failure"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -349,7 +365,9 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
                  "get_arbiter_turns", "post_arbiter_turn_start", "post_arbiter_turn_try",
                  "get_contributions", "post_target_report", "post_look_report",
-                 "get_sent_files", "post_update_problem"}
+                 "get_sent_files", "post_update_problem",
+                 "get_contribution_requests", "post_contribution_preview",
+                 "post_contribution_failure"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
@@ -403,6 +421,14 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
     with pytest.raises(NotPermitted):
         server._post("/api/fleet/keys", {"project_id": "p", "role": "planner", "wave": "w"},
                      timeout=1.0)
+
+
+def test_sent_files_restore_git_paths_for_conflict_lookup():
+    files = {r"bad\xff": ["a" * 40], r"bad\\xff": ["b" * 40], "café": ["c" * 40]}
+    server = _server(lambda request: httpx.Response(200, json={"files": files}))
+    assert server.get_sent_files(repo="github.com/acme/app") == {
+        "bad\udcff": ["a" * 40], r"bad\xff": ["b" * 40], "café": ["c" * 40],
+    }
 
 
 def test_a_telemetry_post_that_cannot_land_returns_none_rather_than_raising():

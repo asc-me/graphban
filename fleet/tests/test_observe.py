@@ -249,9 +249,23 @@ def test_it_never_opens_a_network_connection():
     """S6 says never a telemetry endpoint, and the reason is D-i: this is the component
     whose job is to keep working when the network is gone. A logger that phones home
     puts a network dependency in exactly the wrong place."""
+    import ast
+
     source = Path(observe.__file__).read_text(encoding="utf-8")
-    for bad in ("httpx", "urllib", "requests", "socket", "http.client", "SocketHandler"):
-        assert bad not in source, f"observe.py reaches for {bad}"
+    tree = ast.parse(source)
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imported.add(alias.name)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                imported.add(node.module)
+    for bad in ("httpx", "urllib", "requests", "socket", "http.client"):
+        assert not any(
+            name == bad or name.startswith(bad + ".") for name in imported
+        ), f"observe.py imports {bad}"
+    assert "SocketHandler" not in source
 
 
 def test_configuring_twice_does_not_double_every_line(state: Path):

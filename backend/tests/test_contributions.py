@@ -1459,3 +1459,432 @@ def test_ready_groups_prds_in_numeric_order(db):
 
     groups = [g for g in contrib.ready_groups(db, "core") if g["kind"] == "prd"]
     assert [g["id"].rsplit("P", 1)[1] for g in groups] == ["501", "502", "5010"]
+
+
+# ---- Preparing a contribution (GRPH-3566, P170) --------------------------------------------
+
+def _prepared_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_prepared_contributions.py")
+    spec = importlib.util.spec_from_file_location("mig_prepared_contributions", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _request_fixture(db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk",
+        never_sent_paths=["vendor/"],
+    )
+
+    def finished(title, description="", **kwargs):
+        item = items_svc.create_item(
+            db, title=title, description=description, project_id="core", **kwargs)
+        item.status = "done"
+        item.done_at = utcnow()
+        db.commit()
+        return item
+
+    return finished
+
+
+def test_a_contribution_request_stores_the_pick_and_refuses_unlisted_tickets(db):
+    from app.errors import Validation
+
+    finished = _request_fixture(db)
+    ready = finished("Ready work", description="Does the thing")
+    not_done = items_svc.create_item(db, title="Still open", project_id="core")
+
+    saved = contrib.request_contribution(db, "core", REPO, [ready.key])
+    assert saved["status"] == "requested"
+    assert saved["repo"] == REPO
+    assert saved["target_repo"] == TARGET
+    assert saved["target_branch"] == "trunk"
+    assert [item["id"] for item in saved["items"]] == [ready.key]
+    assert saved["preview"] is None
+    assert saved["dependencies"] == []
+    assert saved["file_versions"] == {}
+
+    with pytest.raises(Validation, match=not_done.key):
+        contrib.request_contribution(db, "core", REPO, [not_done.key])
+    with pytest.raises(Validation):
+        contrib.request_contribution(db, "core", REPO, [])
+
+    # A repository whose method does not send has no ready tickets to pick.
+    own_repo = "github.com/acme/own"
+    contrib.set_contribution(db, "core", own_repo, method="own")
+    own_item = items_svc.create_item(db, title="Own work", project_id="core", repo=own_repo)
+    own_item.status = "done"
+    db.commit()
+    with pytest.raises(Validation, match="does not send"):
+        contrib.request_contribution(db, "core", own_repo, [own_item.key])
+
+
+def test_a_picked_ticket_that_depends_on_an_unpicked_one_is_named(db):
+    from app.models import Link
+
+    finished = _request_fixture(db)
+    needed = finished("Unpicked prerequisite")
+    picked = finished("Picked work")
+    db.add(Link(project_id="core", a=picked.id, b=needed.id, type="dependency",
+                reason="needs the prerequisite"))
+    db.commit()
+
+    alone = contrib.request_contribution(db, "core", REPO, [picked.key])
+    assert alone["dependencies"] == [{"id": needed.key, "title": "Unpicked prerequisite"}]
+
+    together = contrib.request_contribution(db, "core", REPO, [picked.key, needed.key])
+    assert together["dependencies"] == []
+
+
+def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
+    item = _request_fixture(db)("Add two files")
+    req = contrib.request_contribution(db, "core", REPO, [item.key])
+    versions = {"bad\udcff": "a" * 40, r"bad\xff": "b" * 40}
+    contrib.record_contribution_preview(
+        db, "core", req["id"], repo=REPO, branch="preview", target_commit="c" * 40,
+        files=[{"path": path} for path in versions], size=2, title="Add two files",
+        description="", file_versions=versions,
+    )
+    expected = {r"bad\xff": "a" * 40, r"bad\\xff": "b" * 40}
+    saved = contrib.list_contributions(db, "core", status="prepared")[0]
+    assert saved["file_versions"] == expected
+    assert {entry["path"] for entry in saved["preview"]["files"]} == set(expected)
+    assert contrib.sent_files(db, "core", REPO) == {}
+    contrib.record_contribution_opened(db, "core", req["id"], repo=REPO)
+    assert contrib.sent_files(db, "core", REPO) == {k: [v] for k, v in expected.items()}
+
+
+def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
+    from app.errors import Validation
+
+    finished = _request_fixture(db)
+    item = finished(
+        "Add a feature",
+        description="Adds the feature. See [the ticket](http://graphban.local/tracker).",
+    )
+    req = contrib.request_contribution(db, "core", REPO, [item.key])
+    files = [
+        {"path": "src/a.py", "additions": 3, "deletions": 1},
+        {"path": "src/gone.py", "additions": 0, "deletions": 2},
+    ]
+    versions = {"src/a.py": "a" * 40, "src/gone.py": "deleted"}
+    saved = contrib.record_contribution_preview(
+        db, "core", req["id"], repo=REPO, branch="gbfleet/contribute/" + req["id"],
+        target_commit="c" * 40, files=files, size=6,
+        title="Add a feature", description="Adds the feature in plain words.",
+        file_versions=versions,
+    )
+    assert saved["status"] == "prepared"
+    assert saved["preview"] == {
+        "title": "Add a feature",
+        "description": "Adds the feature in plain words.",
+        "files": files,
+        "size": 6,
+        "branch": "gbfleet/contribute/" + req["id"],
+        "target_commit": "c" * 40,
+    }
+    assert saved["file_versions"] == versions
+    assert contrib.sent_files(db, "core", REPO) == {}
+    listed = contrib.list_contributions(db, "core", status="prepared")
+    assert [row["id"] for row in listed] == [req["id"]]
+    assert listed[0]["file_versions"] == versions
+
+    # Re-reporting replaces this contribution's versions instead of duplicating them.
+    updated = contrib.record_contribution_preview(
+        db, "core", req["id"], repo=REPO, branch="gbfleet/contribute/" + req["id"],
+        target_commit="d" * 40, files=[{"path": "src/a.py", "additions": 4, "deletions": 0}],
+        size=4, title="Add a feature", description="Updated.",
+        file_versions={"src/a.py": "b" * 40},
+    )
+    assert updated["file_versions"] == {"src/a.py": "b" * 40}
+    assert contrib.sent_files(db, "core", REPO) == {}
+
+    with pytest.raises(Validation):
+        contrib.record_contribution_preview(
+            db, "core", "missing", repo=REPO, branch="b", target_commit="c",
+            files=[], size=0, title="x", description="",
+        )
+
+
+def test_only_the_opened_contribution_supplies_versions_for_squash_resolution(client, auth, db):
+    item = _request_fixture(db)("Add work")
+    first = contrib.request_contribution(db, "core", REPO, [item.key])
+    second = contrib.request_contribution(db, "core", REPO, [item.key])
+    with pytest.raises(Validation, match="prepared"):
+        contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    blob = "5626abf0f72e58d7a153368ba57db4c673c0e171"
+    preview = dict(repo=REPO, branch="preview", target_commit="c" * 40,
+                   files=[{"path": "work.py"}], size=1, title="Add work", description="")
+    for request, version in ((first, blob), (second, "b" * 40)):
+        contrib.record_contribution_preview(
+            db, "core", request["id"], **preview, file_versions={"work.py": version})
+    db.commit()
+
+    def sent():
+        response = client.get("/api/projects/core/contributions/sent-files",
+                              params={"repo": REPO}, headers=auth)
+        assert response.status_code == 200, response.text
+        return response.json()["files"]
+
+    assert sent() == {}
+    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    db.commit()
+    assert sent() == {"work.py": [blob]}
+    opened, = contrib.list_contributions(db, "core", status="opened")
+    assert opened["file_versions"] == {"work.py": blob}
+    assert opened["preview"]["files"][0]["path"] == "work.py"
+    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.record_contribution_failure(db, "core", second["id"], repo=REPO, reason="failed")
+    with pytest.raises(Validation, match="prepared"):
+        contrib.record_contribution_opened(db, "core", second["id"], repo=REPO)
+
+    # A late watcher report cannot replace or hide the versions already sent.
+    with pytest.raises(Validation, match="opened"):
+        contrib.record_contribution_preview(
+            db, "core", first["id"], **preview, file_versions={"work.py": "d" * 40})
+    with pytest.raises(Validation, match="opened"):
+        contrib.record_contribution_failure(db, "core", first["id"], repo=REPO, reason="late")
+    assert sent() == {"work.py": [blob]}
+
+
+def test_the_contribution_request_and_preview_routes(client, auth, db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk",
+    )
+    item = items_svc.create_item(
+        db, title="Ready work", description="GRPH-1 adds it.", project_id="core")
+    item.status = "done"
+    item.done_at = utcnow()
+    db.commit()
+    blank = items_svc.create_item(db, title="Not done", project_id="core")
+    db.commit()
+
+    refused = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [blank.key]}, headers=auth)
+    assert refused.status_code == 422, refused.text
+
+    created = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [item.key]}, headers=auth)
+    assert created.status_code == 200, created.text
+    request_id = created.json()["id"]
+    assert created.json()["status"] == "requested"
+
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"repo": REPO, "status": "requested"}, headers=auth)
+    assert listed.status_code == 200, listed.text
+    assert [row["id"] for row in listed.json()["requests"]] == [request_id]
+
+    versions = {"src/a.py": "a" * 40, r"bad\xff": "b" * 40, r"bad\\xff": "c" * 40}
+    preview = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/preview",
+        json={
+            "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+            "target_commit": "c" * 40,
+            "files": [{"path": path, "additions": 1, "deletions": 0} for path in versions],
+            "size": 3, "title": "Ready work",
+            "description": "Adds it in plain words.",
+            "file_versions": versions,
+        },
+        headers=auth,
+    )
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["status"] == "prepared"
+    assert preview.json()["file_versions"] == versions
+
+    prepared = client.get("/api/projects/core/contributions/requests",
+                          params={"status": "prepared"}, headers=auth)
+    assert [row["id"] for row in prepared.json()["requests"]] == [request_id]
+    saved = prepared.json()["requests"][0]
+    assert saved["file_versions"] == versions
+    assert [entry["path"] for entry in saved["preview"]["files"]] == list(versions)
+
+
+def test_the_prepared_contributions_migration_upgrade_and_downgrade_round_trip():
+    from alembic.script import ScriptDirectory
+
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _prepared_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("contributions")}
+    assert {
+        "project_id", "repo", "target_repo", "target_branch", "status", "items",
+        "dependencies", "branch", "target_commit", "title", "description",
+        "failure_reason", "files", "size", "created_at", "prepared_at",
+    } <= cols
+    _run(eng, mod.downgrade)
+    assert "contributions" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    revision = script.get_revision(mod.revision)
+    assert revision is not None
+    assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+def test_a_request_records_each_picked_tickets_merge_commit_and_project_metadata(db):
+    finished = _request_fixture(db)
+    receipt_sha = "a" * 40
+    forge_sha = "b" * 40
+    receipt = finished("Receipt merged")
+    receipt.evidence = [{
+        "kind": "url",
+        "url": "https://github.com/acme/app/pull/103",
+        "commit": receipt_sha,
+        "detail": "merged by gbfleet: squash of #103 landed as " + receipt_sha,
+    }]
+    forge = finished("Forge merged")
+    forge.evidence = [
+        {"kind": "url", "url": "https://github.com/acme/app/pull/104"},
+        {"kind": "note", "url": "https://github.com/acme/app/pull/104",
+         "detail": "forge: pull request #104 merged on GitHub at 2026-01-01T00:00:00Z "
+                   f"— merge commit {forge_sha} (GitHub's answer)"},
+    ]
+    db.commit()
+    saved = contrib.request_contribution(db, "core", REPO, [receipt.key, forge.key])
+    commits = {item["id"]: item["merge_commit"] for item in saved["items"]}
+    assert commits == {receipt.key: receipt_sha, forge.key: forge_sha}
+    assert "project_tags" not in saved
+    assert saved["box_urls"]
+    assert saved["failure_reason"] == ""
+    listed = contrib.list_contributions(db, "core", status="requested")
+    assert listed[0]["items"][0]["merge_commit"] == receipt_sha
+
+
+def test_a_request_does_not_return_other_projects_tags_or_uncleaned_text(db):
+    import json
+
+    finished = _request_fixture(db)
+    db.add(Project(id="acme", name="Acme", tag="ACMESECRET"))
+    db.commit()
+    item = finished("Show list", description="Plain text.")
+    item.title = f"{item.key}: Show list"
+    db.commit()
+
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    payload = json.dumps(saved)
+    assert "ACMESECRET" not in payload
+    assert "project_tags" not in saved
+    entry = saved["items"][0]
+    assert entry["title"].startswith(f"{item.key}:")
+    assert entry["plain_title"] == "Show list"
+
+
+def test_stored_request_text_is_cleaned_and_keeps_code_indentation_and_other_links(db):
+    finished = _request_fixture(db)
+    db.add(Project(id="other", name="Other", tag="OTHER"))
+    db.commit()
+    item = finished("Show list")
+    item.title = f"{item.key}: Show list"
+    item.description = (
+        f"Refers to {item.key} and OTHER-22, and to https://example.com/p/OTHER/page.\n"
+        "See [the guide](https://developer.android.com/p/guide).\n\n"
+        "```yaml\n"
+        "  b: 2\n"
+        "```\n"
+        "## Acceptance\n"
+        "OTHER-22 passes.\n"
+    )
+    db.commit()
+
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    entry = saved["items"][0]
+    assert entry["plain_title"] == "Show list"
+    plain = entry["plain_description"]
+    assert item.key not in plain
+    assert "OTHER-22" not in plain
+    assert "/p/OTHER" not in plain
+    assert "https://developer.android.com/p/guide" in plain
+    assert "  b: 2" in plain
+    assert "Acceptance" not in plain
+
+
+def test_plain_text_keeps_nested_list_indentation():
+    text = "Intro\n  - nested\n    - deeper\n"
+    cleaned = contrib._plain_text(text)
+    assert "  - nested" in cleaned
+    assert "    - deeper" in cleaned
+    assert contrib._plain_tidy("  - nested  \n") == "  - nested\n"
+
+
+def test_unpicked_dependencies_skip_accepted_and_unfinished_tickets(db):
+    from app.models import Link
+
+    finished = _request_fixture(db)
+    needed = finished("Needed and sendable")
+    accepted = finished("Already accepted upstream")
+    accepted.contribution_state = "accepted"
+    unfinished = items_svc.create_item(db, title="Not finished", project_id="core")
+    picked = finished("Picked work")
+    for dependency in (needed, accepted, unfinished):
+        db.add(Link(project_id="core", a=picked.id, b=dependency.id, type="dependency",
+                    reason="builds on"))
+    db.commit()
+
+    alone = contrib.request_contribution(db, "core", REPO, [picked.key])
+    assert alone["dependencies"] == [{"id": needed.key, "title": "Needed and sendable"}]
+
+
+def test_a_failed_contribution_records_and_returns_its_plain_reason(db):
+    finished = _request_fixture(db)
+    item = finished("Add a feature", description="Adds it.")
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    failed = contrib.record_contribution_failure(
+        db, "core", saved["id"], repo=REPO,
+        reason="src/a.py conflicts with GRPH-9: needs one that was not picked",
+    )
+    assert failed["status"] == "failed"
+    assert failed["preview"] is None
+    assert failed["failure_reason"] == (
+        "src/a.py conflicts with GRPH-9: needs one that was not picked")
+    listed = contrib.list_contributions(db, "core", status="failed")
+    assert [row["id"] for row in listed] == [saved["id"]]
+    with pytest.raises(Validation):
+        contrib.record_contribution_failure(
+            db, "core", saved["id"], repo=REPO, reason=" ")
+    with pytest.raises(Validation):
+        contrib.record_contribution_failure(
+            db, "core", saved["id"], repo="github.com/acme/other", reason="conflict")
+
+
+def test_the_contribution_failure_route_marks_a_request_failed(client, auth, db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    item = items_svc.create_item(db, title="Ready work", project_id="core")
+    item.status = "done"
+    item.done_at = utcnow()
+    db.commit()
+
+    created = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [item.key]}, headers=auth)
+    assert created.status_code == 200, created.text
+    request_id = created.json()["id"]
+    failed = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/failure",
+        json={"repo": REPO, "reason": "nothing to send"}, headers=auth)
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["failure_reason"] == "nothing to send"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "failed"}, headers=auth)
+    assert [row["id"] for row in listed.json()["requests"]] == [request_id]
