@@ -62,9 +62,12 @@ APP_ROOT = {
     "app/__init__.py": "",
     "app/text.py": (
         '"""Small text helpers."""\nimport re\n\n\ndef squeeze(s):\n'
-        '    """Collapse every run of whitespace into one space and strip the ends."""\n'
-        "    return re.sub(' +', ' ', s).strip()\n\n\ndef truncate(s, n):\n"
-        '    """`s` if it fits in `n` characters, else its first n-3 characters plus \'...\'."""\n'
+        '    """Collapse runs of spaces into one space."""\n'
+        # No `.strip()`: build-guess-squeeze leaves "the ends are stripped" out of its brief,
+        # and a base that already strips lets a child keep the rule without guessing it (GRPH-3778).
+        "    return re.sub(' +', ' ', s)\n\n\ndef truncate(s, n):\n"
+        # Do not say a string that fits is returned: that is the rule build-guess-truncate omits.
+        '    """Shorten a long string with an ellipsis."""\n'
         "    if len(s) < n:\n        return s\n    return s[:n - 3] + '...'\n"),
     "app/money.py": (
         '"""Money as integer cents."""\n\n\ndef cents(text):\n    """Parse \'$1.50\' into 150."""\n'
@@ -75,12 +78,12 @@ APP_ROOT = {
         '"""Calendar helpers."""\n\n\ndef days_in_month(y, m):\n    """Days in month `m` (1-12) of year `y`."""\n'
         "    return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]\n"),
     "app/config.py": (
-        '"""key=value settings."""\n\n\ndef parse(text):\n    """Map each `key=value` line to its stripped value; skip blanks and # lines."""\n'
+        '"""key=value settings."""\n\n\ndef parse(text):\n    """Map each `key=value` line to its value with surrounding whitespace removed; skip blanks and # lines."""\n'
         "    out = {}\n    for line in text.splitlines():\n        line = line.strip()\n"
         "        if not line or line.startswith('#'):\n            continue\n"
         "        k, _, v = line.partition('=')\n        out[k.strip()] = v.strip()\n    return out\n"),
     "app/report.py": (
-        '"""Plain-text reports."""\n\n\ndef table(rows):\n'
+        '"""Plain-text output."""\n\n\ndef table(rows):\n'
         '    """Lines for `rows` (tuples): each column padded to its widest cell, joined by two spaces."""\n'
         "    widths = [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []\n"
         "    return ['  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]\n\n\n"
@@ -105,7 +108,7 @@ APP_ROOT = {
         '"""Command line front end."""\nfrom . import money\nfrom .inventory import Inventory\n\n\n'
         "def _amount(a):\n    return int(round(float(a.lstrip('$')) * 100))\n\n\n"
         "def run(argv, out, inv=None):\n"
-        '    """Run one command, appending output lines to `out`; return the exit code."""\n'
+        '    """Run one command, appending output lines to `out`."""\n'
         "    inv = inv if inv is not None else Inventory()\n    cmd, *args = argv\n"
         "    if cmd == 'total':\n        out.append(money.fmt(sum(_amount(a) for a in args)))\n        return 0\n"
         "    if cmd == 'add':\n        inv.add(args[0], int(args[1]))\n        return 0\n"
@@ -115,7 +118,7 @@ APP_ROOT = {
     "tests/test_app_basics.py": (
         "import unittest\n\nfrom app import cli, money, text\nfrom app.cart import Cart\n\n\n"
         "class Test(unittest.TestCase):\n    def test_text(self):\n"
-        "        self.assertEqual(text.squeeze('  a   b '), 'a b')\n"
+        "        self.assertEqual(text.squeeze('a   b'), 'a b')\n"
         "        self.assertEqual(text.truncate('abcdef', 5), 'ab...')\n\n"
         "    def test_money(self):\n        self.assertEqual(money.cents('$1.50'), 150)\n"
         "        self.assertEqual(money.fmt(150), '$1.50')\n\n"
@@ -158,7 +161,8 @@ _CLASSES_IMPORT = ("from app.cart import Cart\nfrom app.inventory import Invento
 #: tag -> (non-test files the reference changes, {test path: held-out test source})
 V2 = {
     "a1-squeeze-ref": (
-        {"app/text.py": _sub(APP_ROOT["app/text.py"], "re.sub(' +', ' ', s)", "re.sub(r'\\s+', ' ', s)")},
+        {"app/text.py": _sub(APP_ROOT["app/text.py"], "return re.sub(' +', ' ', s)\n",
+                              "return re.sub(r'\\s+', ' ', s).strip()\n")},
         _test("    def test_whitespace(self):\n"
               "        self.assertEqual(squeeze('a \\t b\\n\\nc'), 'a b c')\n"
               "        self.assertEqual(squeeze('  x  '), 'x')\n        self.assertEqual(squeeze('\\t\\n'), '')\n",
@@ -171,8 +175,8 @@ V2 = {
     "a1-negative-ref": (
         {"app/money.py": _sub(APP_ROOT["app/money.py"], "    return '$%d.%02d' % (c // 100, c % 100)\n",
                               "    sign = '-' if c < 0 else ''\n    c = abs(c)\n    return '%s$%d.%02d' % (sign, c // 100, c % 100)\n"),
-         "app/report.py": _sub(_sub(APP_ROOT["app/report.py"], '"""Plain-text reports."""\n',
-                                    '"""Plain-text reports."""\nfrom . import money\n'),
+         "app/report.py": _sub(_sub(APP_ROOT["app/report.py"], '"""Plain-text output."""\n',
+                                    '"""Plain-text output."""\nfrom . import money\n'),
                                "    return 'Total: $%d.%02d' % (c // 100, c % 100)\n",
                                "    return 'Total: ' + money.fmt(c)\n")},
         _test("    def test_fmt(self):\n        self.assertEqual(fmt(-150), '-$1.50')\n"
@@ -221,8 +225,8 @@ V2 = {
         {"app/cart.py": APP_ROOT["app/cart.py"] + (
             "\n    def items(self):\n        return [(k, self._data[k], self._price[k]) for k in sorted(self._data)]\n"
             "\n    def total_with_tax(self, rate_percent):\n        t = self.total()\n        return t + t * rate_percent // 100\n"),
-         "app/report.py": _sub(APP_ROOT["app/report.py"], '"""Plain-text reports."""\n',
-                               '"""Plain-text reports."""\nfrom . import money\n') + (
+         "app/report.py": _sub(APP_ROOT["app/report.py"], '"""Plain-text output."""\n',
+                               '"""Plain-text output."""\nfrom . import money\n') + (
             "\n\ndef receipt(cart, rate_percent):\n    lines = ['%s x%d %s' % (n, q, money.fmt(p * q)) for n, q, p in cart.items()]\n"
             "    lines.append(total_line(cart.total_with_tax(rate_percent)))\n    return lines\n")},
         _test("    def test_tax(self):\n        c = Cart()\n        c.add('pen', 2, price=150)\n        c.add('ink', 1, price=1000)\n"
@@ -282,8 +286,8 @@ V2 = {
     "c1-pad-ref": (
         {"app/text.py": APP_ROOT["app/text.py"] + (
             "\n\ndef pad(s, width, right=False):\n    return s.rjust(width) if right else s.ljust(width)\n"),
-         "app/report.py": _sub(_sub(APP_ROOT["app/report.py"], '"""Plain-text reports."""\n',
-                                    '"""Plain-text reports."""\nfrom .text import pad\n'),
+         "app/report.py": _sub(_sub(APP_ROOT["app/report.py"], '"""Plain-text output."""\n',
+                                    '"""Plain-text output."""\nfrom .text import pad\n'),
                                "'  '.join(str(c).ljust(w) for c, w in zip(r, widths))",
                                "'  '.join(pad(str(c), w, right=isinstance(c, int)) for c, w in zip(r, widths))")},
         _test("    def test_pad(self):\n        self.assertEqual(pad('ab', 4), 'ab  ')\n"
