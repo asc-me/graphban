@@ -1154,6 +1154,46 @@ def _fetch_update_head(repo_path: Path | str, branch: str, pr_head: str) -> str:
     return _commit(repo_path, branch)
 
 
+def _origin_update_head(repo_path: Path | str, branch: str) -> str:
+    """The head of `branch` already on origin, fetched into the private update ref, or ''."""
+    ref = f"refs/gbfleet/update/{branch}"
+    ok, _detail = _fetch_into_repo(repo_path, "origin", branch, ref, 120.0, "update")
+    return _commit(repo_path, ref) if ok else ""
+
+
+def _update_merge_parents(repo_path: Path | str, head: str) -> list[str]:
+    """The parents of `head`, in order; empty when it is not a commit here."""
+    try:
+        done = _git(repo_path, "rev-list", "--parents", "-n", "1", head, timeout=30.0)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    if done.returncode != 0:
+        return []
+    parts = (done.stdout or "").split()
+    if not parts or _commit(repo_path, parts[0]) != _commit(repo_path, head):
+        return []
+    return [str(part) for part in parts[1:]]
+
+
+def _recoverable_update_head(repo_path: Path | str, head: str, target_commit: str,
+                             integration_head: str) -> tuple[bool, str]:
+    """Whether `head` is the merge commit a previous pass pushed for this target commit.
+
+    It must be a two-parent merge whose second parent is `target_commit` and whose first
+    parent is in the integration branch's history. Anything else is not a head this update
+    may reuse, and the branch is left alone.
+    """
+    parents = _update_merge_parents(repo_path, head)
+    if len(parents) != 2:
+        return False, "does not hold a two-parent merge commit"
+    target = _commit(repo_path, target_commit)
+    if not target or _commit(repo_path, parents[1]) != target:
+        return False, "its merge is not of this target commit"
+    if _is_ancestor(repo_path, parents[0], integration_head) is not True:
+        return False, "its first parent is not in the integration branch's history"
+    return True, ""
+
+
 def _push_update_branch(repo_path: Path | str, head: str, branch: str,
                         timeout: float = 120.0) -> tuple[bool, str]:
     """Push `head` to `refs/heads/<branch>` on origin.
@@ -1337,6 +1377,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     branch = ""
     base_ref = integration_ref
     previous_head = ""
+    origin_head = ""
     if existing:
         branch = str(existing.get("headRefName") or "").strip()
         url = str(existing.get("url") or "").strip()
@@ -1348,10 +1389,26 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         base_ref = previous_head
     else:
         branch = update_branch_name(target_commit)
+        # A previous pass may have pushed the branch and then stopped before the PR was
+        # opened. Reuse that merge head instead of writing a new one that cannot fast-forward.
+        origin_head = _origin_update_head(repo_path, branch)
+        if origin_head:
+            recoverable, why = _recoverable_update_head(
+                repo_path, origin_head, target_commit, integration_head)
+            if not recoverable:
+                return UpdateOutcome(
+                    status=UPDATE_FAILED, target_commit=target_commit, branch=branch,
+                    head=origin_head,
+                    reason=f"update branch {branch} already exists on origin and {why}",
+                )
+            base_ref = origin_head
 
     # Build the merge commit (or reuse the existing head when it already has the target).
     if existing and _is_ancestor(repo_path, target_commit, previous_head) is True:
         head = previous_head
+        resolved = ConflictResolution(checked=True)
+    elif not existing and origin_head:
+        head = origin_head
         resolved = ConflictResolution(checked=True)
     else:
         resolved = resolve_squash_conflicts(repo_path, target_ref, base_ref, sent or {})
@@ -1379,7 +1436,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  reason="the update merge commit could not be written")
 
     # Publish the branch when it is new or its head moved.
-    if not existing or head != previous_head:
+    already_on_origin = bool(origin_head) and head == origin_head
+    if (not existing and not already_on_origin) or (existing and head != previous_head):
         pushed, push_detail = _push_update_branch(repo_path, head, branch)
         if not pushed:
             return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
@@ -1398,6 +1456,12 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             repo_path, branch, integration_branch, title=title, body=initial_body,
             head=head, draft=False,
         )
+        if opened.skipped and opened.url and "closed" in str(opened.reason or "").lower():
+            return UpdateOutcome(
+                status=UPDATE_WAITING_PERSON, target_commit=target_commit,
+                branch=branch, url=opened.url, head=head, waiting_for_person=True,
+                reason=str(opened.reason),
+            )
         if not opened.url:
             return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, head=head,

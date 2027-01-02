@@ -1483,6 +1483,12 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     pr, why = read_update_pr(repo, url, branch=branch, base=base, head=head)
                     if pr is None or pr.get("state") != "CLOSED" or pr.get("number") != number:
                         return Proposed(branch=branch, reason=why or "update PR changed")
+                    # A person closed the update PR, declining this target commit. Do not
+                    # reopen it and auto-merge what they closed (GRPH-3739).
+                    return Proposed(
+                        branch=branch, url=url, skipped=True,
+                        reason=f"update PR #{number} was closed; waiting for a person",
+                    )
                 # GRPH-1452: a PR closed as superseded, whose branch has since moved,
                 # is reopened here. Leaving it closed is "already has closed PR; not
                 # opening a sibling", and the item then sits in review with no PR.

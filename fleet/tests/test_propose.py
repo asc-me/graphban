@@ -127,6 +127,29 @@ def test_a_closed_pr_is_reopened_rather_than_given_a_sibling(gh):
     assert not any(c[1:3] == ["pr", "create"] for c in fake.calls), "opened a sibling"
 
 
+def test_a_closed_update_pr_is_not_reopened_and_opens_no_sibling(gh, monkeypatch):
+    from gbfleet.upstream_sync import UPDATE_BRANCH_PREFIX
+
+    head = "a" * 40
+    branch = f"{UPDATE_BRANCH_PREFIX}{head[:12]}"
+    url = "https://github.com/o/r/pull/3"
+    fake = gh(_Gh(listed=[{
+        "url": url, "state": "CLOSED", "number": 3,
+    }]))
+    monkeypatch.setattr(propose_mod, "view", lambda repo, selector, **kw: ({
+        "url": url, "state": "CLOSED", "number": 3, "headRefName": branch,
+        "baseRefName": "main", "headRefOid": head, "isCrossRepository": False,
+        "isDraft": False, "body": "",
+    }, ""))
+    got = propose_mod.propose(
+        REPO, branch, "main", title="t", body="b", head=head, draft=False,
+    )
+    assert got.skipped and not got.ok and got.url == url
+    assert "closed" in got.reason.lower()
+    assert not any(c[1:3] == ["pr", "reopen"] for c in fake.calls)
+    assert not any(c[1:3] == ["pr", "create"] for c in fake.calls)
+
+
 def test_a_closed_pr_that_will_not_reopen_is_named_not_duplicated(gh):
     fake = gh(_Gh(listed=[{
         "url": "https://github.com/o/r/pull/3", "state": "CLOSED", "number": 3,

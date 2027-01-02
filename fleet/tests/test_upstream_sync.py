@@ -17,6 +17,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -1980,6 +1981,156 @@ def test_propose_opens_an_update_pr_ready_not_draft(monkeypatch):
     assert got.ok
     assert calls == [["pr", "create", "--head", "gbfleet/target-update-abc",
                       "--base", "main", "--title", "t", "--body", "b"]]
+
+
+def test_a_clean_update_recovers_after_its_pr_could_not_be_opened(monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    real_propose = fake.propose
+    monkeypatch.setattr(
+        propose_mod, "propose",
+        lambda repo, branch, base, **kw: propose_mod.Proposed(
+            branch=branch, reason="GitHub 502"),
+    )
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_FAILED
+    branch = upstream_sync.update_branch_name(look.target_commit)
+    pushed = _git(origin, "rev-parse", f"refs/heads/{branch}")
+    assert pushed == first.head and fake.prs == []
+
+    time.sleep(1.1)
+    monkeypatch.setattr(propose_mod, "propose", real_propose)
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_MERGED
+    assert second.head == pushed
+    assert len(fake.prs) == 1 and len(fake.proposed) == 1
+    assert fake.prs[0]["headRefName"] == branch
+    assert _git(origin, "rev-parse", f"refs/heads/{branch}") == pushed
+
+
+def test_a_watcher_stopped_between_push_and_opening_recovers_the_pushed_head(
+        monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    real_propose = fake.propose
+
+    def crash(*_a, **_kw):
+        raise RuntimeError("watcher stopped")
+
+    monkeypatch.setattr(propose_mod, "propose", crash)
+    look = _clean_look(monkeypatch, fork, target)
+    with pytest.raises(RuntimeError):
+        upstream_sync.clean_update(
+            None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+            look=look, test_command="exit 0", log=lambda _line: None,
+        )
+    branch = upstream_sync.update_branch_name(look.target_commit)
+    pushed = _git(origin, "rev-parse", f"refs/heads/{branch}")
+    assert pushed
+    time.sleep(1.1)
+    monkeypatch.setattr(propose_mod, "propose", real_propose)
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_MERGED
+    assert second.head == pushed
+    assert _git(origin, "rev-parse", f"refs/heads/{branch}") == pushed
+    assert len(fake.prs) == 1
+
+
+def test_an_update_branch_with_unrelated_commits_is_left_alone_and_named(
+        monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    branch = upstream_sync.update_branch_name(look.target_commit)
+    unrelated = _git(fork, "rev-parse", "HEAD")
+    _git(fork, "push", "origin", f"{unrelated}:refs/heads/{branch}")
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_FAILED
+    assert branch in outcome.reason
+    assert fake.prs == [] and fake.proposed == []
+    assert _git(origin, "rev-parse", f"refs/heads/{branch}") == unrelated
+
+
+def test_a_person_closed_update_pr_stays_closed_and_a_new_target_opens_its_own(
+        monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    real_propose = propose_mod.propose
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    fake_propose = fake.propose
+    setting = _fork_setting(auto_merge=False)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert len(fake.prs) == 1 and first.url == fake.prs[0]["url"]
+    pr = fake.prs[0]
+    pr["state"] = "CLOSED"
+    url, head, branch = pr["url"], first.head, first.branch
+    fake.edits.clear()
+    fake.merged.clear()
+
+
+
+    def closed_view(_repo, selector, **kw):
+        row = next((p for p in fake.prs if p["url"] == selector), None)
+        if row is None:
+            return None, "no such PR"
+        return {
+            "url": row["url"], "state": row["state"], "number": row["number"],
+            "headRefName": row["headRefName"], "baseRefName": row["baseRefName"],
+            "headRefOid": row["headRefOid"], "isCrossRepository": False,
+            "isDraft": False, "body": row.get("body", ""),
+        }, ""
+
+    monkeypatch.setattr(propose_mod, "propose", real_propose)
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    monkeypatch.setattr(propose_mod, "_existing", lambda *a: ("", ""))
+    monkeypatch.setattr(
+        propose_mod, "_existing_any",
+        lambda *a, **k: ({"url": url, "state": "CLOSED", "number": 1, "head": head}, ""),
+    )
+    monkeypatch.setattr(propose_mod, "view", closed_view)
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look, test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert second.waiting_for_person is True
+    assert "closed" in second.reason.lower()
+    assert len(fake.prs) == 1 and fake.merged == [] and fake.edits == []
+
+    # A newer target commit opens a new PR on its own branch; the closed one stays closed.
+    monkeypatch.setattr(propose_mod, "propose", fake_propose)
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look2 = _clean_look(monkeypatch, fork, target)
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=setting,
+        look=look2, test_command="exit 0", log=lambda _line: None,
+    )
+    assert third.branch != branch
+    assert len(fake.prs) == 2 and fake.prs[0]["state"] == "CLOSED"
+    assert fake.prs[1]["headRefName"] == third.branch
+    assert third.url == fake.prs[1]["url"]
 
 
 def test_noticing_runs_a_clean_update_for_a_new_target_commit(monkeypatch, tmp_path):
