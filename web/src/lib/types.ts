@@ -1658,6 +1658,7 @@ export interface TriageNegotiationQuestionRow extends TriageFeedBase {
   negotiation_id: string;
   clause_id: number | null;
   cause: string;
+  action?: string | null;
   from: { id: string; name: string | null };
   to: { id: string };
 }

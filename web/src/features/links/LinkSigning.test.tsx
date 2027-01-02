@@ -20,18 +20,18 @@ const read = (over: Partial<LinkNegotiationRead> = {}): LinkNegotiationRead => (
 });
 
 function setup(o: { read?: LinkNegotiationRead; mine?: string[]; error?: string | null; p?: LinkPage } = {}) {
-  const fns = { onSign: vi.fn(), onSendBack: vi.fn(), onAskChange: vi.fn() };
+  const fns = { onSign: vi.fn(), onSendBack: vi.fn() };
   const mine = o.mine ?? ["core"];
-  render(<LinkSigning page={o.p ?? page} read={o.read ?? read()} ownsAny={mine.length > 0}
+  const view = render(<LinkSigning page={o.p ?? page} read={o.read ?? read()} ownsAny={mine.length > 0}
     ownsBoth={mine.length === 2} mineProjectIds={mine} pending={false} error={o.error ?? null} {...fns} />);
-  return fns;
+  return { ...fns, view };
 }
 
 describe("LinkSigning", () => {
   it("signs for one owner and names who is still to sign", () => {
     const f = setup({ read: read({ signatures: [{ project_id: "core", user_id: "u", signed_at: "", contract_hash: "h1" }] }) });
     expect(screen.getByTestId("signing-who").textContent).toContain("Still to sign: LEDG");
-    fireEvent.click(screen.getByRole("button", { name: "Sign version 3" }));
+    fireEvent.click(screen.getByRole("button", { name: "Sign version 4" }));
     expect(f.onSign).toHaveBeenCalledWith("h1");
   });
 
@@ -57,10 +57,16 @@ describe("LinkSigning", () => {
     expect(t).toContain("“A” → “B”");
   });
 
-  it("shows the refusal with the current text when the contract changed", () => {
-    setup({ error: "the text changed", read: read({ clauses: [{ id: 1, position: 1, text: "Pay in 45 days", state: "agreed" }] }) });
+  it("shows the refusal with the current text and what changed when the contract moved", () => {
+    const first = read();
+    const f = setup({ read: first });
+    f.view.rerender(<LinkSigning page={page} read={read({ clauses: [{ id: 1, position: 1, text: "Pay in 45 days", state: "agreed" }] })}
+      ownsAny ownsBoth={false} mineProjectIds={["core"]} pending={false} error="the text changed"
+      onSign={f.onSign} onSendBack={f.onSendBack} />);
     expect(screen.getByTestId("signing-refused").textContent).toContain("the text changed");
     expect(screen.getByTestId("signing-text").textContent).toContain("Pay in 45 days");
+    expect(screen.getByTestId("signing-refused-changes").textContent).toContain("Pay in 30 days");
+    expect(screen.getByTestId("signing-refused-changes").textContent).toContain("Pay in 45 days");
   });
 
   it("has no buttons for a person who owns neither project", () => {
@@ -68,14 +74,11 @@ describe("LinkSigning", () => {
     expect(screen.queryAllByRole("button")).toHaveLength(0);
   });
 
-  it("in force: asks for a change, or says not signed", () => {
+  it("in force: says the version stays, and does not offer a write that would overwrite it", () => {
     const p = { ...page, state: "in_force", contract: { id: "c", version: 2, signed: true } } as unknown as LinkPage;
-    const f = setup({ p });
+    setup({ p });
     expect(screen.getByTestId("signing-in-force").textContent).toContain("Version 2 stays in force until both owners sign the next one.");
-    fireEvent.click(screen.getByRole("button", { name: "Ask for a change" }));
-    fireEvent.change(screen.getByLabelText("Contract text"), { target: { value: "v3" } });
-    fireEvent.click(screen.getByRole("button", { name: "Send" }));
-    expect(f.onAskChange).toHaveBeenCalledWith("v3");
+    expect(screen.queryByRole("button", { name: /Ask for a change|Start a contract/ })).toBeNull();
     cleanup();
     setup({ p: { ...p, contract: { id: "c", version: 1, signed: false } } as unknown as LinkPage });
     expect(screen.getByTestId("signing-in-force").textContent).toContain("not signed");

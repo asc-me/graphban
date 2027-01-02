@@ -2175,16 +2175,6 @@ export function useSendBackLinkContract(linkId: string) {
   });
 }
 
-/** "Ask for a change" / "Start a contract": the text goes to the contract route, which stores a
- *  version on the owning end or files it as a fix on the owner (GRPH-3014). */
-export function useAskLinkContractChange(linkId: string) {
-  const qc = useQueryClient();
-  return useMutation({
-    mutationFn: (body: string) => api.putLinkContract(linkId, body),
-    onSettled: () => refreshLink(qc, linkId),
-  });
-}
-
 export function useAnswerLinkClause(linkId: string) {
   const qc = useQueryClient();
   return useMutation({

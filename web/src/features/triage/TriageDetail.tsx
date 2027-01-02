@@ -6,9 +6,10 @@ import { Link, useLocation } from "react-router-dom";
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
 import { Button } from "@/components/ui/button";
 import { errorDetail } from "@/lib/errors";
-import { useAnswerLinkClause, useMyMemberships } from "@/lib/queries";
-import { LinkQuestion, type QuestionCard } from "@/features/links/LinkQuestion";
-import { LinkActionsList, type LinkLists } from "@/features/links/LinkActionsList";
+import { useAnswerLinkClause, useMyMemberships, useProjectLinks, usePutLinkActions } from "@/lib/queries";
+import { LinkQuestion, type MissingAction, type QuestionCard } from "@/features/links/LinkQuestion";
+import { LINK_ACTIONS, LinkActionsList, linkActionName, type LinkLists } from "@/features/links/LinkActionsList";
+import { useProjectCtx } from "@/features/ProjectContext";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
@@ -1021,15 +1022,58 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
 
 /** The agents' clause question, as the link page shows it (GRPH-3679): the same component. */
 function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow }) {
+  const { active } = useProjectCtx();
   const mem = useMyMemberships();
+  const links = useProjectLinks(active?.id ?? "");
   const answer = useAnswerLinkClause(row.link_id ?? "");
+  const put = usePutLinkActions(row.link_id ?? "");
   const owner = (id: string) => !!mem.data?.some((m) => m.project_id === id && m.role === "owner");
   const owned = { from: owner(row.from.id), to: owner(row.to.id) };
   const strip = (o: string) => o.replace(/^[^:]*side's text: /, "");
-  const cards: QuestionCard[] = (["from", "to"] as const).map((side, i) => ({
-    side, tag: (side === "from" ? row.from.name : null) || (side === "from" ? row.from.id : row.to.id),
-    text: strip(row.options[i] ?? ""), why: "",
-  }));
+  const toTag = (active?.id === row.to.id ? active.tag : null) || active?.tag || row.to.id;
+  const fromTag = row.from.name || row.from.id;
+  const picks = answer.data?.picks;
+  const cards: QuestionCard[] = (["from", "to"] as const).map((side, i) => {
+    const text = strip(row.options[i] ?? "");
+    const named = picks?.find((p) => p.chosen_side === side)?.user;
+    return {
+      side, tag: side === "from" ? fromTag : toTag, text, why: "",
+      ...(named ? { chosenBy: named } : {}),
+    };
+  });
+  const actionState = links.data?.results.find((r) => r.id === row.link_id)?.actions;
+  const needed = row.action ?? null;
+  let missing: MissingAction | null = null;
+  if (needed) {
+    const dirs = (["forward", "back"] as const).filter((d) => {
+      const r = actionState?.[d]?.find((x) => x.action === needed);
+      return r ? !r.on : true;
+    });
+    const can = dirs.find((d) => actionState?.[d]?.find((x) => x.action === needed)?.can_turn_on);
+    const name = linkActionName(needed);
+    if ((owned.from || owned.to) && can) {
+      missing = {
+        name, whoCan: null, pending: put.isPending,
+        onTurnOn: () => {
+          const link = links.data?.results.find((r) => r.id === row.link_id);
+          const current = (can === "forward" ? link?.forward_actions : link?.back_actions) ?? [];
+          const next = current.includes(needed) ? current : [...current, needed];
+          const needs = LINK_ACTIONS.find((a) => a.key === needed)?.needs;
+          put.mutate({ direction: can, actions: needs && !next.includes(needs) ? [...next, needs] : next });
+        },
+      };
+    } else if (dirs.length) {
+      missing = { name, whoCan: `an owner of ${can === "back" || dirs[0] === "back" ? fromTag : toTag}` };
+    }
+  }
+  const turnOn = needed && actionState
+    ? (["forward", "back"] as const).find((d) => {
+        const r = actionState[d]?.find((x) => x.action === needed);
+        return r && !r.on && r.can_turn_on;
+      })
+    : undefined;
+  const withTurnOn = (body: { clause_id: number | null; option?: string; text?: string }) =>
+    turnOn && needed ? { ...body, turn_on: { direction: turnOn, action: needed } } : body;
   const failed = row.clause_id === null;
   return (
     <div className="mt-5" data-testid="negotiation-question">
@@ -1043,10 +1087,11 @@ function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow })
       ) : (
         <LinkQuestion
           heading={row.question ?? "The agents need an answer"} cards={cards} owned={owned}
-          canAnswer={owned.from || owned.to} pending={answer.isPending}
+          canAnswer={owned.from || owned.to} pending={answer.isPending || put.isPending}
           error={answer.isError ? errorDetail(answer.error, "Could not send the answer") : null}
-          onChoose={(side) => answer.mutate({ clause_id: row.clause_id, option: side })}
-          onText={(text) => answer.mutate({ clause_id: row.clause_id, text })}
+          missing={missing}
+          onChoose={(side) => answer.mutate(withTurnOn({ clause_id: row.clause_id, option: side }))}
+          onText={(text) => answer.mutate(withTurnOn({ clause_id: row.clause_id, text }))}
         />
       )}
     </div>

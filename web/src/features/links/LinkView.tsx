@@ -4,15 +4,15 @@ import { Link, useParams } from "react-router-dom";
 import { ProjectTile } from "@/components/ProjectTile";
 import { Button } from "@/components/ui/button";
 import { LinkAgents } from "@/features/links/LinkAgents";
-import { LinkActionsList, type LinkLists } from "@/features/links/LinkActionsList";
+import { LINK_ACTIONS, LinkActionsList, linkActionName, type LinkLists } from "@/features/links/LinkActionsList";
 import { LinkClauses } from "@/features/links/LinkClauses";
-import { LinkQuestion, positionsFromClause, type QuestionCard } from "@/features/links/LinkQuestion";
+import { LinkQuestion, positionsFromClause, type MissingAction, type QuestionCard } from "@/features/links/LinkQuestion";
 import { LinkSigning } from "@/features/links/LinkSigning";
 import { useProjectCtx } from "@/features/ProjectContext";
-import type { LinkPage, LinkPageEnd } from "@/lib/api";
+import type { LinkActionState, LinkAnswerResult, LinkPage, LinkPageClause, LinkPageEnd } from "@/lib/api";
 import { errorDetail } from "@/lib/errors";
 import {
-  useAnswerLinkClause, useLinkNegotiation, useLinkPage, useMyMemberships, usePutLinkActions, useAskLinkContractChange,
+  useAnswerLinkClause, useLinkNegotiation, useLinkPage, useMyMemberships, usePutLinkActions,
   useProjectLinks, useRemoveProjectLink, useSendBackLinkContract, useSignLinkContract,
 } from "@/lib/queries";
 import { projectPath, settingsPath } from "@/lib/routes";
@@ -153,10 +153,47 @@ function ActionsSection({ page, canSee }: { page: LinkPage; canSee: boolean }) {
   );
 }
 
+function missingAction(
+  page: LinkPage, clause: LinkPageClause, state: LinkActionState | undefined,
+  ownsAny: boolean, pending: boolean, turnOn: (direction: "forward" | "back", action: string) => void,
+): MissingAction | null {
+  const action = clause.needed_action;
+  if (!action) return null;
+  const name = linkActionName(action);
+  const dirs = (["forward", "back"] as const).filter((d) => {
+    const row = state?.[d]?.find((r) => r.action === action);
+    if (row) return !row.on;
+    const list = d === "forward" ? page.link.forward_actions : page.link.back_actions;
+    return !(list ?? []).includes(action);
+  });
+  if (!dirs.length) return null;
+  if (!state) return { name, whoCan: ownsAny ? null : "an owner", pending: true };
+  const can = dirs.find((d) => state[d]?.find((r) => r.action === action)?.can_turn_on);
+  if (ownsAny && can) {
+    return {
+      name, whoCan: null, pending,
+      onTurnOn: () => turnOn(can, action),
+    };
+  }
+  const owner = (can === "back" || dirs[0] === "back" ? page.from_project : page.to_project).tag;
+  return { name, whoCan: `an owner of ${owner}` };
+}
+
+function chosenBy(
+  clause: LinkPageClause, side: "from" | "to", text: string, picks: LinkAnswerResult["picks"] | undefined,
+): string | undefined {
+  const named = picks?.find((p) => p.chosen_side === side)?.user;
+  if (named) return named;
+  if (clause.turns.some((t) => t.verb === "pick" && t.text === text)) return "an owner";
+  return undefined;
+}
+
 /** The question and the signing box: what a person acts on, above the clauses. */
 function Actions({ page }: { page: LinkPage }) {
   const id = page.link.id;
+  const { active } = useProjectCtx();
   const mem = useMyMemberships();
+  const links = useProjectLinks(active?.id ?? "");
   const mine = (mem.data ?? []).filter((m) => m.role === "owner").map((m) => m.project_id);
   const owned = { from: mine.includes(page.from_project.id), to: mine.includes(page.to_project.id) };
   const ownsAny = owned.from || owned.to;
@@ -165,16 +202,25 @@ function Actions({ page }: { page: LinkPage }) {
   const answer = useAnswerLinkClause(id);
   const sign = useSignLinkContract(id);
   const back = useSendBackLinkContract(id);
-  const change = useAskLinkContractChange(id);
-  const [picks, setPicks] = useState<Record<number, "from" | "to">>({});
+  const put = usePutLinkActions(id);
   const clause = page.state === "needs_person" ? page.clauses.find((c) => c.state === "needs_person") : undefined;
+  const actionState = links.data?.results.find((r) => r.id === page.link.id)?.actions;
   let cards: QuestionCard[] = [];
   if (clause) {
     cards = positionsFromClause(page, clause).map((c) => {
-      const picked = clause.turns.some((t) => t.verb === "pick" && t.text === c.text) || picks[clause.id] === c.side;
-      return picked ? { ...c, chosenBy: "an owner" } : c;
+      const who = chosenBy(clause, c.side, c.text, answer.data?.picks);
+      return who ? { ...c, chosenBy: who } : c;
     });
   }
+  const needed = clause?.needed_action;
+  const turnOnBody = needed && actionState
+    ? (["forward", "back"] as const).find((d) => {
+        const row = actionState[d]?.find((r) => r.action === needed);
+        return row && !row.on && row.can_turn_on;
+      })
+    : undefined;
+  const withTurnOn = (body: { clause_id: number; option?: string; text?: string }) =>
+    turnOnBody && needed ? { ...body, turn_on: { direction: turnOnBody, action: needed } } : body;
   const err = (e: unknown, fallback: string) => (e ? errorDetail(e, fallback) : null);
   const refused = sign.isError ? errorDetail(sign.error, "The text changed, so nothing was signed.") : null;
   return (
@@ -183,21 +229,25 @@ function Actions({ page }: { page: LinkPage }) {
         <LinkQuestion
           heading={`Which text stands for clause ${clause.position}?`}
           rounds={page.negotiation?.rounds}
-          cards={cards} owned={owned} canAnswer={ownsAny} pending={answer.isPending}
-          error={err(answer.error, "Could not send the answer")}
-          onChoose={(side) => answer.mutate({ clause_id: clause.id, option: side }, {
-            onSuccess: () => setPicks((p) => ({ ...p, [clause.id]: side })) })}
-          onText={(text) => answer.mutate({ clause_id: clause.id, text })}
+          cards={cards} owned={owned} canAnswer={ownsAny} pending={answer.isPending || put.isPending}
+          error={err(answer.error, "Could not send the answer") ?? err(put.error, "Could not turn the action on")}
+          missing={missingAction(page, clause, actionState, ownsAny, put.isPending, (direction, action) => {
+            const current = (direction === "forward" ? page.link.forward_actions : page.link.back_actions) ?? [];
+            const next = current.includes(action) ? current : [...current, action];
+            const needs = LINK_ACTIONS.find((a) => a.key === action)?.needs;
+            put.mutate({ direction, actions: needs && !next.includes(needs) ? [...next, needs] : next });
+          })}
+          onChoose={(side) => answer.mutate(withTurnOn({ clause_id: clause.id, option: side }))}
+          onText={(text) => answer.mutate(withTurnOn({ clause_id: clause.id, text }))}
         />
       )}
       <LinkSigning
         page={page} read={read.data} ownsAny={ownsAny} ownsBoth={owned.from && owned.to}
         mineProjectIds={mine}
-        pending={sign.isPending || back.isPending || change.isPending}
-        error={refused ?? err(back.error, "Could not send it back") ?? err(change.error, "Could not ask for the change")}
+        pending={sign.isPending || back.isPending}
+        error={refused ?? err(back.error, "Could not send it back")}
         onSign={(hash) => sign.mutate(hash)}
         onSendBack={(note) => back.mutate(note)}
-        onAskChange={(text) => change.mutate(text)}
       />
       {!ownsAny && mem.data && (
         <p data-testid="link-read-only" className="text-[13px] text-muted">An owner of one of the two projects decides.</p>

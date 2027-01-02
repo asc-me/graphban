@@ -3,8 +3,37 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import type { LinkNegotiationRead, LinkPage } from "@/lib/api";
 
+type ClauseText = { id: number; text: string; state: string };
+type Changes = NonNullable<LinkNegotiationRead["changed_since_signed"][number]["changes"]>;
+
+/** Clauses added, removed and reworded between two texts of the same contract. */
+export function diffClauses(was: ClauseText[], now: ClauseText[]): Changes {
+  const kept = (cs: ClauseText[]) => cs.filter((c) => c.state !== "dropped");
+  const then = Object.fromEntries(kept(was).map((c) => [c.id, c.text]));
+  const cur = Object.fromEntries(kept(now).map((c) => [c.id, c.text]));
+  return {
+    added: Object.keys(cur).filter((k) => !(k in then)).map((k) => cur[Number(k)] ?? cur[k]),
+    removed: Object.keys(then).filter((k) => !(k in cur)).map((k) => then[Number(k)] ?? then[k]),
+    reworded: Object.keys(cur)
+      .filter((k) => k in then && then[k] !== cur[k])
+      .map((k) => ({ was: then[k], now: cur[k] })),
+  };
+}
+
+function hasChanges(c: Changes): boolean {
+  return (c.added?.length ?? 0) + (c.removed?.length ?? 0) + (c.reworded?.length ?? 0) > 0;
+}
+
+/** The version the signatures will put in force: one past the one that is in force now. */
+export function signingVersion(page: LinkPage): string {
+  const v = page.contract?.version;
+  if (typeof v === "number") return String(v + 1);
+  if (typeof v === "string" && /^\d+$/.test(v)) return String(Number(v) + 1);
+  return "1";
+}
+
 /** What changed in the text since this person signed: clauses added, removed and reworded. */
-export function ChangeSummary({ changes }: { changes: NonNullable<LinkNegotiationRead["changed_since_signed"][number]["changes"]> }) {
+export function ChangeSummary({ changes }: { changes: Changes }) {
   const { added = [], removed = [], reworded = [] } = changes;
   return (
     <ul data-testid="signing-changes" className="list-disc space-y-0.5 pl-5 text-[13px] text-fg-2">
@@ -19,9 +48,12 @@ export function ChangeSummary({ changes }: { changes: NonNullable<LinkNegotiatio
  * Signing and the contract in force (GRPH-3679). `read` is the text as the page last fetched it;
  * signing sends its hash, and the server refuses (409) when the text has moved on. Then the page
  * refetches and shows the new text and what changed, and nothing is signed unseen.
+ *
+ * "Ask for a change" / "Start a contract" are not offered here: PUT /contract still writes a
+ * version at once (GRPH-3674). A button that overwrites the in-force contract is worse than none.
  */
 export function LinkSigning({
-  page, read, ownsAny, ownsBoth, mineProjectIds, onSign, onSendBack, onAskChange, pending, error,
+  page, read, ownsAny, ownsBoth, mineProjectIds, onSign, onSendBack, pending, error,
 }: {
   page: LinkPage;
   read: LinkNegotiationRead | undefined;
@@ -31,16 +63,28 @@ export function LinkSigning({
   mineProjectIds: string[];
   onSign: (hash: string) => void;
   onSendBack: (note: string) => void;
-  onAskChange: (note: string) => void;
   pending: boolean;
   error: string | null;
 }) {
-  const [box, setBox] = React.useState<"back" | "change" | null>(null);
+  const [box, setBox] = React.useState<"back" | null>(null);
   const [note, setNote] = React.useState("");
+  const seen = React.useRef<ClauseText[] | undefined>(undefined);
+  const [refusedDiff, setRefusedDiff] = React.useState<Changes | null>(null);
   const tag = (id: string) => (id === page.from_project.id ? page.from_project : page.to_project).tag;
   const signed = read?.signatures.map((s) => s.project_id) ?? [];
   const missing = [page.from_project.id, page.to_project.id].filter((id) => !signed.includes(id));
   const mineChanged = read?.changed_since_signed.filter((c) => mineProjectIds.includes(c.project_id) && c.changes) ?? [];
+
+  React.useEffect(() => {
+    if (!read) return;
+    if (error && seen.current) {
+      const d = diffClauses(seen.current, read.clauses);
+      setRefusedDiff(hasChanges(d) ? d : null);
+    } else if (!error) {
+      seen.current = read.clauses;
+      setRefusedDiff(null);
+    }
+  }, [read, error]);
 
   const noteBox = (label: string, send: (n: string) => void) => (
     <div className="space-y-1.5">
@@ -72,13 +116,19 @@ export function LinkSigning({
             {error} The text below is the current one; read it, then sign again.
           </div>
         )}
+        {error && refusedDiff && (
+          <div data-testid="signing-refused-changes">
+            <p className="text-[13px] font-medium text-fg">What changed:</p>
+            <ChangeSummary changes={refusedDiff} />
+          </div>
+        )}
         <ol className="list-decimal space-y-0.5 pl-5 text-[13px] text-fg" data-testid="signing-text">
           {read.clauses.filter((c) => c.state !== "dropped").map((c) => <li key={c.id}>{c.text}</li>)}
         </ol>
         {ownsAny ? (
           <div className="flex flex-wrap gap-2">
             <Button type="button" disabled={pending} onClick={() => onSign(read.contract_hash)}>
-              Sign version {page.contract ? String(page.contract.version) : "1"}
+              Sign version {signingVersion(page)}
             </Button>
             <Button type="button" variant="outline" disabled={pending} onClick={() => setBox(box === "back" ? null : "back")}>
               Send back with a note
@@ -103,13 +153,6 @@ export function LinkSigning({
               : `Version ${String(page.contract!.version)} is in force (not signed). It stays until both owners sign the next one.`
             : "This link has no contract."}
         </p>
-        {ownsAny && (
-          <Button type="button" variant="outline" disabled={pending} onClick={() => setBox(box === "change" ? null : "change")}>
-            {inForce ? "Ask for a change" : "Start a contract"}
-          </Button>
-        )}
-        {box === "change" && noteBox("Contract text", onAskChange)}
-        {error && <p role="alert" className="text-[13px] text-red-500">{error}</p>}
       </section>
     );
   }

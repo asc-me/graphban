@@ -602,6 +602,8 @@ export interface LinkPageTurn {
 export interface LinkPageClause {
   id: number; position: number; text: string; state: "open" | "agreed" | "needs_person" | "dropped";
   accepted_by: string[]; turns: LinkPageTurn[];
+  /** The link action this clause needs, when the agents stopped because it is off. */
+  needed_action?: string | null;
 }
 export interface LinkPageAgent {
   side: "from" | "to"; project_id: string; model: string; machine: string; doing: string; its_turn: boolean;

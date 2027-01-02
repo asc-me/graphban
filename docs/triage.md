@@ -233,7 +233,9 @@ projects sees it.
 ### The same component on the link page (GRPH-3679)
 
 Triage shows the clause question with the `LinkQuestion` component the link's page uses: two cards
-and a box to answer in words. Choosing a side and sending words work from either place.
+and a box to answer in words. Choosing a side and sending words work from either place. Each card
+names the project by tag or name, and after a pick it names who chose. When the clause needs an
+action that is off, the same switch (or who can turn it on) is shown.
 
 ### Answering it (GRPH-3672)
 

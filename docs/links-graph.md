@@ -147,4 +147,8 @@ agents (the one whose turn it is blinks with three moving dots), the clauses wit
 turns (a new turn slides in and its text is written out), and why nothing is running, with a
 "Set up a machine" link to Arbiter settings when no machine is set up. It polls every 3 seconds
 while agents work and every 30 otherwise. Motion is CSS only; with reduced motion on nothing moves.
-Answering, signing and changing the list are a later ticket.
+Answering, signing and changing the list are on the same page (GRPH-3679). Signing sends the
+hash of the text on screen; a refused sign shows the new text and what changed. The in-force
+line names the version that stays until both owners sign the next one. "Ask for a change" and
+"Start a contract" wait until `PUT /contract` starts a negotiation instead of writing a version
+(GRPH-3674).

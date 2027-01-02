@@ -25,6 +25,8 @@ export const ALL_LINK_ACTIONS: string[] = LINK_ACTIONS.map((a) => a.key);
 
 const NAME = Object.fromEntries(LINK_ACTIONS.map((a) => [a.key, a.name])) as Record<string, string>;
 
+export const linkActionName = (key: string) => NAME[key] ?? key;
+
 /** `actions` with `action` off and everything that needs it off too. */
 export function turnOff(actions: string[], action: string): string[] {
   const on = new Set(actions.filter((a) => a !== action));
