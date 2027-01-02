@@ -17,12 +17,14 @@ and each only after a box-push receipt has advertised its `scan_<category>` capa
 `tool_missing`, `incomplete` and `not_applicable` are sent as they are; a category with no
 record is omitted, never sent as null.
 
-`health.design` (GRPH-3463) holds `approval`, `currency`, `match`, `labels` and `rules`, each
-only after its own capability (`design_<name>`) has been advertised. `approval`, `currency`,
-`match` and `rules` carry a status and, when measured, nest fixed counts under `counts`.
-`labels` is sent flat (`{status, labelled, unprotected, …}`, the GRPH-3547 shape). No spec
-slug, title, box, Stack id, difference, reason or person is copied. With no live architecture
-spec each is `no_design`.
+`health.design` (GRPH-3463, GRPH-3478) holds `approval`, `currency`, `match`, `labels`,
+`rules` and `security_review`, each only after its own capability (`design_<name>`) has
+been advertised. `approval`, `currency`, `match`, `rules` and `security_review` carry a
+status and, when measured, nest fixed counts under `counts`. `labels` is sent flat
+(`{status, labelled, unprotected, …}`, the GRPH-3547 shape). No spec slug, title, box,
+Stack id, difference, reason, finding text, rule or person is copied. With no live
+architecture spec a P160 result is `no_design`. A project with no security review sends
+`security_review` as `not reviewed` with no counts.
 
 `inventory` is the exception to counts by severity (GRPH-3186, P152 S2 decision 11): its
 `counts` are two fixed totals, `components` and `no_licence`, of the latest complete
