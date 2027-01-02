@@ -145,3 +145,200 @@ def test_the_picker_says_who_owns_what(client, auth):
     by = {r["project_id"]: r for r in
           client.get(f"/api/projects/{a}/link-targets", headers=h2).json()["results"]}
     assert by[b]["standing"] == "owner_asked" and c not in by
+
+
+# ---- an owner of each project agrees (GRPH-3740) -----------------------------
+
+
+def _owner(*project_ids):
+    """A person who owns these projects."""
+    s = SessionLocal()
+    try:
+        uid = "usr_" + uuid.uuid4().hex[:8]
+        s.add(User(id=uid, name="o", handle=uid, email=f"{uid}@x.test", password_hash="x"))
+        s.flush()
+        for pid in project_ids:
+            s.add(Membership(user_id=uid, project_id=pid, role="owner", access="write"))
+        s.commit()
+        return {"Authorization": f"Bearer {create_access_token(uid)}"}, uid
+    finally:
+        s.close()
+
+
+def _reach(from_id):
+    from app.services import project_links as svc
+
+    s = SessionLocal()
+    try:
+        return svc.reaches(s, from_id)
+    finally:
+        s.close()
+
+
+def _triage_links(client, headers, pid):
+    rows = client.get(f"/api/projects/{pid}/triage", headers=headers).json()["rows"]
+    return [r for r in rows if r["kind"] == "project_link"]
+
+
+def _answer(client, headers, link_id, verb="accept", **body):
+    return client.post(f"/api/project-links/{link_id}/{verb}", json=body, headers=headers)
+
+
+def test_an_owner_of_only_the_linked_project_asks_and_the_asking_owner_must_agree(client, auth):
+    a, b = _pair(client, auth)  # `auth` owns both
+    h, uid = _owner(b)
+    h_a, _ = _owner(a)
+    # h owns b, can write a through membership
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=uid, project_id=a, role="member", access="write"))
+        s.commit()
+    finally:
+        s.close()
+    r = _ask(client, h, a, b)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["consent"] == "requested"
+    assert body["waiting_for_project_ids"] == [a]
+    assert _reach(a) == [] and _reach(b) == []
+    # the asker owns b, so b's owner is not asked again; a's owner is
+    assert _triage_links(client, h, b) == []
+    assert len(_triage_links(client, h_a, a)) == 1
+    # the person who asked cannot answer for a project they do not own
+    assert _answer(client, h, body["id"]).status_code == 403
+    ok = _answer(client, h_a, body["id"])
+    assert ok.status_code == 200 and ok.json()["consent"] == "live"
+    assert b in _reach(a)
+
+
+def test_an_owner_of_both_still_gets_a_live_link_from_one_call(client, auth):
+    a, b = _pair(client, auth)
+    h, _ = _owner(a, b)
+    r = _ask(client, h, a, b)
+    assert r.status_code == 201 and r.json()["consent"] == "live"
+    assert r.json()["waiting_for_project_ids"] == []
+
+
+def test_an_owner_of_neither_goes_live_only_after_an_owner_of_each_accepts(client, auth):
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, _ = _owner(a)
+    h_b, _ = _owner(b)
+    link = _ask(client, h, a, b).json()
+    assert link["consent"] == "requested"
+    assert sorted(link["waiting_for_project_ids"]) == sorted([a, b])
+    first = _answer(client, h_b, link["id"])
+    assert first.status_code == 200 and first.json()["consent"] == "requested"
+    assert first.json()["waiting_for_project_ids"] == [a]
+    assert b not in _reach(a)
+    # a project that has agreed no longer shows it; the other still does
+    assert _triage_links(client, h_b, b) == []
+    assert len(_triage_links(client, h_a, a)) == 1
+    assert _answer(client, h_b, link["id"]).status_code == 403  # already agreed
+    second = _answer(client, h_a, link["id"])
+    assert second.json()["consent"] == "live" and b in _reach(a)
+
+
+def test_either_owners_decline_ends_the_request(client, auth):
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, _ = _owner(a)
+    h_b, _ = _owner(b)
+    link = _ask(client, h, a, b).json()
+    assert _answer(client, h_b, link["id"]).status_code == 200
+    declined = _answer(client, h_a, link["id"], "decline")
+    assert declined.status_code == 200 and declined.json()["consent"] == "declined"
+    assert _reach(a) == []
+
+
+def test_each_owner_may_turn_actions_off_and_they_add_up(client, auth):
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, _ = _owner(a)
+    h_b, _ = _owner(b)
+    link = _ask(client, h, a, b, forward_actions=["read_prds", "read_tickets"]).json()
+    _answer(client, h_b, link["id"], forward_actions=["read_prds", "read_tickets"][:1])
+    done = _answer(client, h_a, link["id"], forward_actions=[])
+    assert done.status_code == 200
+    assert done.json()["forward_actions"] == []
+    assert sorted(done.json()["turned_off"]["forward"]) == ["read_prds", "read_tickets"]
+    wrong = _answer(client, h_a, link["id"], forward_actions=["open_tickets"])
+    assert wrong.status_code == 409  # already answered
+
+
+def test_widening_after_one_owner_agreed_does_not_keep_that_agreement(client, auth):
+    """Asker owns neither. A trims the back list off; the asker widens it again.
+
+    B accepting must not put the widened list live: A's earlier agreement was
+    for the trimmed list, and A never agreed to the eight (GRPH-3740 bounce)."""
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, _ = _owner(a)
+    h_b, _ = _owner(b)
+    link = _ask(client, h, a, b, back_actions=["read_prds"]).json()
+    trimmed = _answer(client, h_a, link["id"], back_actions=[])
+    assert trimmed.status_code == 200 and trimmed.json()["consent"] == "requested"
+    assert trimmed.json()["back_actions"] == []
+    widened = client.patch(f"/api/projects/{a}/links/{link['id']}",
+                           json={"back_actions": list(la.ALL_ACTIONS)}, headers=h)
+    assert widened.status_code == 200, widened.text
+    body = widened.json()
+    assert body["consent"] == "requested"
+    assert a in body["waiting_for_project_ids"]
+    assert body["from_agreed_at"] is None
+    after_b = _answer(client, h_b, link["id"])
+    assert after_b.status_code == 200, after_b.text
+    assert after_b.json()["consent"] == "requested"
+    assert _reach(a) == [] and _reach(b) == []
+    done = _answer(client, h_a, link["id"], back_actions=[])
+    assert done.status_code == 200 and done.json()["consent"] == "live"
+    assert done.json()["back_actions"] == []
+
+
+def test_asking_again_after_removal_does_not_skip_the_asking_owner(client, auth):
+    a, b = _pair(client, auth)
+    h, uid = _owner(b)
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=uid, project_id=a, role="member", access="write"))
+        s.commit()
+    finally:
+        s.close()
+    h_a, _ = _owner(a)
+    link = _ask(client, h, a, b).json()
+    _answer(client, h_a, link["id"], back_actions=[])
+    assert client.delete(f"/api/projects/{a}/links/{link['id']}", headers=h_a).status_code in (200, 204)
+    again = _ask(client, h, a, b)
+    assert again.status_code == 201
+    assert again.json()["consent"] == "requested"
+    assert again.json()["waiting_for_project_ids"] == [a]
+    assert _reach(a) == []
+
+
+def test_a_link_live_before_the_upgrade_stays_live_and_is_not_asked_about(client, auth):
+    a, b = _pair(client, auth)
+    s = SessionLocal()
+    try:
+        s.add(ProjectLink(id="pjl_old" + uuid.uuid4().hex[:6], from_project_id=a,
+                          to_project_id=b, created_by_user_id="x", consent="live"))
+        s.commit()
+    finally:
+        s.close()
+    assert b in _reach(a)
+    assert _triage_links(client, auth, a) == [] and _triage_links(client, auth, b) == []
+    row = client.get(f"/api/projects/{a}/links", headers=auth).json()["results"][0]
+    assert row["waiting_for_project_ids"] == []
+
+
+def test_the_picker_says_an_owner_is_asked_unless_the_asker_owns_both(client, auth):
+    a, b = _pair(client, auth)
+    h, uid = _owner(b)
+    s = SessionLocal()
+    try:
+        s.add(Membership(user_id=uid, project_id=a, role="member", access="write"))
+        s.commit()
+    finally:
+        s.close()
+    by = {r["project_id"]: r for r in
+          client.get(f"/api/projects/{a}/link-targets", headers=h).json()["results"]}
+    assert by[b]["standing"] == "owner_asked"

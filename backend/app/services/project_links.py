@@ -45,9 +45,10 @@ def _absent(from_project_id: str, to_project_id: str) -> str:
 REDECIDE_AFTER = timedelta(days=7)
 
 
-def _waiting(from_project_id: str, to_project_id: str) -> str:
+def _waiting(from_project_id: str, to_project_id: str, on: list[str] | None = None) -> str:
+    on = on or [to_project_id]
     return (f"the link from {from_project_id} to {to_project_id} is waiting for the "
-            f"owner of {to_project_id}")
+            f"owner of {' and the owner of '.join(on)}")
 
 
 def _declined(from_project_id: str, to_project_id: str) -> str:
@@ -79,7 +80,7 @@ def filing_state(link: ProjectLink) -> str:
     if link.removed_at is not None:
         return _gone(link.from_project_id, link.to_project_id)
     if link.consent == "requested":
-        return _waiting(link.from_project_id, link.to_project_id)
+        return _waiting(link.from_project_id, link.to_project_id, pending_project_ids(link))
     if link.consent == "declined":
         return _declined(link.from_project_id, link.to_project_id)
     return "open"
@@ -106,6 +107,9 @@ def as_dict(link: ProjectLink) -> dict:
         "made_before_owners_asked": link.made_before_owners_asked,
         "agreed_by_user_id": link.agreed_by_user_id,
         "agreed_at": _iso(link.agreed_at),
+        "from_agreed_by_user_id": link.from_agreed_by_user_id,
+        "from_agreed_at": _iso(link.from_agreed_at),
+        "waiting_for_project_ids": pending_project_ids(link),
         "decided_at": _iso(link.decided_at),
         "decided_by_user_id": link.decided_by_user_id,
         "forward_actions": list(link.forward_actions or []),
@@ -171,20 +175,43 @@ def _owns(db: Session, user_id: str | None, project_id: str) -> bool:
     return authz.project_role(db, user_id, project_id) == "owner"
 
 
+def pending_sides(link: ProjectLink) -> list[str]:
+    """Which projects' owners still have to agree to a waiting request (GRPH-3740).
+
+    `to` is the linked project, `from` the asking one. Empty for a link that is
+    live, declined or removed: a link that was live before owners were asked is
+    not asked again here."""
+    if link.removed_at is not None or link.consent != "requested":
+        return []
+    out = []
+    if link.agreed_at is None:
+        out.append("to")
+    if link.from_agreed_at is None:
+        out.append("from")
+    return out
+
+
+def pending_project_ids(link: ProjectLink) -> list[str]:
+    return [link.to_project_id if s == "to" else link.from_project_id
+            for s in pending_sides(link)]
+
+
 def _ask(db: Session, link: ProjectLink, *, user_id) -> None:
-    """Set the consent of a link being asked for now: live and agreed when the
-    asker is the signed-in owner of the linked project, else a request."""
+    """Set the consent of a link being asked for now (GRPH-3740).
+
+    Asking counts as agreeing for each project the signed-in asker owns. The link
+    is live when that is both projects, else a request that waits on an owner of
+    each project that is left. A key or an agent never agrees for anyone."""
     now = datetime.now(timezone.utc)
     link.decided_at = None
     link.decided_by_user_id = None
-    if _owns(db, user_id, link.to_project_id):
-        link.consent = "live"
-        link.agreed_by_user_id = user_id
-        link.agreed_at = now
-    else:
-        link.consent = "requested"
-        link.agreed_by_user_id = None
-        link.agreed_at = None
+    own_to = _owns(db, user_id, link.to_project_id)
+    own_from = _owns(db, user_id, link.from_project_id)
+    link.agreed_by_user_id = user_id if own_to else None
+    link.agreed_at = now if own_to else None
+    link.from_agreed_by_user_id = user_id if own_from else None
+    link.from_agreed_at = now if own_from else None
+    link.consent = "live" if own_to and own_from else "requested"
 
 
 def _set_asked(link: ProjectLink, forward, back, agree_contract) -> None:
@@ -319,6 +346,12 @@ def turned_off_words(link: ProjectLink) -> dict:
             "back": [la.words(a) for a in link.turned_off_back or []]}
 
 
+def _list_widened(before, after) -> bool:
+    """True when `after` names an action `before` did not."""
+    old = set(before or [])
+    return any(a not in old for a in (after or []))
+
+
 def change_request(db: Session, link: ProjectLink, *, user_id: str,
                    forward_actions: list[str] | None = None,
                    back_actions: list[str] | None = None,
@@ -326,7 +359,9 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
     """The asker changes a request until it is answered (GRPH-3667).
 
     Only the person who asked, and only while it is still `requested`. A list or
-    choice left out stays as it was. Raises `PermissionError` for anyone else and
+    choice left out stays as it was. Widening a list after an owner of a project
+    the asker does not own has agreed clears that agreement, so the owner is
+    asked again (GRPH-3740). Raises `PermissionError` for anyone else and
     `ValueError` when the request is not waiting."""
     from app.services import link_actions as la
 
@@ -334,10 +369,20 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
         raise ValueError(filing_state(link))
     if not user_id or link.created_by_user_id != user_id:
         raise PermissionError("only the person who asked can change the request")
+    before_forward = list(link.forward_actions or [])
+    before_back = list(link.back_actions or [])
     _check_lists(forward_actions, back_actions)
     la.write_lists(link, forward=forward_actions, back=back_actions)
     if agree_contract is not None:
         link.agree_contract = bool(agree_contract)
+    if (_list_widened(before_forward, link.forward_actions)
+            or _list_widened(before_back, link.back_actions)):
+        if not _owns(db, user_id, link.from_project_id):
+            link.from_agreed_by_user_id = None
+            link.from_agreed_at = None
+        if not _owns(db, user_id, link.to_project_id):
+            link.agreed_by_user_id = None
+            link.agreed_at = None
     db.commit()
     db.refresh(link)
     return link
@@ -345,19 +390,25 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
 
 def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool,
            forward_actions: list[str] | None = None,
-           back_actions: list[str] | None = None) -> bool:
-    """The owner of the linked project answers a request. True when this call decided.
+           back_actions: list[str] | None = None,
+           sides: tuple[str, ...] = ("to",)) -> bool:
+    """An owner answers a request for the projects in `sides`. True when this call decided.
 
-    On accept the owner may pass a list for either direction. It may turn
-    actions off; naming one that was not asked for raises `ValueError`. What was
-    turned off is stored so the asker can be told. A list left out keeps what was asked.
+    A link goes live once an owner of each project has agreed (GRPH-3740): an
+    accept for one side leaves the request waiting on the other. A decline from
+    either owner ends it. On accept the owner may pass a list for either
+    direction. It may turn actions off; naming one that was not asked for raises
+    `ValueError`. What was turned off is kept, with what the other owner turned off,
+    so the asker can be told. A list left out keeps what was asked.
 
-    The caller has checked that `user_id` is a signed-in owner of `to_project_id`.
-    Anything but a waiting request changes nothing and returns False.
+    The caller has checked that `user_id` is a signed-in owner of each project in
+    `sides` and that each is still to answer. Anything but a waiting request
+    changes nothing and returns False.
     """
     if link.removed_at is not None:
         return False
-    if link.consent != "requested" and not (link.made_before_owners_asked and accept):
+    legacy = link.made_before_owners_asked and accept
+    if link.consent != "requested" and not legacy:
         return False
     from app.services import link_actions as la
 
@@ -374,22 +425,42 @@ def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool,
                     f"was not asked for in the {direction} direction")
             trimmed[direction] = (asked, la.normalise(given))
     now = datetime.now(timezone.utc)
-    link.decided_at = now
-    link.decided_by_user_id = user_id
     for direction, (asked, kept) in trimmed.items():
         setattr(link, f"{direction}_actions", kept)
-        setattr(link, f"turned_off_{direction}", [a for a in asked if a not in kept])
+        before = list(getattr(link, f"turned_off_{direction}") or [])
+        setattr(link, f"turned_off_{direction}",
+                before + [a for a in asked if a not in kept and a not in before])
     if accept:
-        link.consent = "live"
-        link.agreed_by_user_id = user_id
-        link.agreed_at = now
+        if "to" in sides:
+            link.agreed_by_user_id = user_id
+            link.agreed_at = now
+        if "from" in sides:
+            link.from_agreed_by_user_id = user_id
+            link.from_agreed_at = now
+        if link.consent == "requested" and not pending_sides(link):
+            link.consent = "live"
+        if link.consent == "live":
+            link.decided_at = now
+            link.decided_by_user_id = user_id
     else:
+        link.decided_at = now
+        link.decided_by_user_id = user_id
         link.consent = "declined"
     db.commit()
     db.refresh(link)
     if accept:
         negotiations.check_link(db, link)
     return True
+
+
+def answering_sides(db: Session, link: ProjectLink, user_id: str | None) -> tuple[str, ...]:
+    """The sides of a waiting request this signed-in person may answer: the pending
+    ones whose project they own. A link made before owners were asked is answered
+    by the owner of the linked project only."""
+    if link.made_before_owners_asked and link.removed_at is None:
+        return ("to",) if _owns(db, user_id, link.to_project_id) else ()
+    return tuple(s for s in pending_sides(link)
+                 if _owns(db, user_id, link.to_project_id if s == "to" else link.from_project_id))
 
 
 def _require_remover(*, agent_id, key_id, user_id) -> None:
@@ -657,8 +728,8 @@ def link_targets(db: Session, project_id: str, user_id: str) -> list[dict]:
     """The projects this person could link `project_id` to, each with what would
     happen (GRPH-3667). Only projects the person can already read are named.
 
-    `standing` is `you_own` (live at once), `owner_asked` (a request goes to its
-    owner) or `cannot` with a `reason`."""
+    `standing` is `you_own` (you own both projects: live at once), `owner_asked` (a
+    request goes to an owner of each project you do not own) or `cannot` with a `reason`."""
     from app.security import authz
 
     out = []
@@ -688,7 +759,8 @@ def link_targets(db: Session, project_id: str, user_id: str) -> list[dict]:
                     _refuse_if_declined_too_soon(row)
                 except Validation as e:
                     entry.update(standing="cannot", reason=str(e))
-            if entry["standing"] == "owner_asked" and _owns(db, user_id, pid):
+            if entry["standing"] == "owner_asked" and _owns(db, user_id, pid) \
+                    and _owns(db, user_id, project_id):
                 entry["standing"] = "you_own"
         out.append(entry)
     out.sort(key=lambda e: (e["name"] or "").lower())

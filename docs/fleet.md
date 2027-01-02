@@ -955,7 +955,9 @@ Fleet shows only what is running: live agents, and running drains in the Wave ta
 
 The project setting `review_key_rule` is `advise` (default) or `enforce`. At `enforce`, a reviewer on the same API key as any author of the item, or on the renewed form of that key, is refused at `claim_review` and at `sign_off`; two seats on one key no longer make it independent. The refusal names the rule and says to get a review key (a drain mints one per reviewer). At `advise` nothing is refused that is accepted today.
 
-At `advise`, a review on the build's key is accepted and marked "same key as the build": a note on the item and a `review_same_key` activity event. Settings → Project → Review key shows how many of the last 14 days' reviews used the same key, a different key or an unrecorded one (`not_recorded`, never counted as different), and which drains still produce same-key reviews. Only a signed-in project owner or admin changes the level; an agent never does. Switching to `enforce` leaves an item already in review in place; it waits for a reviewer on another key. Existing projects stay at `advise`; new projects also start at `advise` until the released fleet version supports `enforce`, and creating a project shows the setting.
+**Release note (GRPH-3505):** a project created from this release on starts at `enforce`, and creating it shows the setting. Every existing project stays at `advise` and its drains finish items as before; the owner or an admin switches each one (`PUT /api/projects/{id}/review-key`). An item already in review when `enforce` is switched on keeps its place and waits for a reviewer on another key.
+
+At `advise`, a review on the build's key is accepted and marked "same key as the build": a note on the item and a `review_same_key` activity event. Settings → Project → Review key shows how many of the last 14 days' reviews used the same key, a different key or an unrecorded one (`not_recorded`, never counted as different), and which drains still produce same-key reviews. Only a signed-in project owner or admin changes the level; an agent never does. Switching to `enforce` leaves an item already in review in place; it waits for a reviewer on another key. Existing projects stay at `advise`; new projects start at `enforce`, and creating a project shows the setting.
 
 A drain mints a review-seat key per reviewer. That key authenticates no one once the item leaves review, its seat is revoked or its wave ends, the unused seat expires, or one day passes since it was made. The server checks this on every call.
 
@@ -968,3 +970,14 @@ The key that counts is the one the agent registered on. The item keeps each auth
 ### The negotiation key (GRPH-3670)
 
 `negotiations.mint_key(negotiation_id, side)` mints the key one side's agent takes its turn with: read-and-write scope with no `gate`, no fleet role, 20 minutes. It is refused unless it is that side's turn. The key is an allowlist (`authz.require_negotiation_key_call`, rule `keys.negotiation_limited`) and is shown `get_negotiation` and `take_turn`; see `docs/mcp.md`. It ends when the turn is stored, when the negotiation stops, or at expiry.
+
+## A pull request link that could not be recorded (GRPH-3741)
+
+When the server refuses the `pr_opened` post, the drain logs `pr_link_refused` with the
+ticket, the pull request and the server's own reason, and the `review_waits_on_pr` line
+carries the same reason. A ticket that stays in this wait for more than three cycles raises
+one `drain_notice` event naming what is missing. A later wave of the same drain may record
+the pull request link when its key has declared as a host of that drain (`POST
+/api/fleet/drain-host`); `_key_supervises_seat` is unchanged, so a later wave still cannot
+plant `cut_from` on an item an earlier wave cut. A key of another project, or a later wave
+that has not declared on that drain, is still refused.

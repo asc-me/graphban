@@ -1,6 +1,6 @@
 """negotiation keys: the negotiation, side and round a key's one turn is bound to (GRPH-3670).
 
-Revision ID: 0388
+Revision ID: 0389
 Revises: 0388
 """
 from typing import Sequence, Union

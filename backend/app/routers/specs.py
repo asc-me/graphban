@@ -9,7 +9,7 @@ record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 """
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,7 @@ from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
+from app.services import spec_checks as checks_svc
 from app.services import spec_evidence as evidence_svc
 from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
@@ -429,6 +430,17 @@ def reviews_waiting(project_id: str, db: Session = Depends(get_db),
     their newest version. Read by `gban fleet until --on spec-review`."""
     _require_access(db, who, project_id, write=False)
     return _call(reviews_svc.waiting, db, project_id=project_id)
+
+
+@router.get("/reviews/checks")
+def reviews_checks(project_id: str, path: list[str] = Query(default=[]), prd_id: str | None = None,
+                   db: Session = Depends(get_db),
+                   who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The reviewed live specs a change must be checked against (GRPH-3473): it touches
+    code a spec cites (`path`, repeated) or its `prd_id` changes the spec."""
+    _require_access(db, who, project_id, write=False)
+    return _call(checks_svc.checks_for_change, db, project_id=project_id, paths=path,
+                 prd_id=prd_id)
 
 
 @router.get("/{slug}/security-review")

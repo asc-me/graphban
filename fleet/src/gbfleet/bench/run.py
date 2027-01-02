@@ -169,6 +169,24 @@ class Result:
     run: int = 1
 
 
+def child_tokens(child: object, adapter: str) -> int | None:
+    """Tokens a child's own stdout reports (in + out), or None when it reports none.
+
+    Read through the adapter's `result_facts`, so a vendor with no reader stays None, never
+    zero (GRPH-3701: OpenCode posted none before)."""
+    from ..adapters import result_facts
+
+    reader = getattr(child, "stdout_text", None)
+    if not callable(reader):
+        return None
+    try:
+        facts = result_facts(adapter.partition(":")[0], reader())
+    except Exception:  # noqa: BLE001 - an unreadable log is unknown spend, not a crash
+        return None
+    parts = [facts[k] for k in ("tokens_in", "tokens_out") if isinstance(facts.get(k), int)]
+    return sum(parts) if parts else None
+
+
 def _launch_outcome(exc: BaseException) -> tuple[str, str]:
     """`(outcome, detail)` for a child that died before `register_agent`.
 
@@ -690,7 +708,12 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                                       run=r))
                 continue
             task_repo = repo_for(p.task) if repo_for else repo
-            task_start = _reseating(start, lambda tid=seat_id: fresh_seat(tid))
+            started: list = []
+
+            def remember(*a, _start=_reseating(start, lambda tid=seat_id: fresh_seat(tid)), **kw):
+                started.append(_start(*a, **kw))
+                return started[-1]
+            task_start = remember
             if p.task.kind == "review":
                 res = _run_review(p.task, code, repo=task_repo, scratch=scratch, start=task_start,
                                   limits=limits, clock=clock, sleep=sleep, cut=cut, stop=stop,
@@ -702,6 +725,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                                 limits=limits, wave=wave, clock=clock, sleep=sleep, cut=cut,
                                 stop=stop, reap=reap)
             res.run = r
+            if res.tokens is None and started:
+                res.tokens = child_tokens(started[-1], plan.adapter)
             results.append(res)
             discard_cut(task_repo)
     by_id = {p.task.id: p.task for p in plan.tasks}
@@ -710,6 +735,7 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
     post = {**ident, "adapter": plan.adapter.split(":")[0], "gbfleet_version": gbfleet_version,
             "outcomes": [{"task_id": rec.task_id, "run": rec.run, "outcome": rec.outcome,
                           "capabilities": list(by_id[rec.task_id].capabilities),
+                          "size_band": by_id[rec.task_id].size_band,
                           "tokens": rec.tokens, "wall_seconds": rec.wall_seconds,
                           **({"kind": "review", "expect": by_id[rec.task_id].expect}
                              if by_id[rec.task_id].kind == "review" else {}),
