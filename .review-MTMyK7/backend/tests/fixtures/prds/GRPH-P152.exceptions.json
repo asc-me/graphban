@@ -1,0 +1,15 @@
+{
+  "exceptions": [],
+  "expected_links": [
+    {
+      "section": "S2. Scanner scripts",
+      "depends_on": "S1. Categories and the scan record",
+      "reason": "Each script writes a record in one of the four categories S1 adds to `CATEGORIES` (GRPH-3167)."
+    },
+    {
+      "section": "S3. Scan health in the stack report",
+      "depends_on": "S1. Categories and the scan record",
+      "reason": "Scan health sends each new category S1 adds (GRPH-3167)."
+    }
+  ]
+}

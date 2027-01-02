@@ -1,0 +1,28 @@
+{
+  "version": "0.8.45rc10",
+  "skills": [
+    "graphban-answer",
+    "graphban-arbiter",
+    "graphban-branching",
+    "graphban-ci-audit",
+    "graphban-ci-speed",
+    "graphban-delegation",
+    "graphban-grill",
+    "graphban-orient",
+    "graphban-prd",
+    "graphban-prove",
+    "graphban-red-ci",
+    "graphban-report",
+    "graphban-review",
+    "graphban-rules-import",
+    "graphban-rules-recommend",
+    "graphban-scan",
+    "graphban-ship",
+    "graphban-slowdowns",
+    "graphban-spec-review",
+    "graphban-unstick",
+    "graphban-wave",
+    "graphban-work",
+    "watch-wave"
+  ]
+}

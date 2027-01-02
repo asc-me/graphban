@@ -1,0 +1,16 @@
+{
+  "exceptions": [
+    {
+      "section": "Terminal list",
+      "rule": "5",
+      "reason": "The dry-run placed only cli/src/gban/harness.py and did not set thin. `gban harness list` is that one command. Listed until the proposal is flagged thin or names a second path."
+    }
+  ],
+  "expected_links": [
+    {
+      "section": "Test",
+      "depends_on": "One harness roster",
+      "reason": "The acceptance says a harness that isn't installed exits non-zero. That is the state `installed`, which One harness roster defines, and the sentence is in the clause rather than a backticked name."
+    }
+  ]
+}

@@ -1,0 +1,274 @@
+# The preference matrix (PRD-37 D2): what runs which kind of work, and what proved it.
+#
+# FACTS ONLY. Taste lives in a user's profile (server-side, PRD-37 D3) and constraints in a
+# project's policy (D4); this file states which harness × model pairs are verified, for what,
+# with the item that proved it. A row moves to `verified` or `failed` by a commit naming the
+# item — never by a job. TOML because gbfleet is httpx-thin by requirement (PRD-22 D-e) and
+# `tomllib` is in the standard library; PRD-37 wrote "yaml" before that constraint was checked.
+#
+# status: verified | unverified | failed | unregistered (the harness has no adapter in ADAPTERS,
+#         which is a fact worth a row rather than a silence — codex until GRPH-2324, qwen-code
+#         until its adapter landed).
+# evidence: newest LAST. `status` is read against the newest entry; history stays here.
+#           An entry may name `capability` (PRD-41 D10); the newest entry naming a capability
+#           is that capability's status, else the row's status.
+# price_per_mtoken_in / price_per_mtoken_out: optional (D19). Currency appears in the
+#           explanation only where a row carries them.
+# order: preference within a tier when scores tie (after verified-over-unverified and the
+#        user's own defaults order — PRD-37 D6).
+# cost_class: local | cheap | frontier  →  cost axis 1.0 | 0.6 | 0.2.
+
+[[rows]]
+harness = "gbagent"
+model = "qwen3.6:35b-a3b-coding-mtp-det"
+vendor = "gbagent"
+lane = "any"
+tier = "cheap"
+status = "verified"
+order = 1
+cost_class = "local"
+local = true
+evidence = [
+  { item = "GRPH-497", date = "2026-08-25", outcome = "signed_off", note = "PRD-24 acceptance walk 4: a correct fix, 9 tests with controls" },
+  { item = "GRPH-720", date = "2026-09-05", outcome = "review", note = "PRD-36 criterion 18: bound seat, doc item, moved to review in 35s" },
+  { item = "GRPH-722", date = "2026-09-05", outcome = "review", note = "PRD-36 criterion 18 second pass: spawn echoed assigned=claimed" },
+]
+
+[[rows]]
+harness = "gbagent"
+model = "qwen3-coder:30b"
+vendor = "gbagent"
+lane = "any"
+tier = "cheap"
+status = "failed"
+order = 9
+cost_class = "local"
+local = true
+evidence = [
+  { item = "GRPH-497", date = "2026-08-25", outcome = "failed", note = "PRD-24 acceptance walks 1-3: 93 min, zero usable lines, three distinct failures" },
+]
+
+[[rows]]
+harness = "claude"
+model = "opus"
+vendor = "anthropic"
+lane = "any"
+tier = "frontier"
+status = "unverified"
+order = 1
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+harness = "claude"
+model = "opus"
+vendor = "anthropic"
+lane = "any"
+tier = "frontier"
+status = "unverified"
+order = 1
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+harness = "claude"
+model = "sonnet"
+vendor = "anthropic"
+lane = "any"
+tier = "cheap"
+status = "unverified"
+order = 2
+cost_class = "cheap"
+local = false
+evidence = []
+
+[[rows]]
+harness = "grok"
+model = "grok-4.7"
+vendor = "xai"
+lane = "any"
+tier = "frontier"
+status = "unverified"
+order = 2
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+harness = "grok"
+model = "grok-4.7"
+vendor = "xai"
+lane = "any"
+tier = "frontier"
+status = "unverified"
+order = 2
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+# GRPH-P118 / GRPH-2340: the S tier, above frontier. Fable at high reasoning effort through
+# `claude --model fable --effort high` (GRPH-2338 wired the effort). No item has been built
+# by an S child yet, so the row is unverified; the bench benches it like any other pair.
+harness = "claude"
+model = "fable"
+vendor = "anthropic"
+lane = "any"
+tier = "s"
+effort = "high"
+status = "unverified"
+order = 1
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+# GRPH-2340: grok-4.7 (what `grok models` now defaults to) at `--reasoning-effort high`.
+# grok passes the effort through unvalidated (see adapters/grok.py): the binary accepts any
+# value without complaint, so nothing has checked that `high` is one it acts on.
+# The frontier grok row moved from grok-4.5 to grok-4.7 in the same change.
+harness = "grok"
+model = "grok-4.7"
+vendor = "xai"
+lane = "any"
+tier = "s"
+effort = "high"
+status = "unverified"
+order = 2
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+harness = "cursor-agent"
+model = "composer-2.5"
+vendor = "cursor"
+lane = "any"
+tier = "cheap"
+status = "unverified"
+order = 3
+cost_class = "cheap"
+local = false
+evidence = []
+
+[[rows]]
+# Adapter registered by GRPH-2324 against codex-cli 0.174.0. The launch and MCP delivery were
+# run live against a stub server, not against a wave, so no outcome exists yet: unverified.
+# GRPH-2341 (GRPH-P118): moved to the S tier as Sol at high effort. `codex exec -m gpt-6.2-sol
+# -c model_reasoning_effort="high"` was run headless on a ChatGPT account (exit 0, 7 s,
+# turn.completed with usage). The adapter checks the model and effort against
+# `codex debug models` and the API's level list at drain startup and at every spawn.
+harness = "codex"
+model = "gpt-6.2-sol"
+vendor = "openai"
+lane = "any"
+tier = "s"
+effort = "high"
+status = "unverified"
+order = 3
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+# Adapter landed 2026-09-05 (PRD-37 D13). Model left empty because this walk never recorded
+# which model answered — qwen 0.23.0 replaces an unknown -m silently with its configured
+# default, and at the time that was believed unobservable. It is not: see the row below.
+#
+# What the fleet's own child logs show (1489 children with a readable stream, 2026-09-28):
+# init.model was qwen3.7-plus 1488 times and qwen3.8-max once. So in practice this row has
+# been measuring qwen3.7-plus, and every measured cell recorded against `alibaba` + model ""
+# is a cell about that model. The row still says "" rather than qwen3.7-plus because nothing
+# measured the model for THIS walk specifically, and a name here would be a guess dressed as
+# attribution. GRPH-982 makes the attribution real; rename the row then, not before.
+harness = "qwen-code"
+model = ""
+vendor = "alibaba"
+lane = "any"
+tier = "cheap"
+status = "verified"
+order = 4
+cost_class = "cheap"
+local = false
+evidence = [
+  { item = "GRPH-731", date = "2026-09-05", outcome = "review", note = "spawn walk on the deployed box: registered on the bound seat in 12s, claimed, appended the doc section, committed and pushed gb/p37walk3-1, moved the item to review in 61s" },
+]
+
+[[rows]]
+# GRPH-982, measured 2026-09-28. The model qwen-code actually ran IS observable, which the
+# row above assumed it was not. The adapter already launches children with `-o json`, and the
+# first event of that stream is `{"type":"system","subtype":"init",...,"model":"<name>"}`
+# carrying the EFFECTIVE model, not an echo of argv. The control proves the difference:
+#
+#   qwen -m qwen3.8-max                 -> init.model = "qwen3.8-max"
+#   qwen -m definitely-not-a-model-zzz  -> init.model = "qwen3.7-plus"   (the silent default)
+#
+# So a named model in this row is checkable against what ran. It is not checkable BEFORE a
+# spawn — there is still no listing flag, so `known_models` stays None ("cannot be asked")
+# and a wrong name is still not refused. What changed is that the substitution is no longer
+# invisible after the fact.
+#
+# `status` stays unverified, and the gap is wider than "no walk yet": across 1489 measured
+# children exactly ONE ran this model. Every other qwen attempt on this machine — and so all
+# 123 measured cells, all of them filed under model "" — is evidence about qwen3.7-plus.
+# Nothing reads init.model yet, so no attempt is attributed to a model at all; that wiring is
+# GRPH-982. Do not promote this row on the strength of a wave whose children were not
+# measured, and do not read the row above as covering it.
+harness = "qwen-code"
+model = "qwen3.8-max"
+vendor = "alibaba"
+lane = "any"
+tier = "cheap"
+status = "unverified"
+order = 5
+cost_class = "cheap"
+local = false
+evidence = []
+
+[[rows]]
+# Adapter landed 2026-10-13 against agy 1.3.5 on macOS. Flags, seat path, serverUrl
+# rewrite, stdin-without --print, models listing, and --effort enum were read off
+# the binary. No item has been built by an agy child, so both rows stay unverified.
+# GRPH-2295 (2026-12-07): agy 1.5.25 lists only gemini-4-hydrogen-{low,medium,high,xhigh};
+# the cheap row moved onto gemini-4-hydrogen-high, the frontier row below onto -xhigh.
+harness = "agy"
+model = "gemini-4-hydrogen-high"
+vendor = "google"
+lane = "any"
+tier = "cheap"
+status = "unverified"
+order = 6
+cost_class = "cheap"
+local = false
+evidence = []
+
+[[rows]]
+# GRPH-2295 (2026-12-07): gemini-4-hydrogen-xhigh, the top effort agy 1.5.25 lists.
+harness = "agy"
+model = "gemini-4-hydrogen-xhigh"
+vendor = "google"
+lane = "any"
+tier = "frontier"
+status = "unverified"
+order = 6
+cost_class = "frontier"
+local = false
+evidence = []
+
+[[rows]]
+# Adapter landed 2026-10-14 against dsh 0.2.0-rc.2 on macOS (DeepSeek Harness.app).
+# Headless flags, --patch overlay, stdin, JSON usage, and deepseek-account (the
+# desktop login; deepseek-official failed MISSING_CREDENTIAL) were read off the
+# binary. No item has been built by a dsh child, so the row stays unverified.
+harness = "dsh"
+model = "deepseek-flash"
+vendor = "deepseek"
+lane = "any"
+tier = "cheap"
+status = "unverified"
+order = 7
+cost_class = "cheap"
+local = false
+evidence = []

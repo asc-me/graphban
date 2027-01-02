@@ -1,0 +1,301 @@
+"""Contract negotiation between the two sides of a project link (GRPH-P174).
+
+Stores a negotiation, its clauses and one turn row per answer, and decides who may take a
+turn. No agent, key or page yet. Sides are `from` and `to`, the link's two directions.
+
+Rules:
+- `take_turn` saves a side's answers and any new clauses in one transaction, then passes the
+  turn. The negotiation row is locked first, so two turns sent together store one.
+- A turn from the side whose turn it isn't is refused, as is one that leaves a clause waiting
+  for that side unanswered, or refuses without a reason. Refused turns store nothing.
+- A clause is agreed when both sides accepted the same text. Writing text counts as
+  accepting it; countering an agreed clause opens it again.
+- When every kept clause is agreed the state is `ready_to_sign`.
+- Removing the link stops an open negotiation and keeps its rows (`stop_for_link`).
+- `rounds` counts stored turns, for the limits a later ticket sets.
+- A live link whose "agree a contract" choice is on gets a negotiation (`begin_for_link`). It
+  is `waiting_for_work` until `shared_work.find` lists something, then `running` with the
+  linking (`from`) side first. A contract already on the link becomes the first clauses,
+  already agreed, so only changes are discussed (GRPH-3669). `recheck_project` is the one
+  hook the ticket, PRD, dependency and PRD-join writers call.
+"""
+# area: core
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.errors import NotFound, Validation
+from app.models import ContractClause, ContractNegotiation, ContractTurn, ProjectLink
+
+SIDES = ("from", "to")
+VERBS = ("propose", "accept", "counter", "refuse")
+OPEN_STATES = ("waiting_for_work", "running", "needs_person", "ready_to_sign")
+TURN_STATES = ("waiting_for_work", "running")
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _other(side: str) -> str:
+    return "to" if side == "from" else "from"
+
+
+def _check_side(side: str) -> None:
+    if side not in SIDES:
+        raise Validation("side must be 'from' or 'to'")
+
+
+def open_negotiation(db: Session, link_id: str) -> ContractNegotiation | None:
+    return db.scalar(select(ContractNegotiation).where(
+        ContractNegotiation.link_id == link_id,
+        ContractNegotiation.state.in_(OPEN_STATES)))
+
+
+def start(db: Session, *, link_id: str, first_side: str = "from",
+          base_contract_version: str = "") -> ContractNegotiation:
+    """Open a negotiation on a live link. A link has at most one open."""
+    _check_side(first_side)
+    link = db.get(ProjectLink, link_id)
+    if link is None or link.removed_at is not None:
+        raise NotFound(f"no live link {link_id}")
+    if open_negotiation(db, link_id) is not None:
+        raise Validation("this link already has an open negotiation")
+    neg = ContractNegotiation(
+        id=f"neg_{uuid.uuid4().hex[:12]}", link_id=link_id,
+        base_contract_version=base_contract_version, state="waiting_for_work",
+        turn_side=first_side, created_at=_now(), updated_at=_now())
+    db.add(neg)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise Validation("this link already has an open negotiation") from None
+    return neg
+
+
+_BULLET = re.compile(r"(?:[-*+]|\d+[.)])\s+(.*)")
+
+
+def contract_rules(body: str) -> list[str]:
+    """The rules of a contract text: its list items, else its paragraphs. Headings are not rules."""
+    bullets: list[list[str]] = []
+    paragraphs: list[str] = []
+    for block in re.split(r"\n\s*\n", body or ""):
+        para: list[str] = []
+        in_list = any(_BULLET.match(ln.strip()) for ln in block.splitlines())
+        for line in (ln.strip() for ln in block.splitlines()):
+            if not line or line.startswith("#"):
+                continue
+            m = _BULLET.match(line)
+            if m:
+                bullets.append([m.group(1).strip()])
+            elif bullets and in_list:
+                bullets[-1].append(line)
+            else:
+                para.append(line)
+        if para:
+            paragraphs.append(" ".join(para))
+    rules = [" ".join(b) for b in bullets]
+    return rules or paragraphs
+
+
+def _seed_from_contract(db: Session, neg: ContractNegotiation, link: ProjectLink) -> None:
+    from app.services import documents as documents_svc
+    from app.services import project_links as links_svc
+
+    doc = links_svc.load_contract(db, link, missing="soft")
+    if doc is None:
+        return
+    neg.base_contract_version = str(doc.version)
+    for position, text in enumerate(contract_rules(documents_svc.body_text(doc)), start=1):
+        db.add(ContractClause(
+            negotiation_id=neg.id, position=position, text=text, written_by_side="to",
+            state="agreed", accepted_by=list(SIDES)))
+
+
+def begin_for_link(db: Session, link: ProjectLink) -> ContractNegotiation | None:
+    """The link's open negotiation, made if it has none. None when the link is not live or
+    its contract choice is off. Commits only when it makes one."""
+    if link.removed_at is not None or not link.is_live or not link.agree_contract:
+        return None
+    neg = open_negotiation(db, link.id)
+    if neg is not None:
+        return neg
+    try:
+        neg = ContractNegotiation(
+            id=f"neg_{uuid.uuid4().hex[:12]}", link_id=link.id, state="waiting_for_work",
+            turn_side="from", created_at=_now(), updated_at=_now())
+        db.add(neg)
+        db.flush()
+        _seed_from_contract(db, neg, link)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return open_negotiation(db, link.id)
+    return neg
+
+
+def check_link(db: Session, link: ProjectLink) -> ContractNegotiation | None:
+    """Begin the link's negotiation if needed, and move a waiting one to running when there
+    is shared work. The linking side goes first."""
+    neg = begin_for_link(db, link)
+    if neg is None or neg.state != "waiting_for_work":
+        return neg
+    from app.services import shared_work
+
+    if shared_work.find(db, link):
+        neg.state, neg.turn_side, neg.updated_at = "running", "from", _now()
+        db.commit()
+    return neg
+
+
+def recheck_project(db: Session, project_id: str) -> None:
+    """Called after a ticket or PRD is made or its text changes, or a dependency or PRD join
+    is made. One query for a project with no live link that agrees a contract. Never raises:
+    the write it follows is already committed."""
+    try:
+        links = list(db.scalars(select(ProjectLink).where(
+            ProjectLink.removed_at.is_(None), ProjectLink.consent == "live",
+            ProjectLink.agree_contract.is_(True),
+            or_(ProjectLink.from_project_id == project_id,
+                ProjectLink.to_project_id == project_id))))
+        for link in links:
+            check_link(db, link)
+    except Exception:  # noqa: BLE001 - a hook must not fail the write it follows
+        db.rollback()
+        logging.getLogger(__name__).exception("negotiation recheck failed for %s", project_id)
+
+
+def clauses(db: Session, negotiation_id: str) -> list[ContractClause]:
+    return list(db.scalars(select(ContractClause).where(
+        ContractClause.negotiation_id == negotiation_id).order_by(ContractClause.position)))
+
+
+def turns(db: Session, negotiation_id: str) -> list[ContractTurn]:
+    return list(db.scalars(select(ContractTurn).where(
+        ContractTurn.negotiation_id == negotiation_id).order_by(ContractTurn.id)))
+
+
+def waiting_for(clause: ContractClause, side: str) -> bool:
+    """An open clause whose current text this side has not accepted."""
+    return clause.state == "open" and side not in (clause.accepted_by or [])
+
+
+def take_turn(db: Session, *, negotiation_id: str, side: str,
+              answers: list[dict] | None = None, new_clauses: list[str] | None = None,
+              agent_id: str | None = None) -> ContractNegotiation:
+    """Store one side's turn and pass it. Raises before writing anything if it is refused.
+
+    `answers`: {clause_id, verb: accept|counter|refuse, text?, reason?}.
+    `new_clauses`: texts written by this side (verb `propose`).
+    """
+    _check_side(side)
+    answers = answers or []
+    new_clauses = [t for t in (new_clauses or [])]
+    try:
+        neg = db.get(ContractNegotiation, negotiation_id, with_for_update=True)
+        if neg is None:
+            raise NotFound(f"no negotiation {negotiation_id}")
+        db.refresh(neg)  # a lock taken after a stale load must read the winner's row
+        if neg.state not in TURN_STATES:
+            raise Validation(f"the negotiation is {neg.state}; no turn can be taken")
+        if neg.turn_side != side:
+            raise Validation(f"it is not the {side} side's turn")
+        rows = {c.id: c for c in clauses(db, neg.id)}
+        by_id: dict[int, dict] = {}
+        for a in answers:
+            cid = a.get("clause_id")
+            if cid not in rows:
+                raise Validation(f"clause {cid} is not in this negotiation")
+            if cid in by_id:
+                raise Validation(f"clause {cid} is answered twice")
+            verb = a.get("verb")
+            if verb not in ("accept", "counter", "refuse"):
+                raise Validation("an answer's verb is accept, counter or refuse")
+            clause = rows[cid]
+            if clause.state in ("dropped", "needs_person"):
+                raise Validation(f"clause {cid} is {clause.state}")
+            if verb == "accept" and not waiting_for(clause, side):
+                raise Validation(f"clause {cid} is not waiting for the {side} side")
+            if verb == "counter" and not (a.get("text") or "").strip():
+                raise Validation("a counter needs text")
+            if verb == "refuse" and not (a.get("reason") or "").strip():
+                raise Validation("a refusal needs a reason")
+            by_id[cid] = a
+        unanswered = [c.id for c in rows.values() if waiting_for(c, side) and c.id not in by_id]
+        if unanswered:
+            raise Validation(f"clauses waiting for the {side} side are unanswered: {unanswered}")
+        if any(not (t or "").strip() for t in new_clauses):
+            raise Validation("a new clause needs text")
+        if not by_id and not new_clauses:
+            raise Validation("a turn answers a clause or adds one")
+
+        neg.rounds += 1
+        now = _now()
+        for cid, a in by_id.items():
+            clause, verb = rows[cid], a["verb"]
+            text = (a.get("text") or "").strip()
+            if verb == "accept":
+                clause.accepted_by = sorted({*(clause.accepted_by or []), side})
+                if set(clause.accepted_by) >= set(SIDES):
+                    clause.state = "agreed"
+                text = clause.text
+            elif verb == "counter":
+                clause.text, clause.written_by_side = text, side
+                clause.accepted_by = [side]
+                clause.state = "open"
+            else:
+                clause.state = "needs_person"
+            db.add(ContractTurn(
+                negotiation_id=neg.id, clause_id=clause.id, round=neg.rounds, side=side,
+                agent_id=agent_id, verb=verb, text=text,
+                reason=(a.get("reason") or "").strip(), created_at=now))
+        position = max((c.position for c in rows.values()), default=0)
+        for t in new_clauses:
+            position += 1
+            clause = ContractClause(
+                negotiation_id=neg.id, position=position, text=t.strip(),
+                written_by_side=side, state="open", accepted_by=[side])
+            db.add(clause)
+            db.flush()
+            rows[clause.id] = clause
+            db.add(ContractTurn(
+                negotiation_id=neg.id, clause_id=clause.id, round=neg.rounds, side=side,
+                agent_id=agent_id, verb="propose", text=clause.text, reason="", created_at=now))
+
+        kept = [c for c in rows.values() if c.state != "dropped"]
+        if any(c.state == "needs_person" for c in kept):
+            neg.state, neg.turn_side = "needs_person", None
+        elif kept and all(c.state == "agreed" for c in kept):
+            neg.state, neg.turn_side = "ready_to_sign", None
+        else:
+            neg.state, neg.turn_side = "running", _other(side)
+        neg.updated_at = now
+        # A change to any clause clears the signatures in this same transaction (GRPH-3673).
+        from app.services import contract_signing
+
+        contract_signing.clear(db, neg, "a clause changed")
+        db.commit()
+        return neg
+    except Exception:
+        db.rollback()
+        raise
+
+
+def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed") -> bool:
+    """Stop the link's open negotiation, keeping its rows. Commits with the caller."""
+    neg = open_negotiation(db, link_id)
+    if neg is None:
+        return False
+    neg.state, neg.turn_side = "stopped", None
+    neg.stopped_at = neg.updated_at = _now()
+    neg.stop_reason = reason
+    return True

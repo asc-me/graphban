@@ -1,0 +1,14 @@
+{
+  "exceptions": [
+    {
+      "section": "Several repositories per project",
+      "rule": "2",
+      "reason": "The acceptance says a migration adds the repositories list and backfills it from repo_url. The dry-run on this checkout's file graph placed no backend/ touchpoint. Listed until a backend path is placed; then this exception is stale."
+    },
+    {
+      "section": "Connected repositories view",
+      "rule": "3",
+      "reason": "The acceptance names `gban adopt` and is not only frontend tests. The dry-run placed no cli/ touchpoint. Listed until a cli path is placed; then this exception is stale."
+    }
+  ]
+}

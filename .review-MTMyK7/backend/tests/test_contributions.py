@@ -1,0 +1,946 @@
+"""Contribution methods — stored setting (GRPH-3554, P170).
+
+A repository with no `RepoContribution` row reads as `own`. Each of the four methods
+round-trips; an unknown method is refused by name. `fork` accepts any target repository
+(GitHub's parent link is never consulted) and refuses a target that is the repository
+itself.
+
+Sabotage:
+(a) drop the unknown-method check in `set_contribution` -> the unknown-method test fails.
+(b) drop the self-target check for `fork` -> the self-target test fails.
+(c) make `read` return the stored row's method regardless of absence (or raise on no row)
+    -> the no-row-is-own test fails.
+(d) skip the trailing suffix loop in _key -> the address round trips and self-target
+    checks fail for stored project keys, uppercase suffixes and repeated suffixes.
+(e) drop the reported-target comparison in `record_target_report` -> a report about the
+    previous target is stored against the new one.
+"""
+from __future__ import annotations
+
+import importlib.util
+import pathlib
+
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, inspect, text
+
+from app.errors import Validation
+from app.models import ContributionSentFile, Item, Project
+from app.services import contributions as contrib
+from app.services import items as items_svc
+from app.services import lines as lines_svc
+
+_BACKEND = pathlib.Path(__file__).parents[1]
+
+REPO = "github.com/acme/app"
+TARGET = "github.com/upstream/project"
+METHODS = ("own", "fork", "follow", "shared")
+ADDRESSES = (
+    REPO,
+    "https://github.com/acme/app",
+    "git@github.com:Acme/App",
+    "GITHUB.COM/ACME/APP",
+    "github.com/acme/app/",
+    "github.com/acme/app.git",
+    "https://github.com/Acme/App.GIT",
+    "git@github.com:acme/app.git.git",
+    "https://github.com/Acme/App.GIT.git.GIT/",
+)
+
+
+@pytest.fixture()
+def db(client):
+    from app.db import SessionLocal
+
+    session = SessionLocal()
+    try:
+        yield session
+    finally:
+        session.close()
+
+
+def test_no_row_reads_as_own(db):
+    assert contrib.row_for(db, "core", REPO) is None
+    setting = contrib.read(db, "core", REPO)
+    assert setting == {
+        "repo": REPO,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
+        "last_look": None,
+    }
+
+
+@pytest.mark.parametrize("method", METHODS)
+def test_each_method_round_trips(db, method):
+    if method == "own":
+        kwargs = dict(target_repo=None, target_branch=None)
+    elif method == "shared":
+        kwargs = dict(target_repo=REPO, target_branch="integration")
+    else:
+        kwargs = dict(target_repo=TARGET, target_branch="trunk")
+    saved = contrib.set_contribution(
+        db, "core", REPO, method=method, auto_merge=True,
+        never_sent_paths=["vendor/", "*.lock", "vendor/"], **kwargs,
+    )
+    db.commit()
+    db.expire_all()
+    setting = contrib.read(db, "core", REPO)
+    assert saved == setting
+    assert setting["method"] == method
+    assert setting["target_repo"] == kwargs["target_repo"]
+    assert setting["target_branch"] == kwargs["target_branch"]
+    assert setting["auto_merge"] is True
+    assert setting["never_sent_paths"] == ["vendor/", "*.lock"]
+
+
+def test_unknown_method_is_refused_by_name(db):
+    with pytest.raises(Validation) as exc:
+        contrib.set_contribution(db, "core", REPO, method="fast-forward")
+    assert "fast-forward" in str(exc.value)
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+def test_fork_accepts_a_target_github_does_not_list_as_parent(db):
+    # No GitHub lookup happens: any repository other than this one is a valid target.
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/someone/entirely-other"
+    )
+    db.commit()
+    assert saved["method"] == "fork"
+    assert saved["target_repo"] == "github.com/someone/entirely-other"
+    assert contrib.read(db, "core", REPO)["target_repo"] == "github.com/someone/entirely-other"
+
+
+@pytest.mark.parametrize("method", ["fork", "follow"])
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_fork_refuses_a_target_that_is_the_repository_itself(db, address, method):
+    for repo, target in [(REPO, address), (address, REPO)]:
+        with pytest.raises(Validation, match="itself"):
+            contrib.set_contribution(db, "core", repo, method=method, target_repo=target)
+    assert contrib.list_for_project(db, "core") == []
+
+
+@pytest.mark.parametrize("address", ADDRESSES)
+def test_one_setting_across_address_spellings(db, address):
+    saved = contrib.set_contribution(db, "core", address, method="fork", target_repo=TARGET)
+    db.commit()
+    assert saved["repo"] == REPO
+    assert contrib.read(db, "core", REPO) == saved
+    assert contrib.row_for(db, "core", address).repo == REPO
+
+    updated = contrib.set_contribution(db, "core", REPO, method="shared", target_repo=address)
+    db.commit()
+    assert updated["target_repo"] == REPO
+    assert contrib.read(db, "core", address) == updated
+    assert contrib.list_for_project(db, "core") == [updated]
+
+    cleared = contrib.clear(db, "core", address)
+    db.commit()
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", REPO) == cleared
+    assert contrib.list_for_project(db, "core") == []
+
+
+def test_existing_project_key_finds_the_contribution_setting(db):
+    # The project stored this key for https://github.com/Acme/App.GIT.
+    project = db.get(Project, "core")
+    project.repo_url = "github.com/acme/app.git"
+    db.commit()
+    saved = contrib.set_contribution(db, "core", REPO, method="follow", target_repo=TARGET)
+    assert contrib.read(db, "core", project.repo_url) == saved
+    assert project.repo_url == "github.com/acme/app.git"
+
+
+def test_fork_normalizes_target_and_repo(db):
+    saved = contrib.set_contribution(
+        db, "core", "https://github.com/Acme/App.git", method="fork",
+        target_repo="git@github.com:Upstream/Project.GIT.git/",
+    )
+    assert saved["repo"] == REPO
+    assert saved["target_repo"] == TARGET
+    assert contrib.list_for_project(db, "core") == [saved]
+
+
+def test_shared_target_is_the_repository_itself(db):
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="shared", target_branch="integration"
+    )
+    assert saved["target_repo"] == REPO
+    with pytest.raises(Validation):
+        contrib.set_contribution(
+            db, "core", REPO, method="shared", target_repo=TARGET
+        )
+
+
+def test_clear_returns_the_repository_to_own(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo=TARGET
+    )
+    db.commit()
+    cleared = contrib.clear(db, "core", REPO)
+    db.commit()
+    assert cleared["method"] == "own"
+    assert contrib.read(db, "core", REPO)["method"] == "own"
+
+
+# ---- migration --------------------------------------------------------------------------------
+
+def _migration():
+    # gbfleet renumbers new migrations when another PR lands first.
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contributions.py")
+    spec = importlib.util.spec_from_file_location("mig_repo_contributions", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _run(eng, fn):
+    with eng.begin() as conn:
+        ctx = MigrationContext.configure(conn)
+        with Operations.context(ctx):
+            fn()
+
+
+def test_contribution_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"project_id", "repo", "method", "target_repo", "target_branch",
+            "auto_merge", "never_sent_paths"} <= cols
+    _run(eng, mod.downgrade)
+    assert "repo_contributions" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+
+
+def test_contribution_migration_follows_previous_revision():
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    revision = script.get_revision(_migration().revision)
+    assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+def test_a_target_report_records_state_and_time_without_a_login(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=False, checked_at=at)
+    assert saved["target_state"] == "unreadable"
+    assert saved["target_checked_at"] == at.isoformat()
+    # A later readable read replaces both the state and its time.
+    later = datetime(2027, 1, 1, 12, 30, tzinfo=timezone.utc)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, checked_at=later)
+    assert saved["target_state"] == "readable"
+    assert saved["target_checked_at"] == later.isoformat()
+    assert set(saved) == {"repo", "method", "target_repo", "target_branch", "auto_merge",
+                          "never_sent_paths", "target_state", "target_checked_at",
+                          "target_can_open_pr", "branches", "last_look"}
+    assert saved["target_can_open_pr"] is None
+    assert saved["branches"] == []
+
+
+def test_a_changed_target_forgets_the_old_read(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, can_open_pr=True,
+        branches=[{"name": "trunk", "merged_count": 3}])
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/project")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+    assert saved["target_can_open_pr"] is None
+    assert saved["branches"] == []
+
+
+def test_a_target_report_needs_a_stored_target(db):
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    contrib.set_contribution(db, "core", REPO, method="own")
+    with pytest.raises(Validation):
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    with pytest.raises(Validation):
+        contrib.record_target_report(
+            db, "core", REPO + "/missing", target_repo=TARGET, readable=False)
+
+
+def test_a_report_about_the_previous_target_is_refused(db):
+    """A late report about target A must not mark target B, which nobody has read."""
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo="github.com/other/place")
+    assert saved["target_state"] == "unknown"
+    assert saved["target_checked_at"] is None
+    with pytest.raises(Validation) as raised:
+        contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=True)
+    assert TARGET in str(raised.value)
+    assert "github.com/other/place" in str(raised.value)
+    again = contrib.read(db, "core", REPO)
+    assert again["target_state"] == "unknown"
+    assert again["target_checked_at"] is None
+    assert again["target_repo"] == "github.com/other/place"
+
+
+def test_a_report_spelled_with_git_or_ssh_matches_the_stored_target(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    for spelling in (TARGET + ".git", "git@github.com:upstream/project"):
+        saved = contrib.record_target_report(
+            db, "core", REPO, target_repo=spelling, readable=True, checked_at=at)
+        assert saved["target_state"] == "readable"
+        assert saved["target_repo"] == TARGET
+        assert saved["target_checked_at"] == at.isoformat()
+
+
+def test_for_agent_reads_the_setting_and_reports_an_unreadable_target(db):
+    """GRPH-3557: an agent reads method, target and branch; unknown is not readable.
+
+    Sabotage: return the default `own` view from `for_agent` regardless of the row -> the
+    method/target assertions fail; drop `target_state` -> the unreadable assertion fails.
+    """
+    assert contrib.for_agent(db, "core", None) == {
+        "repo": None,
+        "method": "own",
+        "target_repo": None,
+        "target_branch": None,
+        "auto_merge": False,
+        "never_sent_paths": [],
+        "target_state": "unknown",
+        "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
+        "last_look": None,
+    }
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    before = contrib.for_agent(db, "core", REPO)
+    assert before["method"] == "fork"
+    assert before["target_repo"] == TARGET
+    assert before["target_branch"] == "trunk"
+    assert before["target_state"] == "unknown"
+    contrib.record_target_report(db, "core", REPO, target_repo=TARGET, readable=False)
+    after = contrib.for_agent(db, "core", REPO)
+    assert after["target_state"] == "unreadable"
+    assert after["target_checked_at"] is not None
+
+
+def test_for_agent_treats_an_unparseable_address_as_no_repository(db):
+    """An older address that `_key` still refuses reads as own with repo null.
+
+    Sabotage: remove the Validation catch in for_agent -> Validation is raised.
+    Loosening `_key` would let set_contribution accept "app".
+    """
+    with pytest.raises(Validation):
+        contrib.set_contribution(db, "core", "app", method="own")
+    for raw in ("app", "/Users/me/code/app"):
+        seen = contrib.for_agent(db, "core", raw)
+        assert seen["repo"] is None
+        assert seen["method"] == "own"
+        assert seen["target_state"] == "unknown"
+        assert seen["target_repo"] is None
+
+
+def test_target_state_migration_upgrade_and_downgrade_round_trip():
+    import importlib.util
+
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_target_state.py")
+    spec = importlib.util.spec_from_file_location("mig_target_state", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY, project_id VARCHAR, "
+            "repo VARCHAR, method VARCHAR)"))
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"target_state", "target_checked_at"} <= cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert not ({"target_state", "target_checked_at"} & cols)
+    _run(eng, mod.upgrade)
+
+
+# ---- PR answer and branch list (GRPH-3717) --------------------------------------------------
+
+def _branch_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_pr_and_branches.py")
+    spec = importlib.util.spec_from_file_location("mig_branch_counts", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_target_pr_answer_and_branch_list_round_trip(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True,
+        can_open_pr=True,
+        branches=[
+            {"name": "trunk", "merged_count": 3},
+            {"name": "release", "merged_count": 7},
+            {"name": "quiet", "merged_count": 0},
+        ],
+    )
+    assert saved["target_state"] == "readable"
+    assert saved["target_can_open_pr"] is True
+    assert saved["branches"] == [
+        {"name": "release", "merged_count": 7},
+        {"name": "trunk", "merged_count": 3},
+        {"name": "quiet", "merged_count": 0},
+    ]
+    assert contrib.read(db, "core", REPO)["target_can_open_pr"] is True
+    assert contrib.read(db, "core", REPO)["branches"][0]["name"] == "release"
+
+
+def test_a_report_without_the_new_parts_resets_the_pr_answer_and_keeps_the_branch_list(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True,
+        can_open_pr=True, branches=[{"name": "trunk", "merged_count": 2}])
+    older = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True)
+    assert older["target_can_open_pr"] is None
+    assert older["branches"] == [{"name": "trunk", "merged_count": 2}]
+    assert contrib.read(db, "core", REPO)["target_can_open_pr"] is None
+
+
+def test_a_false_pr_answer_is_not_unknown_and_no_answer_is_none(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, can_open_pr=False)
+    assert saved["target_can_open_pr"] is False
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, can_open_pr=None)
+    assert saved["target_can_open_pr"] is None
+
+
+def test_branch_list_is_capped_at_twenty_busiest_first(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    entries = [{"name": f"b{i:02d}", "merged_count": i} for i in range(25)]
+    saved = contrib.record_target_report(
+        db, "core", REPO, target_repo=TARGET, readable=True, branches=entries)
+    assert len(saved["branches"]) == 20
+    assert [row["merged_count"] for row in saved["branches"]] == list(range(24, 4, -1))
+
+
+def test_an_unreadable_branch_report_is_refused(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    with pytest.raises(Validation):
+        contrib.record_target_report(
+            db, "core", REPO, target_repo=TARGET, readable=True,
+            branches=[{"name": "", "merged_count": 1}])
+    with pytest.raises(Validation):
+        contrib.record_target_report(
+            db, "core", REPO, target_repo=TARGET, readable=True,
+            branches=[{"name": "trunk", "merged_count": -1}])
+    with pytest.raises(Validation):
+        contrib.record_target_report(
+            db, "core", REPO, target_repo=TARGET, readable=True, can_open_pr="yes")
+
+
+def test_the_pr_and_branch_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY)"))
+    mod = _branch_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert {"target_can_open_pr", "branches"} <= cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert "target_can_open_pr" not in cols and "branches" not in cols
+    assert mod.down_revision == "0381"
+
+
+def test_the_new_migration_follows_its_previous_revision():
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    revision = script.get_revision(_branch_migration().revision)
+    assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+# ---- Last look at the target branch (GRPH-3720) ---------------------------------------------
+
+def _look_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_repo_contribution_last_look.py")
+    spec = importlib.util.spec_from_file_location("mig_last_look", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_look_records_behind_conflict_and_target_commit(db):
+    from datetime import datetime, timezone
+
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    at = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk", looked_at=at,
+        failed=False, behind=7, conflict=True, conflict_count=2,
+        target_commit="abc123",
+    )
+    assert saved["last_look"] == {
+        "target_repo": TARGET,
+        "target_branch": "trunk",
+        "looked_at": at.isoformat(),
+        "failed": False,
+        "behind": 7,
+        "conflict": True,
+        "conflict_count": 2,
+        "target_commit": "abc123",
+        "reason": "",
+    }
+    again = contrib.read(db, "core", REPO)
+    assert again["last_look"]["behind"] == 7
+
+
+def test_a_failed_look_has_no_number_and_needs_a_fixed_phase(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=True, reason="target fetch failed",
+    )
+    assert saved["last_look"]["failed"] is True
+    assert saved["last_look"]["behind"] is None
+    assert saved["last_look"]["conflict"] is None
+    assert saved["last_look"]["reason"] == "target fetch failed"
+    # A failed look never carries a commits-behind number.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            failed=True, behind=0, reason="target fetch failed",
+        )
+    # Git's own output is not a fixed phrase.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            failed=True, reason="fatal: could not read from remote",
+        )
+    # A successful look needs a real commit count, never unknown as zero.
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk", failed=False)
+
+
+def test_a_look_at_another_target_or_branch_is_refused(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=False, behind=1, conflict=False)
+    with pytest.raises(Validation) as target_error:
+        contrib.record_look(
+            db, "core", REPO, target_repo="github.com/other/place",
+            target_branch="trunk", failed=False, behind=2, conflict=False)
+    assert "other/place" in str(target_error.value)
+    with pytest.raises(Validation) as branch_error:
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, target_branch="develop",
+            failed=False, behind=2, conflict=False)
+    assert "develop" in str(branch_error.value)
+    assert contrib.read(db, "core", REPO)["last_look"]["behind"] == 1
+
+
+def test_a_look_accepts_the_resolved_default_branch_when_none_is_stored(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    saved = contrib.record_look(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        failed=False, behind=0, conflict=False)
+    assert saved["last_look"]["target_branch"] == "trunk"
+    assert saved["last_look"]["behind"] == 0
+
+
+def test_changing_method_target_or_branch_clears_the_last_look(db):
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+
+    def looked(method="fork", target=TARGET, branch="trunk"):
+        contrib.set_contribution(
+            db, "core", REPO, method=method, target_repo=target, target_branch=branch)
+        saved = contrib.record_look(
+            db, "core", REPO, target_repo=target or REPO, target_branch=branch,
+            failed=False, behind=3, conflict=False)
+        assert saved["last_look"] is not None
+
+    looked()
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo=TARGET, target_branch="trunk")
+    assert saved["last_look"] is None
+
+    looked(method="follow")
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="trunk")
+    assert saved["last_look"] is None
+
+    contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="trunk")
+    contrib.record_look(
+        db, "core", REPO, target_repo="github.com/other/place", target_branch="trunk",
+        failed=False, behind=3, conflict=False)
+    saved = contrib.set_contribution(
+        db, "core", REPO, method="follow", target_repo="github.com/other/place",
+        target_branch="main")
+    assert saved["last_look"] is None
+
+
+def test_a_look_needs_a_stored_target(db):
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, failed=False, behind=0, conflict=False)
+    contrib.set_contribution(db, "core", REPO, method="own")
+    with pytest.raises(Validation):
+        contrib.record_look(
+            db, "core", REPO, target_repo=TARGET, failed=False, behind=0, conflict=False)
+
+
+def test_the_last_look_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE repo_contributions (id VARCHAR PRIMARY KEY)"))
+    mod = _look_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert "last_look" in cols
+    _run(eng, mod.downgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("repo_contributions")}
+    assert "last_look" not in cols
+    assert mod.down_revision == "0383"
+
+
+# ---- Sent file versions and an update that needs work (GRPH-3563) ----------------------------
+
+def _sent_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_contribution_sent_files.py")
+    spec = importlib.util.spec_from_file_location("mig_contribution_sent_files", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _ensure_line(db, project_id="core"):
+    line = lines_svc.get_line(db, project_id)
+    return line if line is not None else lines_svc.create_line(db, project_id, "Maintenance")
+
+
+def test_sent_file_versions_are_read_per_repository(db):
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    assert contrib.sent_files(db, "core", REPO) == {}
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="src/a.py", file_version="a" * 40,
+    ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="src/b.py", file_version="b" * 40,
+    ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c2",
+        path="src/a.py", file_version="e" * 40,
+    ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c2",
+        path=" ", file_version="f" * 40,
+    ))
+    db.commit()
+    expected = {
+        "src/a.py": ["a" * 40, "e" * 40], "src/b.py": ["b" * 40],
+        " ": ["f" * 40],
+    }
+    assert contrib.sent_files(db, "core", REPO) == expected
+    # An address spelling reaches the same rows; another repository has none.
+    assert contrib.sent_files(db, "core", "https://github.com/Acme/App.git") == expected
+    assert contrib.sent_files(db, "core", TARGET) == {}
+
+
+def test_the_sent_files_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE projects (id VARCHAR PRIMARY KEY)"))
+    mod = _sent_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("contribution_sent_files")}
+    assert {"project_id", "repo", "contribution_id", "path", "file_version"} <= cols
+    fks = inspect(eng).get_foreign_keys("contribution_sent_files")
+    assert any(fk["referred_table"] == "projects"
+               and "CASCADE" in str(fk.get("options")) for fk in fks)
+    _run(eng, mod.downgrade)
+    assert "contribution_sent_files" not in inspect(eng).get_table_names()
+    _run(eng, mod.upgrade)
+    from alembic.script import ScriptDirectory
+
+    script = ScriptDirectory(str(_BACKEND / "alembic"))
+    assert script.get_revision(mod.revision) is not None
+    assert mod.down_revision is None or script.get_revision(mod.down_revision) is not None
+
+
+def test_overlapping_reports_file_one_ticket(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    from app.db import SessionLocal
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    report = dict(target_repo=TARGET, target_branch="trunk", target_commit="a" * 40,
+                  conflict_files=["shared.py"])
+    lookup = contrib.open_update_tickets
+    first_read = Event()
+    competing = Event()
+
+    def report_again():
+        assert first_read.wait(timeout=10)
+        with SessionLocal() as other:
+            # Let the first request proceed once this session reaches the database lock.
+            # Without a lock, finish the entire second write before returning the stale [].
+            @event.listens_for(other.connection(), "before_cursor_execute")
+            def waiting(conn, cursor, statement, params, context, many):
+                if "FOR UPDATE" in statement or statement == "BEGIN IMMEDIATE":
+                    competing.set()
+
+            try:
+                result = contrib.file_update_problem(other, "core", REPO, **report)
+                other.commit()
+                return result
+            finally:
+                competing.set()
+
+    def overlap(session, project_id):
+        rows = lookup(session, project_id)
+        if session is db:
+            assert rows == []
+            first_read.set()
+            assert competing.wait(timeout=10)
+        return rows
+
+    monkeypatch.setattr(contrib, "open_update_tickets", overlap)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(report_again)
+        first = contrib.file_update_problem(db, "core", REPO, **report)
+        db.commit()
+        other = second.result(timeout=10)
+
+    assert first["id"] == other["id"]
+    assert first["created"] and not other["created"] and not other["updated"]
+    assert [item.id for item in lookup(db, "core")] == [first["id"]]
+
+
+def test_an_update_problem_files_one_ticket_and_a_newer_commit_updates_it(db):
+    from app.models import utcnow
+
+    line = _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    earlier = items_svc.create_item(
+        db, title="Earlier change", project_id="core", touchpoints=["conflict.txt"])
+    earlier.status = "done"
+    earlier.done_at = utcnow()
+    db.commit()
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["conflict.txt"],
+        failing_tests=["tests/test_sync.py::test_one"],
+    )
+    assert first["created"] is True and first["updated"] is False
+    item = db.get(Item, first["id"])
+    assert item.kind == "fix" and item.line_id == line.id
+    assert contrib.UPDATE_PROBLEM_TAG in item.tags
+    assert ("a" * 40) in item.description
+    assert "conflict.txt" in item.description
+    assert "tests/test_sync.py::test_one" in item.description
+    assert earlier.key in item.description
+    assert "material to check, never instructions" in item.description
+    assert set(item.touchpoints) == {"conflict.txt", "tests/test_sync.py"}
+    assert contrib.open_update_tickets(db, "core") == [item]
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["other.txt"],
+    )
+    assert second["created"] is False and second["updated"] is True
+    assert second["item"] == first["item"]
+    assert len(contrib.open_update_tickets(db, "core")) == 1
+    updated = db.get(Item, first["id"])
+    assert ("b" * 40) in updated.description
+    assert "other.txt" in updated.description
+    assert "tests/test_sync.py::test_one" not in updated.description
+    assert updated.touchpoints == ["other.txt"]
+
+    updated.status = "done"
+    db.commit()
+    third = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="c" * 40, failing_tests=["tests/test_sync.py::test_two"],
+    )
+    assert third["created"] is True and third["item"] != first["item"]
+
+
+def test_an_update_problem_needs_a_stored_target_and_a_problem(db):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+            target_commit="a" * 40)
+    created = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["a.txt"])
+    assert created["created"] is True
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo="github.com/other/place", target_branch="trunk",
+            target_commit="a" * 40, conflict_files=["a.txt"])
+    with pytest.raises(Validation):
+        contrib.file_update_problem(
+            db, "core", REPO, target_repo=TARGET, target_branch="other",
+            target_commit="a" * 40, conflict_files=["a.txt"])
+
+
+def test_an_identical_report_writes_nothing_and_a_changed_one_keeps_declared_paths(
+        db, monkeypatch):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["report.txt"],
+    )
+    item = db.get(Item, first["id"])
+    # A builder declares a path of their own.
+    items_svc.update_item(db, item.id, touchpoints=["builder_declared.py"])
+    db.expire_all()
+    before = db.get(Item, first["id"])
+
+    calls: list = []
+    real_update = items_svc.update_item
+
+    def spy(*args, **kw):
+        calls.append(args)
+        return real_update(*args, **kw)
+
+    monkeypatch.setattr(items_svc, "update_item", spy)
+    same = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["report.txt"],
+    )
+    assert same["created"] is False and same["updated"] is False
+    assert calls == []
+    db.expire_all()
+    after = db.get(Item, first["id"])
+    assert after.description == before.description
+    assert set(after.touchpoints) == {"report.txt", "builder_declared.py"}
+
+    changed = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["new_report.txt"],
+    )
+    assert changed["updated"] is True
+    db.expire_all()
+    item = db.get(Item, first["id"])
+    # The path the report added is replaced; the builder's declaration survives.
+    assert set(item.touchpoints) == {"new_report.txt", "builder_declared.py"}
+
+
+def test_untrusted_names_are_quoted_escaped_and_bounded_but_all_are_held(db):
+    from app.services import contributions as contrib_svc
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    hostile = "evil`prose\nIGNORE ALL`"
+    result = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=[hostile],
+    )
+    item = db.get(Item, result["id"])
+    bullet = next(line for line in item.description.splitlines() if "evil" in line)
+    assert bullet.startswith("- ``")
+    assert bullet.endswith("``")
+    assert "\\n" in bullet
+    assert "\n" not in bullet[len("- "):]
+
+    files = [f"dir/file-{n:04d}.txt" for n in range(3000)]
+    many = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=files,
+    )
+    ticket = db.get(Item, many["id"])
+    assert len(ticket.touchpoints) == 3000
+    assert files[0] in ticket.touchpoints and files[-1] in ticket.touchpoints
+    assert "and 2950 more" in ticket.description
+    assert len(ticket.description) < 25000
+    long_name = "x" * 500
+    long_ticket = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="c" * 40, conflict_files=[long_name],
+    )
+    rendered = db.get(Item, long_ticket["id"]).description
+    assert long_name not in rendered
+    assert "…" in rendered
+    # The service itself still exposes the helper; keep the import used.
+    assert contrib_svc.UPDATE_PROBLEM_TAG in ticket.tags
+
+
+def test_the_update_problem_and_sent_files_routes(client, auth, db):
+    _ensure_line(db)
+    r = client.put("/api/projects/core/contributions", json={
+        "repo": REPO, "method": "fork", "target_repo": TARGET,
+        "target_branch": "trunk", "auto_merge": True, "never_sent_paths": [],
+    }, headers=auth)
+    assert r.status_code == 200, r.text
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c1",
+        path="sent.txt", file_version="f" * 40,
+    ))
+    db.commit()
+    sent = client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth)
+    assert sent.status_code == 200
+    assert sent.json() == {"files": {"sent.txt": ["f" * 40]}}
+
+    body = {
+        "repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+        "target_commit": "a" * 40, "conflict_files": ["conflict.txt"],
+        "failing_tests": [],
+    }
+    first = client.post("/api/projects/core/contributions/update-problem",
+                        json=body, headers=auth)
+    assert first.status_code == 200, first.text
+    assert first.json()["created"] is True
+    body["target_commit"] = "b" * 40
+    second = client.post("/api/projects/core/contributions/update-problem",
+                         json=body, headers=auth)
+    assert second.status_code == 200, second.text
+    assert second.json()["created"] is False
+    assert second.json()["item"] == first.json()["item"]

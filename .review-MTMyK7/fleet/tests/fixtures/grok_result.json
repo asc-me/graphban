@@ -1,0 +1,41 @@
+{
+  "text": "ok",
+  "stopReason": "end_turn",
+  "sessionId": "01a253fc-41bf-7953-839b-55386ff6a6df",
+  "requestId": "e8fbc330-a374-408f-8c26-57e9890812a5",
+  "cwd": "/private/tmp/grok-measure",
+  "usage": {
+    "input_tokens": 18660,
+    "cache_read_input_tokens": 6656,
+    "cache_creation_input_tokens": 0,
+    "output_tokens": 32,
+    "reasoning_tokens": 31,
+    "total_tokens": 25348,
+    "inputTokens": 18660,
+    "outputTokens": 32,
+    "cacheReadTokens": 6656,
+    "cacheWriteTokens": 0,
+    "reasoningTokens": 31
+  },
+  "num_turns": 1,
+  "total_cost_usd": 0.04084,
+  "total_cost_usd_ticks": 408400000,
+  "modelUsage": {
+    "grok-4.7-build": {
+      "inputTokens": 18660,
+      "outputTokens": 32,
+      "cacheReadInputTokens": 6656,
+      "cacheCreationInputTokens": 0,
+      "modelCalls": 1,
+      "costUSD": 0.04084
+    }
+  },
+  "type": "result",
+  "subtype": "success",
+  "is_error": false,
+  "duration_ms": 3791,
+  "duration_api_ms": 3791,
+  "result": "ok",
+  "session_id": "01a253fc-41bf-7953-839b-55386ff6a6df",
+  "request_id": "e8fbc330-a374-408f-8c26-57e9890812a5"
+}

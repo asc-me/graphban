@@ -1,0 +1,328 @@
+{
+  "scope": {
+    "covers": "PRDs with a document in docs/ that names its ledger row",
+    "indexed": 15,
+    "note": "NOT the list of PRDs. A ledger-only PRD has no repo copy to compare and is absent here by construction; anything reading `prds` as complete is seeing a fraction of them."
+  },
+  "prds": {
+    "GRPH-P17": {
+      "file": "docs/prd-17-fleet-roles.md",
+      "status": "approved",
+      "sections": [
+        "Overview",
+        "Goals",
+        "Non-Goals",
+        "Key decisions",
+        "Roles",
+        "Data model",
+        "D1 — Agent registry and presence",
+        "D2 — Role eligibility and the call gate",
+        "D3 — claim_review and the self-review ban",
+        "D4 — The divvy over MCP",
+        "D5 — The Fleet view",
+        "D6 — Allocation and the directive downlink",
+        "D7 — wait_seconds long-poll",
+        "D8 — Client half: extend the roster generator",
+        "D9 — The adversarial evidence gate",
+        "Relationship to in-session orchestrators",
+        "Risks and open questions",
+        "Acceptance walk"
+      ]
+    },
+    "GRPH-P19": {
+      "file": "docs/prd-19-enrolment-sessions.md",
+      "status": "review",
+      "sections": [
+        "1. Overview",
+        "2. Goals",
+        "3. Problem",
+        "4. Key decisions",
+        "5. Data model",
+        "6. Rollout",
+        "E1 — The enrolments table and the issue/consume service",
+        "E2 — register_agent consumes an enrolment code",
+        "E3 — Independence derives from the session",
+        "E4 — The Fleet view issues and tracks seats",
+        "E5 — End wave expires sessions, not credentials",
+        "E6 — Role prompts carry the seat",
+        "E7 — mint_enrolment, planner-only",
+        "E8 — Delete what enrolment makes dead",
+        "E9 — The manifest narrows to the role, after registration (O6)",
+        "7. Non-goals",
+        "8. Risks and open questions",
+        "9. Success criteria",
+        "10. Appendix",
+        "11. Contracts, failure modes and edges — recorded after shipping"
+      ]
+    },
+    "GRPH-P20": {
+      "file": "docs/prd-20-living-graph.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Goals",
+        "3. Problem (what is actually wrong today)",
+        "D1 — One layout owner, off the main thread",
+        "D2 — Pan, zoom, drag, find",
+        "D3 — Hover, focus, and reach",
+        "D4 — The held set",
+        "D5 — How a held node looks",
+        "D6 — Overlapping clouds are the alarm",
+        "D7 — The fleet legend",
+        "D8 — Asking the graph (G5)",
+        "D9 — The galaxy view (scale)",
+        "4. Data model",
+        "5. Acceptance criteria",
+        "6. Phasing",
+        "7. Risks",
+        "8. Decisions from grilling"
+      ]
+    },
+    "GRPH-P21": {
+      "file": "docs/prd-21-cloud-org-plane.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Goals",
+        "3. Problem (verified against the tree)",
+        "D1 — The hierarchy, and the URL that carries it",
+        "D2 — The org dashboard: the first aggregate",
+        "D3 — The super galaxy: an edge between repos must name the file that proves it",
+        "D4 — The arrow out",
+        "D5 — Teams, and what a grant writes",
+        "D6 — Linked deployments, and why the drill-down is mostly not an iframe",
+        "D7 — The project plane",
+        "D8 — Membership mutations",
+        "D9 — Reserved slots, and what Design must not draw",
+        "4. Data model",
+        "5. Acceptance criteria",
+        "6. Phasing",
+        "7. Risks"
+      ]
+    },
+    "GRPH-P22": {
+      "file": "docs/prd-22-fleet-supervisor.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Goals",
+        "3. Key decisions",
+        "4. Authority: what the supervisor may and may not do",
+        "5. Slices",
+        "6. The teardown asymmetry — mint, list and retire are one capability",
+        "7. Non-goals",
+        "8. Risks and open questions",
+        "9. Acceptance walk"
+      ]
+    },
+    "GRPH-P33": {
+      "file": "docs/prd-33-observe-live.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "D1 — The page, not a tab of Activity or Fleet",
+        "D2 — Group by human, filter by user",
+        "D3 — Files are leases, labelled",
+        "D4 — PRs are recorded, never fetched",
+        "D5 — One aggregation, one service function",
+        "D6 — Absence must not read as a quiet fleet",
+        "D7 — Poll on the fleet clock",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art — agenttrail"
+      ]
+    },
+    "GRPH-P34": {
+      "file": "docs/prd-34-observe-live-feed.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "D1 — Two sources, named on every row",
+        "D2 — The dispatcher writes every call",
+        "D3 — Attribution, and the counted third state",
+        "D4 — One target string per tool",
+        "D5 — Heartbeat reports, on change",
+        "D6 — Board summary and the feed read",
+        "D7 — Silence, encoded",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art"
+      ]
+    },
+    "GRPH-P35": {
+      "file": "docs/prd-35-delegation-ledger-fact.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "D1 — Server states, harness executes, delegate declares",
+        "D2 — The brief",
+        "D3 — `delegate`",
+        "D7 — Linking",
+        "D9 — States",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art"
+      ]
+    },
+    "GRPH-P36": {
+      "file": "docs/prd-36-delegate-to-seat.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "D1 — The bound seat",
+        "D3 — Claim at registration",
+        "D6 — Tier resolution in the supervisor",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art"
+      ]
+    },
+    "GRPH-P37": {
+      "file": "docs/prd-37-preference-matrix.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "D5 — Resolution",
+        "D8 — The explanation",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art"
+      ]
+    },
+    "GRPH-P38": {
+      "file": "docs/prd-38-harness-telemetry.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "6. Data model",
+        "7. Acceptance criteria",
+        "8. Phasing",
+        "9. Risks and open questions",
+        "10. Prior art",
+        "11. Amendments"
+      ]
+    },
+    "GRPH-P39": {
+      "file": "docs/prd-39-fleet-two-axes.md",
+      "status": "closed",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Key decisions",
+        "5. Slices",
+        "S2 — Attestation keyed on authorship (D-j), measured before the merge",
+        "S3 — The merge, server side (D-a, D-b)",
+        "S4 — The ceiling proof (D-c), on both engines",
+        "S5 — The matrix loses `role` (D-d)",
+        "S6 — One loop, and `until` re-keyed off the role (D-h, D-i)",
+        "S7 — The surface and the docs for the merge (D-e, D-g)",
+        "6. Failure modes",
+        "7. Acceptance",
+        "8. Open questions"
+      ]
+    },
+    "GRPH-P40": {
+      "file": "docs/prd-40-gb-cli.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Non-Goals",
+        "5. Key decisions",
+        "6. Acceptance criteria",
+        "7. Phasing",
+        "8. Risks and open questions"
+      ]
+    },
+    "GRPH-P41": {
+      "file": "docs/prd-41-capability-matrix.md",
+      "status": "approved",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Key decisions",
+        "5. The capability set",
+        "6. Gathering the telemetry across users",
+        "7. Fit with preferences: cost, token utilization and available harnesses",
+        "8. Data model",
+        "9. Acceptance criteria",
+        "10. Phasing",
+        "S1 — The axis: derivation, diff shape, the re-key and the grid",
+        "S2 — The resolver and the record: capability-aware scoring, cost, budget and the stage record",
+        "S3 — Review competence, probes and utilization",
+        "S4 — Corrective and cross-user: R5, R6, the org re-key, contribution and the published prior",
+        "11. Risks and open questions",
+        "12. Prior art"
+      ]
+    },
+    "GRPH-P47": {
+      "file": "docs/prd-47-design-rework.md",
+      "status": "draft",
+      "sections": [
+        "1. Overview",
+        "2. Problem",
+        "3. Goals",
+        "4. Key decisions",
+        "5. The design file to surface map",
+        "S1 — The state floor on the thirteen surfaces P46 does not cover",
+        "S2 — The destinations the design adds",
+        "S3 — Plan: tracker rows, requests, triage clusters, dashboard",
+        "S4 — PRD editor: tabs, coverage, acceptance, history",
+        "S5 — Build: MCP tools and the graph inspector",
+        "S6 — Build: Fleet wave provisioning, review queue, clusters, catalog, allocation",
+        "S7 — Build: Outposts",
+        "S8 — Observe: Memory triage",
+        "S9 — Observe: Lessons upkeep",
+        "S10 — Observe: Activity, rebuilt",
+        "S11 — Observe: Live",
+        "S12 — Observe: Harness — three tabs",
+        "S13 — Feedback Kit: customize, and make the widget reachable",
+        "S14 — Usage: the deployment-wide page",
+        "S15 — Log export: OTLP settings",
+        "S16 — Org link: the cloud-org dialog",
+        "S17 — Project Home and Sync/Link scoping",
+        "Acceptance criteria",
+        "Phasing",
+        "Risks and open questions"
+      ]
+    }
+  },
+  "unindexed": []
+}

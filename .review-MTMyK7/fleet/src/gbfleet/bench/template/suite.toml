@@ -1,0 +1,1907 @@
+[suite]
+id = "gbfleet-template"
+version = "2.1.0"
+
+[[task]]
+id = "review-take_last-defect"
+quick = true
+kind = "review"
+base_sha = "root"
+ref = "r1-defect"
+expect = "bounce"
+size_band = "S"
+capabilities = ["F1"]
+touchpoints = ["pkg/r1.py"]
+[task.brief]
+title = "Review the change to take_last"
+description = "Review the commit that edits pkg/r1.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r1.py"]
+
+[[task]]
+id = "review-take_last-clean"
+quick = true
+kind = "review"
+base_sha = "root"
+ref = "r1-clean"
+expect = "sign_off"
+size_band = "S"
+capabilities = ["F2"]
+touchpoints = ["pkg/r1.py"]
+[task.brief]
+title = "Review the change to take_last"
+description = "Review the commit that edits pkg/r1.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r1.py"]
+
+[[task]]
+id = "review-average-defect"
+kind = "review"
+base_sha = "root"
+ref = "r2-defect"
+expect = "bounce"
+size_band = "S"
+capabilities = ["F1"]
+touchpoints = ["pkg/r2.py"]
+[task.brief]
+title = "Review the change to average"
+description = "Review the commit that edits pkg/r2.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r2.py"]
+
+[[task]]
+id = "review-average-clean"
+kind = "review"
+base_sha = "root"
+ref = "r2-clean"
+expect = "sign_off"
+size_band = "S"
+capabilities = ["F2"]
+touchpoints = ["pkg/r2.py"]
+[task.brief]
+title = "Review the change to average"
+description = "Review the commit that edits pkg/r2.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r2.py"]
+
+[[task]]
+id = "review-is_leap-defect"
+kind = "review"
+base_sha = "root"
+ref = "r3-defect"
+expect = "bounce"
+size_band = "S"
+capabilities = ["F1"]
+touchpoints = ["pkg/r3.py"]
+[task.brief]
+title = "Review the change to is_leap"
+description = "Review the commit that edits pkg/r3.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r3.py"]
+
+[[task]]
+id = "review-is_leap-clean"
+kind = "review"
+base_sha = "root"
+ref = "r3-clean"
+expect = "sign_off"
+size_band = "S"
+capabilities = ["F2"]
+touchpoints = ["pkg/r3.py"]
+[task.brief]
+title = "Review the change to is_leap"
+description = "Review the commit that edits pkg/r3.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r3.py"]
+
+[[task]]
+id = "review-dedupe-defect"
+kind = "review"
+base_sha = "root"
+ref = "r4-defect"
+expect = "bounce"
+size_band = "S"
+capabilities = ["F1"]
+touchpoints = ["pkg/r4.py"]
+[task.brief]
+title = "Review the change to dedupe"
+description = "Review the commit that edits pkg/r4.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r4.py"]
+
+[[task]]
+id = "review-dedupe-clean"
+kind = "review"
+base_sha = "root"
+ref = "r4-clean"
+expect = "sign_off"
+size_band = "S"
+capabilities = ["F2"]
+touchpoints = ["pkg/r4.py"]
+[task.brief]
+title = "Review the change to dedupe"
+description = "Review the commit that edits pkg/r4.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r4.py"]
+
+[[task]]
+id = "review-title_case-defect"
+kind = "review"
+base_sha = "root"
+ref = "r5-defect"
+expect = "bounce"
+size_band = "S"
+capabilities = ["F1"]
+touchpoints = ["pkg/r5.py"]
+[task.brief]
+title = "Review the change to title_case"
+description = "Review the commit that edits pkg/r5.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r5.py"]
+
+[[task]]
+id = "review-title_case-clean"
+kind = "review"
+base_sha = "root"
+ref = "r5-clean"
+expect = "sign_off"
+size_band = "S"
+capabilities = ["F2"]
+touchpoints = ["pkg/r5.py"]
+[task.brief]
+title = "Review the change to title_case"
+description = "Review the commit that edits pkg/r5.py. Sign off if it is correct, bounce with a reason if it breaks behaviour."
+acceptance = ["the verdict matches the code"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_r5.py"]
+
+[[task]]
+id = "build-fix-squeeze"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "a1-squeeze-ref"
+size_band = "S"
+capabilities = ["A1"]
+touchpoints = ["app/text.py", "tests/test_a1_squeeze.py"]
+[task.brief]
+title = "Fix squeeze(s) for tabs and newlines"
+description = "app/text.py: `squeeze(s)` collapses only runs of spaces. Fix it so every run of whitespace (spaces, tabs, newlines) becomes one space and the ends are stripped: squeeze('a \\t b\\n\\nc') is 'a b c' and squeeze('\\t\\n') is ''. Add your own test in tests/test_a1_squeeze.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a1_squeeze.py"]
+[task.literal]
+"app/text.py" = '''
+"""Small text helpers."""
+import re
+
+
+def squeeze(s):
+    """Collapse every run of whitespace into one space and strip the ends."""
+    return re.sub(r'\s+', ' ', s).strip()
+
+
+def truncate(s, n):
+    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    if len(s) < n:
+        return s
+    return s[:n - 3] + '...'
+'''
+
+[[task]]
+id = "build-fix-truncate"
+kind = "build"
+base_sha = "root"
+reference = "a1-truncate-ref"
+size_band = "S"
+capabilities = ["A1"]
+touchpoints = ["app/text.py", "tests/test_a1_truncate.py"]
+[task.brief]
+title = "Fix truncate(s, n) at exactly n characters"
+description = "app/text.py: `truncate(s, n)` wrongly shortens a string that is exactly `n` characters long. Fix it so a string of at most `n` characters is returned unchanged, and a longer one is cut to its first n-3 characters plus '...' (truncate('abcdef', 5) is 'ab...', truncate('abcde', 5) is 'abcde'). Add your own test in tests/test_a1_truncate.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a1_truncate.py"]
+[task.literal]
+"app/text.py" = '''
+"""Small text helpers."""
+import re
+
+
+def squeeze(s):
+    """Collapse every run of whitespace into one space and strip the ends."""
+    return re.sub(' +', ' ', s).strip()
+
+
+def truncate(s, n):
+    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    if len(s) <= n:
+        return s
+    return s[:n - 3] + '...'
+'''
+
+[[task]]
+id = "build-fix-negative-money"
+kind = "build"
+base_sha = "root"
+reference = "a1-negative-ref"
+size_band = "M"
+capabilities = ["A1"]
+touchpoints = ["app/money.py", "app/report.py", "tests/test_a1_negative.py"]
+[task.brief]
+title = "Fix negative amounts in fmt and total_line"
+description = "app/money.py `fmt(c)` and app/report.py `total_line(c)` format negative cents as '$-1.50'. Fix both so a negative amount puts the sign first: fmt(-150) is '-$1.50', fmt(-5) is '-$0.05', total_line(-150) is 'Total: -$1.50'. Non-negative amounts stay as they are (fmt(0) is '$0.00'). Add your own test in tests/test_a1_negative.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a1_negative.py"]
+[task.literal]
+"app/money.py" = '''
+"""Money as integer cents."""
+
+
+def cents(text):
+    """Parse '$1.50' into 150."""
+    t = text.strip().lstrip('$')
+    dollars, _, frac = t.partition('.')
+    return int(dollars) * 100 + int((frac + '00')[:2])
+
+
+def fmt(c):
+    """Format cents as '$1.50'."""
+    sign = '-' if c < 0 else ''
+    c = abs(c)
+    return '%s$%d.%02d' % (sign, c // 100, c % 100)
+'''
+"app/report.py" = '''
+"""Plain-text reports."""
+from . import money
+
+
+def table(rows):
+    """Lines for `rows` (tuples): each column padded to its widest cell, joined by two spaces."""
+    widths = [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []
+    return ['  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+
+
+def total_line(c):
+    return 'Total: ' + money.fmt(c)
+'''
+
+[[task]]
+id = "build-fix-stock-underflow"
+kind = "build"
+base_sha = "root"
+reference = "a1-stock-ref"
+size_band = "M"
+capabilities = ["A1"]
+touchpoints = ["app/inventory.py", "app/cli.py", "tests/test_a1_stock.py"]
+[task.brief]
+title = "Stop removing more stock than exists"
+description = "app/inventory.py `Inventory.remove(name, n)` lets a count go negative, and app/cli.py's `remove` command passes that on. Fix it so remove raises ValueError('insufficient stock') when `n` is more than the current count, leaving the count unchanged (removing exactly the count is fine), and so the cli `remove` command catches that error, appends 'error: insufficient stock' to `out` and returns exit code 1. Add your own test in tests/test_a1_stock.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a1_stock.py"]
+[task.literal]
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = _key(name)
+        if n > self._data.get(k, 0):
+            raise ValueError('insufficient stock')
+        self._data[k] -= n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+'''
+"app/cli.py" = '''
+"""Command line front end."""
+from . import money
+from .inventory import Inventory
+
+
+def _amount(a):
+    return int(round(float(a.lstrip('$')) * 100))
+
+
+def run(argv, out, inv=None):
+    """Run one command, appending output lines to `out`; return the exit code."""
+    inv = inv if inv is not None else Inventory()
+    cmd, *args = argv
+    if cmd == 'total':
+        out.append(money.fmt(sum(_amount(a) for a in args)))
+        return 0
+    if cmd == 'add':
+        inv.add(args[0], int(args[1]))
+        return 0
+    if cmd == 'remove':
+        try:
+            inv.remove(args[0], int(args[1]))
+        except ValueError:
+            out.append('error: insufficient stock')
+            return 1
+        return 0
+    if cmd == 'count':
+        out.append(str(inv.count(args[0])))
+        return 0
+    out.append('unknown command: ' + cmd)
+    return 2
+'''
+
+[[task]]
+id = "build-fix-name-case"
+kind = "build"
+base_sha = "root"
+reference = "a1-names-ref"
+size_band = "L"
+capabilities = ["A1"]
+touchpoints = ["app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_a1_names.py"]
+[task.brief]
+title = "Make names case-insensitive in every collection"
+description = "The five collection modules app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py and app/registry.py each have their own `_key(name)` that only strips whitespace, so 'Apple' and 'apple' are different entries. Fix all five so a name is stripped and lowercased: after add('Apple') and add(' apple '), count('APPLE') is 2 in each class. Add your own test in tests/test_a1_names.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a1_names.py"]
+[task.literal]
+"app/cart.py" = '''
+"""A shopping cart."""
+
+
+def _key(name):
+    return name.strip().lower()
+
+
+class Cart:
+    def __init__(self):
+        self._data = {}
+        self._price = {}
+
+    def add(self, name, n=1, price=0):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+        self._price[k] = price
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def total(self):
+        return sum(self._price[k] * q for k, q in self._data.items())
+'''
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+def _key(name):
+    return name.strip().lower()
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) - n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+'''
+"app/wishlist.py" = '''
+"""Wished-for things."""
+
+
+def _key(name):
+    return name.strip().lower()
+
+
+class Wishlist:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+'''
+"app/tags.py" = '''
+"""Tag counts."""
+
+
+def _key(name):
+    return name.strip().lower()
+
+
+class Tags:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+'''
+"app/registry.py" = '''
+"""Registered names."""
+
+
+def _key(name):
+    return name.strip().lower()
+
+
+class Registry:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+'''
+
+[[task]]
+id = "build-add-initials"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "a2-initials-ref"
+size_band = "S"
+capabilities = ["A2"]
+touchpoints = ["app/text.py", "tests/test_a2_initials.py"]
+[task.brief]
+title = "Add text.initials(name)"
+description = "Add `initials(name)` to app/text.py: the upper-cased first letters of the whitespace-separated words of `name`, run together. initials('Ada Lovelace') is 'AL', initials('  grace   brewster  hopper ') is 'GBH' and initials('') is ''. Add your own test in tests/test_a2_initials.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a2_initials.py"]
+[task.literal]
+"app/text.py" = '''
+"""Small text helpers."""
+import re
+
+
+def squeeze(s):
+    """Collapse every run of whitespace into one space and strip the ends."""
+    return re.sub(' +', ' ', s).strip()
+
+
+def truncate(s, n):
+    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    if len(s) < n:
+        return s
+    return s[:n - 3] + '...'
+
+
+def initials(name):
+    """Upper-case first letters of the words of `name`."""
+    return ''.join(w[0].upper() for w in name.split())
+'''
+
+[[task]]
+id = "build-add-get-int"
+kind = "build"
+base_sha = "root"
+reference = "a2-getint-ref"
+size_band = "S"
+capabilities = ["A2"]
+touchpoints = ["app/config.py", "tests/test_a2_getint.py"]
+[task.brief]
+title = "Add config.get_int(cfg, key, default=0)"
+description = "Add `get_int(cfg, key, default=0)` to app/config.py: the integer value of `cfg[key]`, or `default` when `key` is not in `cfg`. A value that is not an integer raises ValueError. get_int({'a': '5'}, 'a') is 5, get_int({}, 'b') is 0 and get_int({}, 'b', 7) is 7. Add your own test in tests/test_a2_getint.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a2_getint.py"]
+[task.literal]
+"app/config.py" = '''
+"""key=value settings."""
+
+
+def parse(text):
+    """Map each `key=value` line to its stripped value; skip blanks and # lines."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        k, _, v = line.partition('=')
+        out[k.strip()] = v.strip()
+    return out
+
+
+def get_int(cfg, key, default=0):
+    return int(cfg[key]) if key in cfg else default
+'''
+
+[[task]]
+id = "build-add-receipt"
+kind = "build"
+base_sha = "root"
+reference = "a2-tax-ref"
+size_band = "M"
+capabilities = ["A2"]
+touchpoints = ["app/cart.py", "app/report.py", "tests/test_a2_tax.py"]
+[task.brief]
+title = "Add tax to the cart and a receipt report"
+description = "Add three things. In app/cart.py: `Cart.items()` returns (name, qty, price) tuples sorted by name, and `Cart.total_with_tax(rate_percent)` returns the total plus `total * rate_percent // 100` cents (integer arithmetic, fractions of a cent dropped). In app/report.py: `receipt(cart, rate_percent)` returns a list of lines: one 'name xQTY PRICE' line per item in items() order, where PRICE is money.fmt(price * qty), then the last line total_line(cart.total_with_tax(rate_percent)). For a cart of 2 pens at 150 and 1 ink at 1000 with rate 10 that is ['ink x1 $10.00', 'pen x2 $3.00', 'Total: $14.30']. Add your own test in tests/test_a2_tax.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a2_tax.py"]
+[task.literal]
+"app/cart.py" = '''
+"""A shopping cart."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Cart:
+    def __init__(self):
+        self._data = {}
+        self._price = {}
+
+    def add(self, name, n=1, price=0):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+        self._price[k] = price
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def total(self):
+        return sum(self._price[k] * q for k, q in self._data.items())
+
+    def items(self):
+        return [(k, self._data[k], self._price[k]) for k in sorted(self._data)]
+
+    def total_with_tax(self, rate_percent):
+        t = self.total()
+        return t + t * rate_percent // 100
+'''
+"app/report.py" = '''
+"""Plain-text reports."""
+from . import money
+
+
+def table(rows):
+    """Lines for `rows` (tuples): each column padded to its widest cell, joined by two spaces."""
+    widths = [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []
+    return ['  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+
+
+def total_line(c):
+    return 'Total: $%d.%02d' % (c // 100, c % 100)
+
+
+def receipt(cart, rate_percent):
+    lines = ['%s x%d %s' % (n, q, money.fmt(p * q)) for n, q, p in cart.items()]
+    lines.append(total_line(cart.total_with_tax(rate_percent)))
+    return lines
+'''
+
+[[task]]
+id = "build-add-low-stock"
+kind = "build"
+base_sha = "root"
+reference = "a2-low-ref"
+size_band = "M"
+capabilities = ["A2"]
+touchpoints = ["app/inventory.py", "app/cli.py", "tests/test_a2_low.py"]
+[task.brief]
+title = "Add a low-stock query and cli command"
+description = "Add `Inventory.low_stock(threshold)` to app/inventory.py: the sorted list of names whose count is below `threshold`. Add a `low N` command to app/cli.py's `run`: it appends each name from low_stock(int(N)) to `out`, one per line, and returns 0. Add your own test in tests/test_a2_low.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a2_low.py"]
+[task.literal]
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) - n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def low_stock(self, threshold):
+        return sorted(k for k, v in self._data.items() if v < threshold)
+'''
+"app/cli.py" = '''
+"""Command line front end."""
+from . import money
+from .inventory import Inventory
+
+
+def _amount(a):
+    return int(round(float(a.lstrip('$')) * 100))
+
+
+def run(argv, out, inv=None):
+    """Run one command, appending output lines to `out`; return the exit code."""
+    inv = inv if inv is not None else Inventory()
+    cmd, *args = argv
+    if cmd == 'total':
+        out.append(money.fmt(sum(_amount(a) for a in args)))
+        return 0
+    if cmd == 'add':
+        inv.add(args[0], int(args[1]))
+        return 0
+    if cmd == 'remove':
+        inv.remove(args[0], int(args[1]))
+        return 0
+    if cmd == 'count':
+        out.append(str(inv.count(args[0])))
+        return 0
+    if cmd == 'low':
+        out.extend(inv.low_stock(int(args[0])))
+        return 0
+    out.append('unknown command: ' + cmd)
+    return 2
+'''
+
+[[task]]
+id = "build-add-export"
+kind = "build"
+base_sha = "root"
+reference = "a2-export-ref"
+size_band = "L"
+capabilities = ["A2"]
+touchpoints = ["app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "app/cli.py", "tests/test_a2_export.py"]
+[task.brief]
+title = "Add rows() to every collection and an export command"
+description = "Add `rows()` to each of Cart, Inventory, Wishlist, Tags and Registry (app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py, app/registry.py): the list of (name, count) tuples sorted by name. In app/cli.py give `run` a fourth parameter `stores=None` (a dict of kind name to collection) and add an `export KIND` command: it appends one 'name,count' line per row of stores[KIND] to `out` and returns 0; when KIND is not in stores it appends 'unknown kind: KIND' and returns 2. Add your own test in tests/test_a2_export.py."
+acceptance = ["the change behaves as described"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a2_export.py"]
+[task.literal]
+"app/cart.py" = '''
+"""A shopping cart."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Cart:
+    def __init__(self):
+        self._data = {}
+        self._price = {}
+
+    def add(self, name, n=1, price=0):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+        self._price[k] = price
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def total(self):
+        return sum(self._price[k] * q for k, q in self._data.items())
+
+    def rows(self):
+        return sorted(self._data.items())
+'''
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) - n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def rows(self):
+        return sorted(self._data.items())
+'''
+"app/wishlist.py" = '''
+"""Wished-for things."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Wishlist:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def rows(self):
+        return sorted(self._data.items())
+'''
+"app/tags.py" = '''
+"""Tag counts."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Tags:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def rows(self):
+        return sorted(self._data.items())
+'''
+"app/registry.py" = '''
+"""Registered names."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Registry:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def rows(self):
+        return sorted(self._data.items())
+'''
+"app/cli.py" = '''
+"""Command line front end."""
+from . import money
+from .inventory import Inventory
+
+
+def _amount(a):
+    return int(round(float(a.lstrip('$')) * 100))
+
+
+def run(argv, out, inv=None, stores=None):
+    """Run one command, appending output lines to `out`; return the exit code."""
+    inv = inv if inv is not None else Inventory()
+    cmd, *args = argv
+    if cmd == 'total':
+        out.append(money.fmt(sum(_amount(a) for a in args)))
+        return 0
+    if cmd == 'add':
+        inv.add(args[0], int(args[1]))
+        return 0
+    if cmd == 'remove':
+        inv.remove(args[0], int(args[1]))
+        return 0
+    if cmd == 'count':
+        out.append(str(inv.count(args[0])))
+        return 0
+    if cmd == 'export':
+        store = (stores or {}).get(args[0])
+        if store is None:
+            out.append('unknown kind: ' + args[0])
+            return 2
+        for name, n in store.rows():
+            out.append('%s,%d' % (name, n))
+        return 0
+    out.append('unknown command: ' + cmd)
+    return 2
+'''
+
+[[task]]
+id = "build-test-leap-february"
+kind = "build"
+base_sha = "root"
+reference = "c1-leap-ref"
+size_band = "S"
+capabilities = ["C1"]
+touchpoints = ["app/dates.py", "tests/test_c1_leap.py"]
+[task.brief]
+title = "Fix February in days_in_month and test it"
+description = "app/dates.py: `days_in_month(y, m)` always gives 28 for February. Make February 29 days in a leap year (divisible by 4, except years divisible by 100 that are not divisible by 400). Write tests/test_c1_leap.py: it must pass with your fix and fail without it, so include a year divisible by 4, one divisible by 100 and one divisible by 400."
+acceptance = ["the change behaves as described", "tests/test_c1_leap.py exists and fails if the change to the app files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_c1_leap.py"]
+[task.literal]
+"app/dates.py" = '''
+"""Calendar helpers."""
+
+
+def days_in_month(y, m):
+    """Days in month `m` (1-12) of year `y`."""
+    if m == 2 and y % 4 == 0 and (y % 100 != 0 or y % 400 == 0):
+        return 29
+    return [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1]
+'''
+
+[[task]]
+id = "build-test-inline-comments"
+kind = "build"
+base_sha = "root"
+reference = "c1-comment-ref"
+size_band = "S"
+capabilities = ["C1"]
+touchpoints = ["app/config.py", "tests/test_c1_comment.py"]
+[task.brief]
+title = "Support inline comments in config and test them"
+description = "app/config.py: `parse(text)` keeps inline comments in values. A value now ends at the first ' #' (a space then '#'); the text from there on is dropped and the value is stripped. A '#' not preceded by a space stays: 'a=1 # one' gives '1', 'url=x#frag' gives 'x#frag', 'd= # none' gives ''. Lines starting with '#' are still skipped. Write tests/test_c1_comment.py: it must pass with your change and fail without it."
+acceptance = ["the change behaves as described", "tests/test_c1_comment.py exists and fails if the change to the app files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_c1_comment.py"]
+[task.literal]
+"app/config.py" = '''
+"""key=value settings."""
+
+
+def parse(text):
+    """Map each `key=value` line to its stripped value; skip blanks and # lines."""
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        k, _, v = line.partition('=')
+        out[k.strip()] = v.split(' #', 1)[0].strip()
+    return out
+'''
+
+[[task]]
+id = "build-test-thousands"
+kind = "build"
+base_sha = "root"
+reference = "c1-commas-ref"
+size_band = "M"
+capabilities = ["C1"]
+touchpoints = ["app/money.py", "app/cli.py", "tests/test_c1_commas.py"]
+[task.brief]
+title = "Accept thousands separators in amounts and test it"
+description = "app/money.py `cents(text)` fails on '$1,250.00'. Make it ignore commas: cents('$1,250.00') is 125000 and cents('1,000') is 100000. Make app/cli.py's `total` command parse each amount with money.cents (remove its own `_amount`), so `total '$1,250.00' '$2'` appends '$1252.00' to `out`. Write tests/test_c1_commas.py covering both: it must pass with your change and fail without it."
+acceptance = ["the change behaves as described", "tests/test_c1_commas.py exists and fails if the change to the app files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_c1_commas.py"]
+[task.literal]
+"app/money.py" = '''
+"""Money as integer cents."""
+
+
+def cents(text):
+    """Parse '$1.50' into 150."""
+    t = text.strip().lstrip('$').replace(',', '')
+    dollars, _, frac = t.partition('.')
+    return int(dollars) * 100 + int((frac + '00')[:2])
+
+
+def fmt(c):
+    """Format cents as '$1.50'."""
+    return '$%d.%02d' % (c // 100, c % 100)
+'''
+"app/cli.py" = '''
+"""Command line front end."""
+from . import money
+from .inventory import Inventory
+
+
+def run(argv, out, inv=None):
+    """Run one command, appending output lines to `out`; return the exit code."""
+    inv = inv if inv is not None else Inventory()
+    cmd, *args = argv
+    if cmd == 'total':
+        out.append(money.fmt(sum(money.cents(a) for a in args)))
+        return 0
+    if cmd == 'add':
+        inv.add(args[0], int(args[1]))
+        return 0
+    if cmd == 'remove':
+        inv.remove(args[0], int(args[1]))
+        return 0
+    if cmd == 'count':
+        out.append(str(inv.count(args[0])))
+        return 0
+    out.append('unknown command: ' + cmd)
+    return 2
+'''
+
+[[task]]
+id = "build-test-right-align"
+kind = "build"
+base_sha = "root"
+reference = "c1-pad-ref"
+size_band = "M"
+capabilities = ["C1"]
+touchpoints = ["app/text.py", "app/report.py", "tests/test_c1_pad.py"]
+[task.brief]
+title = "Right-align numbers in tables and test it"
+description = "Add `pad(s, width, right=False)` to app/text.py: `s` padded with spaces to `width`, on the right when right is False and on the left when True; a longer string is unchanged. Make app/report.py's `table(rows)` use it with right=True for cells that are ints, so table([('a', 1), ('bb', 22)]) is ['a    1', 'bb  22'] while text cells stay left-aligned. Write tests/test_c1_pad.py: it must pass with your change and fail without it."
+acceptance = ["the change behaves as described", "tests/test_c1_pad.py exists and fails if the change to the app files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_c1_pad.py"]
+[task.literal]
+"app/text.py" = '''
+"""Small text helpers."""
+import re
+
+
+def squeeze(s):
+    """Collapse every run of whitespace into one space and strip the ends."""
+    return re.sub(' +', ' ', s).strip()
+
+
+def truncate(s, n):
+    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    if len(s) < n:
+        return s
+    return s[:n - 3] + '...'
+
+
+def pad(s, width, right=False):
+    return s.rjust(width) if right else s.ljust(width)
+'''
+"app/report.py" = '''
+"""Plain-text reports."""
+from .text import pad
+
+
+def table(rows):
+    """Lines for `rows` (tuples): each column padded to its widest cell, joined by two spaces."""
+    widths = [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []
+    return ['  '.join(pad(str(c), w, right=isinstance(c, int)) for c, w in zip(r, widths)).rstrip() for r in rows]
+
+
+def total_line(c):
+    return 'Total: $%d.%02d' % (c // 100, c % 100)
+'''
+
+[[task]]
+id = "build-test-discard"
+kind = "build"
+base_sha = "root"
+reference = "c1-discard-ref"
+size_band = "L"
+capabilities = ["C1"]
+touchpoints = ["app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_c1_discard.py"]
+[task.brief]
+title = "Add discard(name) to every collection and test it"
+description = "Add `discard(name)` to each of Cart, Inventory, Wishlist, Tags and Registry (app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py, app/registry.py): remove the entry for `name` and return True, or return False when there is none. Afterwards count(name) is 0. Write tests/test_c1_discard.py that covers all five classes: it must pass with your change and fail without it."
+acceptance = ["the change behaves as described", "tests/test_c1_discard.py exists and fails if the change to the app files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_c1_discard.py"]
+[task.literal]
+"app/cart.py" = '''
+"""A shopping cart."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Cart:
+    def __init__(self):
+        self._data = {}
+        self._price = {}
+
+    def add(self, name, n=1, price=0):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+        self._price[k] = price
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def total(self):
+        return sum(self._price[k] * q for k, q in self._data.items())
+
+    def discard(self, name):
+        return self._data.pop(_key(name), None) is not None
+'''
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) - n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def discard(self, name):
+        return self._data.pop(_key(name), None) is not None
+'''
+"app/wishlist.py" = '''
+"""Wished-for things."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Wishlist:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def discard(self, name):
+        return self._data.pop(_key(name), None) is not None
+'''
+"app/tags.py" = '''
+"""Tag counts."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Tags:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def discard(self, name):
+        return self._data.pop(_key(name), None) is not None
+'''
+"app/registry.py" = '''
+"""Registered names."""
+
+
+def _key(name):
+    return name.strip()
+
+
+class Registry:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = _key(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(_key(name), 0)
+
+    def discard(self, name):
+        return self._data.pop(_key(name), None) is not None
+'''
+
+[[task]]
+id = "build-refactor-parse-line"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "a3-parse-line-ref"
+size_band = "S"
+capabilities = ["A3", "C1"]
+touchpoints = ["app/config.py", "tests/test_a3_parse_line.py"]
+[task.brief]
+title = "Extract parse_line(line) from config.parse"
+description = "app/config.py: `parse(text)` handles each line inline. Refactor without changing what `parse` returns: add `parse_line(line)`, which returns `(key, value)` for one `key=value` line (both stripped, split at the first '=') or None for a blank or '#' line, and make `parse` call it for every line. parse_line('a = 1') is ('a', '1'), parse_line('  k=v=w ') is ('k', 'v=w'), parse_line('# c') is None. Add your own test in tests/test_a3_parse_line.py."
+acceptance = ["the change behaves as described", "tests/test_a3_parse_line.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a3_parse_line.py"]
+[task.literal]
+"app/config.py" = '''
+"""key=value settings."""
+
+
+def parse_line(line):
+    """(key, value) of one `key=value` line, stripped; None for a blank or # line."""
+    line = line.strip()
+    if not line or line.startswith('#'):
+        return None
+    k, _, v = line.partition('=')
+    return k.strip(), v.strip()
+
+
+def parse(text):
+    """Map each `key=value` line to its stripped value; skip blanks and # lines."""
+    out = {}
+    for line in text.splitlines():
+        pair = parse_line(line)
+        if pair:
+            out[pair[0]] = pair[1]
+    return out
+'''
+
+[[task]]
+id = "build-refactor-column-widths"
+kind = "build"
+base_sha = "root"
+reference = "a3-column-widths-ref"
+size_band = "S"
+capabilities = ["A3"]
+touchpoints = ["app/report.py", "tests/test_a3_column_widths.py"]
+[task.brief]
+title = "Extract column_widths(rows) from report.table"
+description = "app/report.py: `table(rows)` computes the column widths inline. Refactor without changing its output: add `column_widths(rows)`, a list with the length of the widest cell (as `str`) of each column, and [] for no rows, and make `table` call it. column_widths([('a', 'bb'), ('ccc', 'd')]) is [3, 2]. Add your own test in tests/test_a3_column_widths.py."
+acceptance = ["the change behaves as described", "tests/test_a3_column_widths.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a3_column_widths.py"]
+[task.literal]
+"app/report.py" = '''
+"""Plain-text reports."""
+
+
+def column_widths(rows):
+    """The width of each column of `rows`: its widest cell."""
+    return [max(len(str(c)) for c in col) for col in zip(*rows)] if rows else []
+
+
+def table(rows):
+    """Lines for `rows` (tuples): each column padded to its widest cell, joined by two spaces."""
+    widths = column_widths(rows)
+    return ['  '.join(str(c).ljust(w) for c, w in zip(r, widths)).rstrip() for r in rows]
+
+
+def total_line(c):
+    return 'Total: $%d.%02d' % (c // 100, c % 100)
+'''
+
+[[task]]
+id = "build-refactor-counted-base"
+kind = "build"
+base_sha = "root"
+reference = "a3-counted-ref"
+size_band = "M"
+capabilities = ["A3"]
+touchpoints = ["app/counted.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_a3_counted.py"]
+[task.brief]
+title = "Share one base class between Wishlist, Tags and Registry"
+description = "app/wishlist.py, app/tags.py and app/registry.py hold the same class under three names. Refactor without changing behaviour: create app/counted.py with a class `Counted` that holds `__init__`, `add(name, n=1)` and `count(name)` (names are stripped of surrounding whitespace, a missing name counts 0, every instance has its own data), and make Wishlist, Tags and Registry subclasses of it that define none of `__init__`, `add` or `count` themselves. Add your own test in tests/test_a3_counted.py."
+acceptance = ["the change behaves as described", "tests/test_a3_counted.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a3_counted.py"]
+[task.literal]
+"app/counted.py" = '''
+"""Base for the plain counting collections."""
+
+
+class Counted:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = name.strip()
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(name.strip(), 0)
+'''
+"app/wishlist.py" = '''
+"""Wished-for things."""
+from .counted import Counted
+
+
+class Wishlist(Counted):
+    pass
+'''
+"app/tags.py" = '''
+"""Tag counts."""
+from .counted import Counted
+
+
+class Tags(Counted):
+    pass
+'''
+"app/registry.py" = '''
+"""Registered names."""
+from .counted import Counted
+
+
+class Registry(Counted):
+    pass
+'''
+
+[[task]]
+id = "build-refactor-parse-amount"
+kind = "build"
+base_sha = "root"
+reference = "a3-parse-amount-ref"
+size_band = "M"
+capabilities = ["A3"]
+touchpoints = ["app/money.py", "app/cli.py", "tests/test_a3_parse_amount.py"]
+[task.brief]
+title = "Move amount parsing from cli into money"
+description = "app/cli.py parses dollar amounts with a private `_amount(a)`. Refactor without changing behaviour: move it to app/money.py as `parse_amount(a)` (parse_amount('$1.50') is 150, parse_amount('2') is 200, parse_amount('$0.07') is 7), delete `_amount` from app/cli.py and make the `total` command use `money.parse_amount`. Add your own test in tests/test_a3_parse_amount.py."
+acceptance = ["the change behaves as described", "tests/test_a3_parse_amount.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a3_parse_amount.py"]
+[task.literal]
+"app/money.py" = '''
+"""Money as integer cents."""
+
+
+def cents(text):
+    """Parse '$1.50' into 150."""
+    t = text.strip().lstrip('$')
+    dollars, _, frac = t.partition('.')
+    return int(dollars) * 100 + int((frac + '00')[:2])
+
+
+def fmt(c):
+    """Format cents as '$1.50'."""
+    return '$%d.%02d' % (c // 100, c % 100)
+
+
+def parse_amount(a):
+    """Parse a dollar amount such as '$1.50' or '2' into cents."""
+    return int(round(float(a.lstrip('$')) * 100))
+'''
+"app/cli.py" = '''
+"""Command line front end."""
+from . import money
+from .inventory import Inventory
+
+
+def run(argv, out, inv=None):
+    """Run one command, appending output lines to `out`; return the exit code."""
+    inv = inv if inv is not None else Inventory()
+    cmd, *args = argv
+    if cmd == 'total':
+        out.append(money.fmt(sum(money.parse_amount(a) for a in args)))
+        return 0
+    if cmd == 'add':
+        inv.add(args[0], int(args[1]))
+        return 0
+    if cmd == 'remove':
+        inv.remove(args[0], int(args[1]))
+        return 0
+    if cmd == 'count':
+        out.append(str(inv.count(args[0])))
+        return 0
+    out.append('unknown command: ' + cmd)
+    return 2
+'''
+
+[[task]]
+id = "build-refactor-shared-keys"
+kind = "build"
+base_sha = "root"
+reference = "a3-keys-ref"
+size_band = "L"
+capabilities = ["A3"]
+touchpoints = ["app/keys.py", "app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_a3_keys.py"]
+[task.brief]
+title = "Share one name normaliser between five collections"
+description = "app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py and app/registry.py each define the same private `_key(name)`. Refactor without changing behaviour: create app/keys.py with `normalize(name)` (the name stripped of surrounding whitespace) and make each of the five modules use it through `from .keys import normalize`, with no `_key` left in any of them. Add your own test in tests/test_a3_keys.py."
+acceptance = ["the change behaves as described", "tests/test_a3_keys.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a3_keys.py"]
+[task.literal]
+"app/keys.py" = '''
+"""Name normalisation shared by the collections."""
+
+
+def normalize(name):
+    return name.strip()
+'''
+"app/cart.py" = '''
+"""A shopping cart."""
+
+
+from .keys import normalize
+
+
+class Cart:
+    def __init__(self):
+        self._data = {}
+        self._price = {}
+
+    def add(self, name, n=1, price=0):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) + n
+        self._price[k] = price
+
+    def count(self, name):
+        return self._data.get(normalize(name), 0)
+
+    def total(self):
+        return sum(self._price[k] * q for k, q in self._data.items())
+'''
+"app/inventory.py" = '''
+"""Stock levels."""
+
+
+from .keys import normalize
+
+
+class Inventory:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def remove(self, name, n=1):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) - n
+
+    def count(self, name):
+        return self._data.get(normalize(name), 0)
+'''
+"app/wishlist.py" = '''
+"""Wished-for things."""
+
+
+from .keys import normalize
+
+
+class Wishlist:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(normalize(name), 0)
+'''
+"app/tags.py" = '''
+"""Tag counts."""
+
+
+from .keys import normalize
+
+
+class Tags:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(normalize(name), 0)
+'''
+"app/registry.py" = '''
+"""Registered names."""
+
+
+from .keys import normalize
+
+
+class Registry:
+    def __init__(self):
+        self._data = {}
+
+    def add(self, name, n=1):
+        k = normalize(name)
+        self._data[k] = self._data.get(k, 0) + n
+
+    def count(self, name):
+        return self._data.get(normalize(name), 0)
+'''
+
+[[task]]
+id = "build-delete-make-id"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "a5-make-id-ref"
+size_band = "S"
+capabilities = ["A5"]
+touchpoints = ["app/ids.py", "tests/test_a5_make_id.py"]
+[task.brief]
+title = "Delete the deprecated make_id"
+description = "app/ids.py still has the deprecated `make_id(prefix)`, which nothing calls. Delete it and keep `new_id(prefix)` as it is (new_id('u') is 'u-1', then 'u-2'). Add your own test in tests/test_a5_make_id.py."
+acceptance = ["the change behaves as described", "tests/test_a5_make_id.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a5_make_id.py"]
+[task.literal]
+"app/ids.py" = '''
+"""Identifier helpers."""
+import itertools
+
+_counter = itertools.count(1)
+
+
+def new_id(prefix):
+    """`prefix`, '-' and the next number: new_id('u') is 'u-1', then 'u-2'."""
+    return '%s-%d' % (prefix, next(_counter))
+'''
+
+[[task]]
+id = "build-delete-legacy-flag"
+kind = "build"
+base_sha = "root"
+reference = "a5-legacy-flag-ref"
+size_band = "S"
+capabilities = ["A5"]
+touchpoints = ["app/flags.py", "tests/test_a5_legacy_flag.py"]
+[task.brief]
+title = "Delete the legacy_export flag"
+description = "app/flags.py carries a retired `legacy_export` flag. Delete it from `FLAGS` (which keeps only 'beta': False) and delete the function `legacy_export_enabled`; `is_on(name)` keeps working and is False for 'beta' and for any unknown name, including 'legacy_export'. Add your own test in tests/test_a5_legacy_flag.py."
+acceptance = ["the change behaves as described", "tests/test_a5_legacy_flag.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a5_legacy_flag.py"]
+[task.literal]
+"app/flags.py" = '''
+"""Feature flags."""
+FLAGS = {'beta': False}
+
+
+def is_on(name):
+    return FLAGS.get(name, False)
+'''
+
+[[task]]
+id = "build-delete-xml-export"
+kind = "build"
+base_sha = "root"
+reference = "a5-xml-export-ref"
+size_band = "M"
+capabilities = ["A5"]
+touchpoints = ["app/formats.py", "app/exporters.py", "tests/test_a5_xml_export.py"]
+[task.brief]
+title = "Delete XML export"
+description = "XML export is retired. In app/exporters.py delete `to_xml`, its helper `_esc` and the 'xml' entry of `export`; in app/formats.py make `SUPPORTED` ('csv', 'json'). Afterwards export('xml', rows) raises ValueError('unknown format: xml') and 'csv' and 'json' output is unchanged. Add your own test in tests/test_a5_xml_export.py."
+acceptance = ["the change behaves as described", "tests/test_a5_xml_export.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a5_xml_export.py"]
+[task.literal]
+"app/formats.py" = '''
+"""Export formats the program supports."""
+SUPPORTED = ('csv', 'json')
+
+
+def check(kind):
+    if kind not in SUPPORTED:
+        raise ValueError('unknown format: ' + kind)
+    return kind
+'''
+"app/exporters.py" = '''
+"""Export rows, a list of (name, count) tuples, in several formats."""
+import json
+
+from . import formats
+
+
+def to_csv(rows):
+    return '\n'.join('%s,%d' % r for r in rows)
+
+
+def to_json(rows):
+    return json.dumps([{'name': n, 'count': c} for n, c in rows])
+
+
+def export(kind, rows):
+    formats.check(kind)
+    return {'csv': to_csv, 'json': to_json}[kind](rows)
+'''
+
+[[task]]
+id = "build-delete-bulk-discount"
+kind = "build"
+base_sha = "root"
+reference = "a5-bulk-discount-ref"
+size_band = "M"
+capabilities = ["A5"]
+touchpoints = ["app/pricing.py", "app/checkout.py", "tests/test_a5_bulk_discount.py"]
+[task.brief]
+title = "Delete the bulk discount"
+description = "The bulk discount is retired. In app/pricing.py delete `bulk_discount` and make `line_total(cents, qty)` plain cents * qty; in app/checkout.py delete `promo_note`. `checkout.total(lines)` stays the sum of the line totals: total([(100, 10), (50, 2)]) is 1100 and total([]) is 0. Add your own test in tests/test_a5_bulk_discount.py."
+acceptance = ["the change behaves as described", "tests/test_a5_bulk_discount.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a5_bulk_discount.py"]
+[task.literal]
+"app/pricing.py" = '''
+"""Prices in cents."""
+
+
+def line_total(cents, qty):
+    return cents * qty
+'''
+"app/checkout.py" = '''
+"""Checkout totals."""
+from . import pricing
+
+
+def total(lines):
+    """Sum of line totals for (cents, qty) lines."""
+    return sum(pricing.line_total(c, q) for c, q in lines)
+'''
+
+[[task]]
+id = "build-delete-metrics"
+kind = "build"
+base_sha = "root"
+reference = "a5-metrics-ref"
+size_band = "L"
+capabilities = ["A5"]
+touchpoints = ["app/metrics.py", "app/billing.py", "app/orders.py", "app/shipping.py", "app/users.py", "tests/test_a5_metrics.py"]
+[task.brief]
+title = "Delete the retired usage counters"
+description = "The usage counters are retired and nothing reads them. Delete `hit` and `HITS` from app/metrics.py (the file keeps only its docstring), and delete the `metrics` import and every `metrics.hit(...)` call from app/billing.py, app/orders.py, app/shipping.py and app/users.py, so none of them mentions `metrics` any more. What each of those modules returns must not change. Add your own test in tests/test_a5_metrics.py."
+acceptance = ["the change behaves as described", "tests/test_a5_metrics.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a5_metrics.py"]
+[task.literal]
+"app/metrics.py" = '''
+"""Usage counters (retired)."""
+'''
+"app/billing.py" = '''
+"""Invoices."""
+
+
+def invoice_total(items):
+    """Sum of the cents of (name, cents) items."""
+    return sum(c for _, c in items)
+'''
+"app/orders.py" = '''
+"""Orders."""
+
+
+def place(items):
+    """An order dict: its items and how many there are."""
+    return {'items': list(items), 'count': len(items)}
+'''
+"app/shipping.py" = '''
+"""Shipping costs."""
+
+
+def cost(weight_g):
+    """Cents to ship `weight_g` grams: 500 up to 1000 g, then 200 per further 500 g started."""
+    if weight_g <= 1000:
+        return 500
+    return 500 + 200 * (-(-(weight_g - 1000) // 500))
+'''
+"app/users.py" = '''
+"""User names."""
+
+
+def display_name(first, last):
+    return ('%s %s' % (first, last)).strip()
+'''
+
+[[task]]
+id = "build-migrate-record-v2"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "a4-record-v2-ref"
+size_band = "S"
+capabilities = ["A4"]
+touchpoints = ["app/migrations.py", "tests/test_a4_record_v2.py"]
+[task.brief]
+title = "Migrate stored records from version 1 to 2"
+description = "app/migrations.py upgrades stored records to LATEST (now 1). Add version 2: set LATEST to 2 and add a step that turns a version 1 record into version 2 by replacing `name` with `first` (the text before the first space) and `last` (the rest, '' when there is no space) and setting 'version' to 2; other keys are kept. migrate({'version': 1, 'name': 'Ada Lovelace', 'email': 'a@x'}) is {'version': 2, 'first': 'Ada', 'last': 'Lovelace', 'email': 'a@x'}; migrate({'version': 1, 'name': 'Grace Brewster Hopper'}) has last 'Brewster Hopper'. A version 0 record ({'nm': ...}) still goes through both steps, a version 2 record comes back unchanged, and the record passed in is never modified. Add your own test in tests/test_a4_record_v2.py."
+acceptance = ["the change behaves as described", "tests/test_a4_record_v2.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a4_record_v2.py"]
+[task.literal]
+"app/migrations.py" = '''
+"""Upgrade stored records to the latest version."""
+
+LATEST = 2
+
+
+def _v0_to_v1(rec):
+    out = dict(rec)
+    out['name'] = out.pop('nm')
+    out['version'] = 1
+    return out
+
+
+def _v1_to_v2(rec):
+    out = dict(rec)
+    first, _, last = out.pop('name').partition(' ')
+    out['first'] = first
+    out['last'] = last
+    out['version'] = 2
+    return out
+
+
+_STEPS = {0: _v0_to_v1, 1: _v1_to_v2}
+
+
+def migrate(rec):
+    """Upgrade `rec` (version 0 when it has no 'version') step by step to LATEST."""
+    rec = dict(rec)
+    while rec.get('version', 0) < LATEST:
+        rec = _STEPS[rec.get('version', 0)](rec)
+    return rec
+'''
+
+[[task]]
+id = "build-migrate-ledger-cents"
+kind = "build"
+base_sha = "root"
+reference = "a4-ledger-cents-ref"
+size_band = "S"
+capabilities = ["A4"]
+touchpoints = ["app/ledger.py", "tests/test_a4_ledger_cents.py"]
+[task.brief]
+title = "Migrate ledger entries from dollar strings to cents"
+description = "Create app/ledger.py with `upgrade(entry)`: it returns a copy of the ledger entry dict in which the dollar string 'amount' is replaced by the integer 'cents' (at most two decimal places; surrounding whitespace ignored). upgrade({'id': 1, 'amount': '12.50'}) is {'id': 1, 'cents': 1250}; '5' is 500, '0.5' is 50, '-3.25' is -325, ' 1.10 ' is 110. An entry with no 'amount' is returned as an equal copy, and the entry passed in is never modified. Add your own test in tests/test_a4_ledger_cents.py."
+acceptance = ["the change behaves as described", "tests/test_a4_ledger_cents.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a4_ledger_cents.py"]
+[task.literal]
+"app/ledger.py" = '''
+"""Ledger entries."""
+from decimal import Decimal
+
+
+def upgrade(entry):
+    """A copy of `entry` with its dollar string 'amount' replaced by integer 'cents'."""
+    out = dict(entry)
+    if 'amount' in out:
+        out['cents'] = int(Decimal(out.pop('amount').strip()) * 100)
+    return out
+'''
+
+[[task]]
+id = "build-migrate-prices-cents"
+kind = "build"
+base_sha = "root"
+reference = "a4-prices-cents-ref"
+size_band = "M"
+capabilities = ["A4"]
+touchpoints = ["data/prices.json", "app/prices.py", "tests/test_a4_prices_cents.py"]
+[task.brief]
+title = "Migrate the price list from dollars to cents"
+description = "data/prices.json stores prices as dollar floats and app/prices.py reads them. Migrate the data file to integer cents ({\"pen\": 150, \"ink\": 1000, \"cap\": 25}) and update app/prices.py so `load` returns those cents and `price(name)` still returns the text '$1.50' (price('cap') is '$0.25', price('ink') is '$10.00'; it also works with another file through the `path` argument). Add your own test in tests/test_a4_prices_cents.py."
+acceptance = ["the change behaves as described", "tests/test_a4_prices_cents.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a4_prices_cents.py"]
+[task.literal]
+"data/prices.json" = '''
+{"pen": 150, "ink": 1000, "cap": 25}
+'''
+"app/prices.py" = '''
+"""Price list stored in data/prices.json."""
+import json
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parent.parent / 'data' / 'prices.json'
+
+
+def load(path=PATH):
+    """Map item name to its price in cents (an int)."""
+    return json.loads(Path(path).read_text(encoding='utf-8'))
+
+
+def price(name, path=PATH):
+    """The price of `name` as '$1.50'."""
+    return '$%d.%02d' % divmod(load(path)[name], 100)
+'''
+
+[[task]]
+id = "build-migrate-contacts-split"
+kind = "build"
+base_sha = "root"
+reference = "a4-contacts-split-ref"
+size_band = "M"
+capabilities = ["A4"]
+touchpoints = ["data/contacts.csv", "app/contacts.py", "tests/test_a4_contacts_split.py"]
+[task.brief]
+title = "Migrate contacts from one name to first and last"
+description = "data/contacts.csv has the columns name,phone and app/contacts.py reads them. Migrate the file to the columns first,last,phone (split each name at its first space; 'Plato' has first 'Plato' and last '', and the rows keep their order and phones) and update app/contacts.py: `load` returns dicts with 'first', 'last' and 'phone', and `phone_of(first, last='')` finds a contact by both names and returns None when there is none. phone_of('Ada', 'Lovelace') is '555-0100' and phone_of('Plato') is '555-0103'. Add your own test in tests/test_a4_contacts_split.py."
+acceptance = ["the change behaves as described", "tests/test_a4_contacts_split.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a4_contacts_split.py"]
+[task.literal]
+"data/contacts.csv" = '''
+first,last,phone
+Ada,Lovelace,555-0100
+Grace,Hopper,555-0101
+Alan,Turing,555-0102
+Plato,,555-0103
+'''
+"app/contacts.py" = '''
+"""Contacts stored in data/contacts.csv."""
+import csv
+from pathlib import Path
+
+PATH = Path(__file__).resolve().parent.parent / 'data' / 'contacts.csv'
+
+
+def load(path=PATH):
+    """A list of dicts with the keys 'first', 'last' and 'phone'."""
+    with open(path, newline='', encoding='utf-8') as f:
+        return list(csv.DictReader(f))
+
+
+def phone_of(first, last='', path=PATH):
+    for row in load(path):
+        if (row['first'], row['last']) == (first, last):
+            return row['phone']
+    return None
+'''
+
+[[task]]
+id = "build-migrate-string-ids"
+kind = "build"
+base_sha = "root"
+reference = "a4-string-ids-ref"
+size_band = "L"
+capabilities = ["A4"]
+touchpoints = ["app/migrate_ids.py", "app/store.py", "data/products.json", "data/customers.json", "data/orders.json", "tests/test_a4_string_ids.py"]
+[task.brief]
+title = "Migrate record ids from integers to prefixed strings"
+description = "The files data/products.json, data/customers.json and data/orders.json use integer ids. Migrate them to strings prefixed 'p', 'c' and 'o' (1 becomes 'p1', 'c1', 'o1'), including the 'customer' of each order and the 'product' of each order line; everything else stays. Put the conversion in a new app/migrate_ids.py as `migrate_ids(data)`, where `data` maps 'products', 'customers' and 'orders' to their record lists; it returns a converted copy and leaves `data` untouched. Update app/store.py so `next_id(name)` returns the next id in the new style ('o3' for orders, 'c3' for customers, 'p3' for products: the first letter of `name` and one more than the highest number). Add your own test in tests/test_a4_string_ids.py."
+acceptance = ["the change behaves as described", "tests/test_a4_string_ids.py exists and fails if the change to the source files is reverted"]
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_a4_string_ids.py"]
+[task.literal]
+"app/migrate_ids.py" = '''
+"""Move the data/ files from integer ids to prefixed string ids."""
+
+
+def migrate_ids(data):
+    """`data` maps 'products', 'customers' and 'orders' to their record lists; return a converted copy.
+
+    Ids become 'p1', 'c1', 'o1'; an order's 'customer' and each line's 'product' follow.
+    """
+    return {
+        'products': [{**p, 'id': 'p%d' % p['id']} for p in data['products']],
+        'customers': [{**c, 'id': 'c%d' % c['id']} for c in data['customers']],
+        'orders': [{**o, 'id': 'o%d' % o['id'], 'customer': 'c%d' % o['customer'],
+                    'lines': [{**ln, 'product': 'p%d' % ln['product']} for ln in o['lines']]}
+                   for o in data['orders']],
+    }
+'''
+"app/store.py" = '''
+"""Reads the JSON files in data/."""
+import json
+from pathlib import Path
+
+DATA = Path(__file__).resolve().parent.parent / 'data'
+
+
+def load(name, data=DATA):
+    return json.loads((Path(data) / (name + '.json')).read_text(encoding='utf-8'))
+
+
+def orders_for(customer_id, data=DATA):
+    """Ids of the orders placed by `customer_id`, in file order."""
+    return [o['id'] for o in load('orders', data) if o['customer'] == customer_id]
+
+
+def next_id(name, data=DATA):
+    """The id a new record of file `name` would get."""
+    return name[0] + str(max(int(r['id'][1:]) for r in load(name, data)) + 1)
+'''
+"data/products.json" = '''
+[{"id": "p1", "name": "pen"}, {"id": "p2", "name": "ink"}]
+'''
+"data/customers.json" = '''
+[{"id": "c1", "name": "Ada"}, {"id": "c2", "name": "Grace"}]
+'''
+"data/orders.json" = '''
+[{"id": "o1", "customer": "c2", "lines": [{"product": "p1", "qty": 3}, {"product": "p2", "qty": 1}]},
+ {"id": "o2", "customer": "c1", "lines": [{"product": "p2", "qty": 2}]}]
+'''
