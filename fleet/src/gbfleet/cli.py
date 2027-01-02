@@ -3483,6 +3483,7 @@ def _bench_run(args: argparse.Namespace) -> int:
     from . import supervisor as sup
     from . import worktree as wt_mod
     from .bench import review as review_mod
+    from .bench import trust as trust_mod
     from .bench import run as run_mod
     from .spawn import Reason, stop as stop_child
 
@@ -3642,8 +3643,17 @@ def _bench_run(args: argparse.Namespace) -> int:
         finally:
             reader.close()
 
+    def read_handover(task, scratch, item_id):
+        """What the build child's handover note says (G1, G3); reads one item, nothing else."""
+        reader = Graphban(args.server, scratch.api_key, project_id=getattr(scratch, "project_id", ""),
+                          allowed=BENCH_VERDICT_READS)
+        try:
+            return trust_mod.from_item(reader.call("get_item_details", id=item_id))
+        finally:
+            reader.close()
+
     posted = run_mod.run_plan(
-        plan, repo=repo, client=client, read_verdict=read_verdict,
+        plan, repo=repo, client=client, read_verdict=read_verdict, read_handover=read_handover,
         open_scratch=lambda run: Graphban(args.server, run_mod.scratch_credential(run),
                                           project_id=run["project_id"]),
         start=start, cut=cut, limits=limits, stop=stop, reap=reap, wave=wave, repo_for=repo_for,
