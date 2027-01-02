@@ -730,6 +730,45 @@ export function useSpecSecurityReview(projectId: string, slug: string) {
   });
 }
 
+/** The security review level and the counts of marks on findings (GRPH-3477). */
+export function useSpecReviewLevel(projectId: string) {
+  return useQuery({
+    queryKey: ["spec-review-level", projectId] as const,
+    queryFn: () => api.specReviewLevel(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+export function useSetSpecReviewLevel(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (level: "off" | "advise" | "enforce") => api.setSpecReviewLevel(projectId, level),
+    onSuccess: (saved) => qc.setQueryData(["spec-review-level", projectId], saved),
+  });
+}
+
+export function useRateSpecFinding(projectId: string, slug: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { findingId: string; rating: string }) =>
+      api.rateSpecFinding(projectId, slug, v.findingId, v.rating),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) });
+      qc.invalidateQueries({ queryKey: ["spec-review-level", projectId] });
+    },
+  });
+}
+
+export function useAcceptSpecVerdictRisk(projectId: string, slug: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { rule: string; reason: string; until: string }) =>
+      api.acceptSpecVerdictRisk(projectId, slug, v.rule, v.reason, v.until),
+    onSuccess: () => qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) }),
+  });
+}
+
 /** One reference document (GRPH-2998). A 404 is "not found", which the reader says. */
 export function useSpecDocument(projectId: string, docId: string) {
   return useQuery({
