@@ -9628,6 +9628,53 @@ def _wave_cut_item(db: Session, api_key, item: Item) -> bool:
     return any(_key_supervises_seat(api_key, seat, minters) for seat in seats)
 
 
+def _item_drain_id(db: Session, item: Item) -> str | None:
+    """The drain that covers this item's PRD or line, or None when it is in none.
+
+    A PRD or a line is UNIQUE to one drain (`DrainScope`), so this is one identity, not a
+    search across every drain of the project.
+    """
+    from app.models import DrainScope
+
+    if item.prd_id:
+        found = db.scalar(select(DrainScope.drain_id).where(DrainScope.prd_id == item.prd_id))
+        if found:
+            return found
+    if item.line_id:
+        return db.scalar(select(DrainScope.drain_id).where(DrainScope.line_id == item.line_id))
+    return None
+
+
+def _key_hosts_drain(db: Session, api_key, drain_id: str) -> bool:
+    """Whether an agent registered on this key has declared as a host of `drain_id`."""
+    from app.models import DrainHost
+
+    key_id = getattr(api_key, "id", None)
+    if not key_id or not drain_id:
+        return False
+    host_agents = list(db.scalars(
+        select(DrainHost.agent_id).where(DrainHost.drain_id == drain_id)).all())
+    if not host_agents:
+        return False
+    return db.scalar(select(Agent.id).where(
+        Agent.id.in_(host_agents), Agent.api_key_id == key_id).limit(1)) is not None
+
+
+def _drain_may_record_pr(db: Session, api_key, item: Item) -> bool:
+    """A later wave of the same drain may record `pr_opened` (GRPH-3741).
+
+    `_key_supervises_seat` stays the seat rule: a numbered wave label is not a drain.
+    The recorded identity is the drain host row the supervisor already posts. Only
+    `pr_opened` uses this path, so a later wave still cannot plant `cut_from` on an
+    item another wave cut, and `harness.watcher_attempts` is unchanged.
+    """
+    key_project = getattr(api_key, "project_id", None)
+    if key_project and key_project != item.project_id:
+        return False
+    drain_id = _item_drain_id(db, item)
+    return bool(drain_id and _key_hosts_drain(db, api_key, drain_id))
+
+
 SETUP_KEY_FIX = ("run the planner, and `gbfleet up`/`until`, on the project-scoped key "
                  "`gban setup` mints")
 
@@ -10125,7 +10172,10 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     Does not commit — the route does, matching `post_attempt`. A credential with no
     planner in its ceiling, or an unscoped key with no wave, is 403. An item this
     key's seats did not cut, or one the key cannot write, is 404 with the same
-    message a missing item gets, so the refusal is not a probe.
+    message a missing item gets, so the refusal is not a probe. The exception is
+    `pr_opened`: a key whose agent is a declared host of the drain covering the
+    item's PRD or line may record the pull request even when a later wave minted
+    that key (GRPH-3741). Other kinds stay on the seat check.
     """
     from app.security import authz
 
@@ -10155,7 +10205,8 @@ def record_observation(db: Session, api_key, *, item_key: str, kind: str,
     if item is None or item.project_id not in authz.key_writable_ids(db, api_key):
         raise ObservationError(404, "no such item")
     if not _wave_cut_item(db, api_key, item):
-        raise ObservationError(404, "no such item")
+        if not (kind == "pr_opened" and _drain_may_record_pr(db, api_key, item)):
+            raise ObservationError(404, "no such item")
     cleaned = (branch or "").strip()
     if kind == "rule_would_have":
         return _record_rule_would_have(db, item, rule_id=rule_id, outcome=outcome,
