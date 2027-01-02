@@ -74,7 +74,7 @@ def record_parts(components, infrastructure, external_services, unresolved, edge
         if not isinstance(comp, dict):
             continue
         directory = comp.get("dir") if isinstance(comp.get("dir"), str) else ""
-        directory = stack_svc._norm_dir(directory) if directory else ""
+        # A posted record is already normalised, and so is the row kept from one.
         gid = stack_svc.own_node_id(directory)
         parts[gid] = _files(comp)
         produced[str(comp.get("id") or directory or ".")] = gid
