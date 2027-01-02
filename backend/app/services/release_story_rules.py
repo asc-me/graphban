@@ -147,15 +147,26 @@ def _title_problems(card: dict, texts: dict, records: set[float] | frozenset) ->
             for n in sorted(numbers(title) - own - set(records))]
 
 
+def _try_it_problems(card: dict) -> list[str]:
+    """"Try it out" must point to a page in this release's list of pages (or be a command)."""
+    place = card.get("try_it")
+    if not place:
+        return []
+    from app.services import app_pages
+
+    why = app_pages.check_try_it(place)
+    return [f"{card['ticket']}: try it out: {why}"] if why else []
+
+
 def check_card(card: dict, texts: dict, records: set[float] | frozenset = frozenset()) -> list[str]:
     """The reasons `card` fails; an empty list means it passes.
 
     A plain card never fails a claim rule. Its title is still checked: the page shows it.
     A card's own ticket is always a source for its title."""
     if is_plain(card):
-        return _title_problems(card, texts, records)
+        return _title_problems(card, texts, records) + _try_it_problems(card)
     t = card["ticket"]
-    problems: list[str] = []
+    problems: list[str] = _try_it_problems(card)
     claims = {"what_changed": card.get("what_changed") or "",
               "how_it_helps": card.get("how_it_helps") or ""}
     for claim, text in claims.items():

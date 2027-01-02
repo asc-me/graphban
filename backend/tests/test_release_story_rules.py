@@ -364,3 +364,49 @@ def test_drafting_again_clears_confirmation():
     facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
     raw.update({"group": "Fixed", "order": 0})
     assert "security_confirmed" not in rs._card(raw, facts, from_model=True)
+
+
+# --- One test per rule: a draft that breaks only that rule is marked with that reason ----------
+def _reasons(card, texts=TEXTS):
+    [out] = rules.mark_cards([card], texts)
+    return out.get("reasons") or []
+
+
+def test_each_rule_marks_a_card_that_breaks_only_that_rule():
+    ok = dict(what_changed="Search takes 100 ms, measured by CI on the runner",
+              sources=[_src("what_changed")])
+    assert _reasons(_card(**ok)) == []
+    # source names nothing
+    r = _reasons(_card(how_it_helps="Quicker"))
+    assert len(r) == 1 and "names no source" in r[0]
+    # source does not exist
+    r = _reasons(_card(how_it_helps="Quicker", sources=[_src("how_it_helps", "GRPH-99")]))
+    assert len(r) == 1 and "not a ticket in this release" in r[0]
+    # number in text only in no source
+    r = _reasons(_card(what_changed="Now 42 pages", sources=[_src("what_changed")]))
+    assert len(r) == 1 and "42" in r[0] and "picture" not in r[0]
+    # number in picture in no source
+    r = _reasons(_card(picture={"template": "before_after_bars",
+                               "values": {"before": 600, "after": 77}},
+                      sources=[_src("what_changed")]))
+    assert len(r) == 1 and "picture's number 77" in r[0]
+    # measurement without who/on what
+    r = _reasons(_card(what_changed="Takes 100 ms", sources=[_src("what_changed")]))
+    assert len(r) == 1 and "measured" in r[0]
+    # before/after picture missing a value
+    r = _reasons(_card(picture={"template": "before_after_bars", "values": {"before": 600}},
+                      sources=[_src("what_changed")], what_changed="Faster"))
+    assert len(r) == 1 and "after value" in r[0]
+
+
+def test_try_it_out_must_point_to_a_real_page_and_a_command_is_fine():
+    base = dict(what_changed="Faster", sources=[_src("what_changed")])
+    r = _reasons(_card(try_it="no-such-page-anywhere", **base))
+    assert len(r) == 1 and "try it out" in r[0]
+    assert _reasons(_card(try_it="command: gban status", **base)) == []
+
+
+def test_security_rule_marks_only_the_security_reason():
+    bad = _sec(how_it_helps="Anyone could read another project's data by guessing the key")
+    r = _reasons(bad, SEC)
+    assert len(r) == 1 and "problem description" in r[0]
