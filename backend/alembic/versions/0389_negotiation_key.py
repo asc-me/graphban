@@ -1,15 +1,15 @@
 """negotiation keys: the negotiation, side and round a key's one turn is bound to (GRPH-3670).
 
 Revision ID: 0388
-Revises: 0387
+Revises: 0388
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0388"
-down_revision: Union[str, None] = "0387"
+revision: str = "0389"
+down_revision: Union[str, None] = "0388"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
