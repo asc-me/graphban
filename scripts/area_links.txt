@@ -354,6 +354,8 @@ spec_alignment -> prds | existing
 spec_causes -> agent_instructions | the trail reads the instructions kept for the attempt (GRPH-3732)
 spec_causes -> audit_export | merged tickets and their merge times come from the merge receipts (GRPH-3732)
 spec_causes -> stack | a part's graph id is the map's own id (GRPH-3732)
+spec_causes -> spec_evidence | gaps and what the work should have carried come from the match and the labels (GRPH-3734)
+spec_evidence -> spec_causes | design_summary counts the trails with a missing step (GRPH-3734)
 spec_evidence -> stack | existing
 spec_evidence -> rules | a rule check reads which rules are on and at what level (GRPH-3462)
 spec_evidence -> scans | a scan check reads whether a category is clean at head (GRPH-3462)
