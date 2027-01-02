@@ -38,6 +38,11 @@ logger = logging.getLogger("graphban.failover")
 M = TypeVar("M")
 
 
+#: How many full-length waits for a model one call may spend: the first, and one more go.
+#: `prds.CHAT_ATTEMPTS` and the proxy's `LLM_ATTEMPTS` (`web/docker-entrypoint.sh`) are the
+#: same number, and a test holds the three equal: the proxy's wait is sized for it.
+MODEL_WAITS = 2
+
 #: How long after the last moment a budget allows a call to start one may still begin. A
 #: call that times out at the AI limit ends a little after it (a 5s connect, then the read),
 #: and it must still get the one retry it is owed (GRPH-3791).
@@ -55,7 +60,7 @@ def _now() -> float:
     return time.monotonic()
 
 
-def budget_seconds(waits: int, limit: float | None = None) -> float:
+def budget_seconds(waits: int = MODEL_WAITS, limit: float | None = None) -> float:
     """The longest a request under `call_budget(waits)` waits for models that send nothing.
 
     The last call starts no later than `(waits - 1) * limit + BUDGET_GRACE_SECONDS`, and then
@@ -67,7 +72,7 @@ def budget_seconds(waits: int, limit: float | None = None) -> float:
 
 
 @contextlib.contextmanager
-def call_budget(waits: int):
+def call_budget(waits: int = MODEL_WAITS):
     """One wall-clock budget for every model call made inside it (GRPH-3791).
 
     A retry and a credential chain each multiply the wait: two attempts down a chain of
@@ -76,8 +81,11 @@ def call_budget(waits: int):
     fit, so the caller gets the API's own error inside `budget_seconds(waits)`.
 
     It gates the START of a call and interrupts nothing. A call already running ends on
-    its own timeout.
+    its own timeout. A budget opened inside another changes nothing: the outer one governs.
     """
+    if _last_start.get() is not None:
+        yield
+        return
     token = _last_start.set(
         _now() + (waits - 1) * float(settings.llm_timeout_seconds) + BUDGET_GRACE_SECONDS)
     try:
@@ -205,6 +213,12 @@ class _CredentialChain(Generic[M]):
         return chain
 
     def _run(self, call: Callable[[M], object]):
+        # A chain called on its own has a budget too (GRPH-3791): three credentials that
+        # send nothing were three full waits, and the proxy in front holds for two.
+        with call_budget():
+            return self._walk(call)
+
+    def _walk(self, call: Callable[[M], object]):
         self.failed_over = False
         chain = self._chain()
         failed: list[tuple[str, str, BaseException]] = []

@@ -437,20 +437,54 @@ def test_a_timeout_that_came_early_still_gets_its_retry(monkeypatch, clock):
     assert clock["t"] - started <= failover.budget_seconds(prd_svc.CHAT_ATTEMPTS, limit)
 
 
-def test_a_chain_outside_a_budget_walks_every_credential(clock):
-    """The budget is the caller's. A chain called with none in force is unchanged: failover
-    for embeddings, extraction and every other caller does not inherit a limit it never set."""
+def test_a_chain_called_on_its_own_has_the_same_budget(monkeypatch, clock):
+    """Most callers reach the chain without `chat_with_retry`: the agent chat, `grill_apply`,
+    the judges. Three silent credentials were three full waits there, 555s at 180."""
+    from app.config import settings
     from app.services import failover
 
+    limit = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
     asked: list = []
     chain = failover.FailoverChat(
-        primary=Hangs(clock, 500, asked, "primary"), primary_id="c1",
-        default=Hangs(clock, 500, asked, "default"), default_id="c2",
-        fallback=Hangs(clock, 500, asked, "fallback"), fallback_id="c3",
+        primary=Hangs(clock, 5 + limit, asked, "primary"), primary_id="c1",
+        default=Hangs(clock, 5 + limit, asked, "default"), default_id="c2",
+        fallback=Hangs(clock, 5 + limit, asked, "fallback"), fallback_id="c3",
+    )
+
+    started = clock["t"]
+    with pytest.raises(failover.BothFailed) as exc:
+        chain.chat(system="s", context="c", question="q")
+
+    assert asked == ["primary", "default"]
+    assert clock["t"] - started < _proxy_wait_seconds(limit)
+    assert [cid for cid, _ in exc.value.others] == ["c2"], "only what was tried is reported"
+    assert failover.room_for_another_call(), "no budget is left behind once the call ends"
+
+
+def test_credentials_that_fail_fast_are_all_still_tried(monkeypatch, clock):
+    """The control. Failover exists for a throttled or faulty credential, which answers in
+    about a second. The budget must not take the third credential away from that."""
+    from app.config import settings
+    from app.services import failover
+
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 180.0)
+    asked: list = []
+    chain = failover.FailoverChat(
+        primary=Hangs(clock, 1, asked, "primary"), primary_id="c1",
+        default=Hangs(clock, 1, asked, "default"), default_id="c2",
+        fallback=Hangs(clock, 1, asked, "fallback"), fallback_id="c3",
     )
 
     with pytest.raises(failover.BothFailed):
         chain.chat(system="s", context="c", question="q")
 
     assert asked == ["primary", "default", "fallback"]
-    assert failover.room_for_another_call(), "and no budget is left behind after one ends"
+
+
+def test_the_three_counts_of_attempts_are_one_number():
+    """The retry, the chain's budget and the proxy's wait are each sized by a count of
+    full-length waits. The proxy's copy is checked in `test_caddy_front_end`."""
+    from app.services import failover
+
+    assert prd_svc.CHAT_ATTEMPTS == failover.MODEL_WAITS

@@ -145,9 +145,10 @@ def test_proxy_waits_longer_than_the_ai_limit_for_90_and_180():
 def test_the_entrypoint_counts_the_attempts_the_api_makes():
     """The shell cannot import `CHAT_ATTEMPTS`, so it carries a copy. Raising one without the
     other puts the proxy's wait back under the API's, which is GRPH-3791 again."""
+    from app.services import failover
     from app.services.prds import CHAT_ATTEMPTS
 
     script = (WEB / "docker-entrypoint.sh").read_text()
     m = re.search(r"^LLM_ATTEMPTS=(\d+)$", script, re.M)
     assert m, "the entrypoint no longer says how many attempts it sized the wait for"
-    assert int(m.group(1)) == CHAT_ATTEMPTS
+    assert int(m.group(1)) == CHAT_ATTEMPTS == failover.MODEL_WAITS

@@ -117,7 +117,11 @@ the next credential in the chain answers, in this order:
 3. the scope's marked **fallback**.
 
 A credential that appears twice in the chain is called once; an unusable default or fallback
-is skipped without a call. A terminal failure (a bad key, an unknown status) surfaces
+is skipped without a call. The chain has a time budget of two waits of `LLM_TIMEOUT_SECONDS`
+(GRPH-3791): once the credentials tried have used it, the next one is not called and the
+failures so far are returned. Two credentials that each send nothing for the whole limit
+therefore end the chain, and the third is not tried. A credential that fails quickly, such as
+a throttled one, uses almost none of the budget. A terminal failure (a bad key, an unknown status) surfaces
 unchanged and tries nothing else. `answered_by` and `failed_over` name the credential that
 really answered. A role pointing at an unreachable credential walks the same chain and
 reports `fell_back_from`; a role pointing at a credential that does not exist in scope is a
