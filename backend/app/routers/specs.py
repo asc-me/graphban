@@ -451,8 +451,8 @@ class VerdictsIn(BaseModel):
 @router.post("/reviews/verdicts")
 def reviews_verdicts(body: VerdictsIn, db: Session = Depends(get_db),
                      who: User | ApiKey = Depends(get_user_or_agent_key)):
-    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Read-only."""
-    _require_access(db, who, body.project_id, write=False)
+    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Needs write access."""
+    _require_access(db, who, body.project_id, write=True)
     return _call(checks_svc.judge_verdicts, body.verdicts)
 
 
