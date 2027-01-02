@@ -50,7 +50,7 @@ def test_openai_compat_tool_round_trip(monkeypatch):
     ]
     sent_bodies = []
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, auth=None):
         sent_bodies.append(json)
         return _FakeResp(responses[len(sent_bodies) - 1])
 
@@ -147,7 +147,7 @@ def test_ollama_tool_session_routes_through_openai_compat_endpoint(monkeypatch):
     ]
     urls, headers_seen = [], []
 
-    def fake_post(url, headers=None, json=None, timeout=None):
+    def fake_post(url, headers=None, json=None, timeout=None, auth=None):
         urls.append(url)
         headers_seen.append(headers)
         return _FakeResp(responses[len(urls) - 1])

@@ -140,6 +140,9 @@ services:
       PR_COOLDOWN_SECONDS: ${PR_COOLDOWN_SECONDS:-600}
       # Name only: passed when set, absent when not. A blank number would stop start-up.
       FLEET_SPEND_CAP:
+      # Seconds one model call may take. A timed-out call is asked once more, so the web proxy
+      # waits twice this plus 30s (GRPH-3791).
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-90}
       LLM_SPAN_RETENTION_DAYS: ${LLM_SPAN_RETENTION_DAYS:-90}
       AGENT_CALL_RETENTION_DAYS: ${AGENT_CALL_RETENTION_DAYS:-7}
       LOG_EXPORT_SECONDS: ${LOG_EXPORT_SECONDS:-60}
@@ -181,6 +184,9 @@ services:
       # The box's HTTPS listener (GRPH-1635). Serves the certificate the API's box CA writes
       # into the shared `box_tls` volume; the Caddy admin API is NOT published.
       - "${BIND_ADDRESS:+${BIND_ADDRESS}:}${WEB_HTTPS_PORT:-8443}:8443"
+    environment:
+      # The proxy's wait is derived from this by the entrypoint, so it always outlasts the API.
+      LLM_TIMEOUT_SECONDS: ${LLM_TIMEOUT_SECONDS:-90}
     volumes:
       - box_tls:/etc/graphban/tls:ro
 

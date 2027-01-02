@@ -702,37 +702,51 @@ def accept_verdict_risk(db: Session, *, project_id: str, slug: str, rule: str, r
             "reason": reason.strip(), "until": until.isoformat()}
 
 
+def _newest_per_rule(rows) -> list[tuple[str, dict]]:
+    """Only the newest stored verdict for a spec and rule counts. An older `differs` does not
+    hold once the spec was corrected and the same commit was checked again as a match."""
+    newest: dict[tuple[str, str], tuple[datetime, dict, str]] = {}
+    for row in rows:
+        at = _utc(row.created_at) or datetime.min.replace(tzinfo=timezone.utc)
+        for v in row.verdicts or []:
+            key = (row.slug, v.get("rule", ""))
+            if key not in newest or at >= newest[key][0]:
+                newest[key] = (at, v, row.slug)
+    return [(slug, v) for _, v, slug in newest.values()]
+
+
 def _differs_holds(db: Session, project_id: str, rows, now: datetime) -> list[str]:
     holds: list[str] = []
-    for row in rows:
-        for v in row.verdicts or []:
-            if v.get("verdict") == "differs" and not _accepted(
-                    db, project_id, row.slug, v.get("rule", ""), now):
-                holds.append(f"{row.slug}: rule {v.get('rule')!r} differs "
-                             f"({v.get('wrong')} is wrong) at {v.get('code_location')}")
+    for slug, v in _newest_per_rule(rows):
+        if v.get("verdict") == "differs" and not _accepted(
+                db, project_id, slug, v.get("rule", ""), now):
+            holds.append(f"{slug}: rule {v.get('rule')!r} differs "
+                         f"({v.get('wrong')} is wrong) at {v.get('code_location')}")
     return holds
 
 
+NAME_THE_COMMIT = ("sign-off at enforce names the reviewed commit: pass the commit that was "
+                   "checked, so differences from other commits are not held against this one")
+
+
 def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[str]:
-    """What holds signing off a change at `commit`: a stored verdict of `differs` with no
-    accepted risk. Empty unless the project is at enforce. `not verified` holds nothing here.
+    """What holds signing off a change at `commit`: the newest stored verdict for each spec
+    and rule at that commit is `differs`, with no accepted risk. Empty unless the project is
+    at enforce. `not verified` holds nothing here.
 
     Commits are compared with `same_commit`, so a 12-character SHA matches a stored 40-character
-    one. A missing commit at enforce still holds when the project has an open `differs`:
-    omitting the revision must not read as a clean sign-off."""
+    one. A sign-off that names no commit is refused with a request to name it: omitting the
+    revision must not read as a clean sign-off, and differences from commits that are not under
+    review are never listed."""
     if review_level(db, project_id) != "enforce":
         return []
-    now = datetime.now(timezone.utc)
-    rows = list(db.scalars(select(SpecChangeVerdict).where(
-        SpecChangeVerdict.project_id == project_id)))
     named = (commit or "").strip()
     if not named:
-        holds = _differs_holds(db, project_id, rows, now)
-        if holds:
-            return ["sign-off at enforce names the reviewed commit"] + holds
-        return []
-    matched = [row for row in rows if items_svc.same_commit(row.commit, named)]
-    return _differs_holds(db, project_id, matched, now)
+        return [NAME_THE_COMMIT]
+    now = datetime.now(timezone.utc)
+    rows = [row for row in db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id)) if items_svc.same_commit(row.commit, named)]
+    return _differs_holds(db, project_id, rows, now)
 
 
 def require_signoff_clear(db: Session, *, project_id: str, item_key: str,
