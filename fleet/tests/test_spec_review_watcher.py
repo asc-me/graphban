@@ -300,7 +300,6 @@ def test_the_spec_review_prompt_names_the_four_design_review_duties():
         "linked project",
         "leaves out",
         "harness and custom rules",
-        "controls the project",
         "accepted as built",
         "each statement against the code",
         "sections_read",

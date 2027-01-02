@@ -251,6 +251,13 @@ def build_parser() -> argparse.ArgumentParser:
         "argv", nargs=argparse.REMAINDER, help="-- followed by the command to run per child"
     )
 
+    sub.add_parser(
+        "review-test",
+        help="run one local test for the spec reviewer under its limits (no network, no "
+             "secrets, temporary folder only, 5 minutes); arguments after `--` are the command",
+        add_help=False,
+    )
+
     doc = sub.add_parser(
         "doctor",
         help="check everything that can be checked before a child is spawned",
@@ -3895,6 +3902,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "mcp":
         return _serve_stdio(args)
+
+    if args.command == "review-test":
+        from gbfleet import review_test
+        return review_test.main(raw[1:])
 
     if args.command == "doctor":
         # Not `report`: that name is the module-level wave printer, and binding it here made
