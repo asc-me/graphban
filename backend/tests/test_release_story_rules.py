@@ -184,7 +184,7 @@ def test_unflagged_access_card_listed_and_blocks_until_confirmed():
     card = _card(ticket="GRPH-2")
     assert rules.unflagged_mentions([card], texts) == ["GRPH-2"]
     assert rules.approval_blockers([card], texts)
-    card["security_confirmed"] = True
+    rules.confirm_security(card)
     assert rules.approval_blockers([card], texts) == []
     # with something flagged, the list is not shown
     assert rules.unflagged_mentions([card, _sec()], {**texts, **SEC}) == []
@@ -193,7 +193,7 @@ def test_unflagged_access_card_listed_and_blocks_until_confirmed():
 def test_security_fields_round_trip_in_the_story_file():
     facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
     raw = {"cards": [{"ticket": "GRPH-1", "group": "Fixed", "title": "T", "order": 0,
-                      "security": True, "security_confirmed": True,
+                      "security": True, "security_confirmed": "abc123",
                       "security_removed_by": "amy"}]}
     story = rs.make_story("1.0.0", facts, raw)
     c = story["cards"][0]
@@ -211,7 +211,7 @@ def test_model_batch_cannot_confirm_or_record_security_removal():
                       "what_changed": "Project data is now checked.",
                       "how_it_helps": "Only members see a project.",
                       "sources": [_src("what_changed"), _src("how_it_helps")],
-                      "security": True, "security_confirmed": True,
+                      "security": True, "security_confirmed": "abc123",
                       "security_removed_by": "amy"}]}
     cards = rsd._batch_cards(raw, batch, {"GRPH-1": 0}, facts, SEC)
     card = cards[0]
@@ -266,3 +266,69 @@ def test_owner_removal_lasts_and_copied_text_still_runs():
     rules.set_security(kept, True, by="amy", role="owner")
     assert kept["security"] is True and "security_removed_by" not in kept
     assert rules.is_security(kept, SEC) is True
+
+
+# --- A marked card stops approval (GRPH-3760) ---------------------------------------------------
+def _marked():
+    return _card(group="New", title="Faster 9 times", what_changed="Search is quicker",
+                 sources=[_src("what_changed")])
+
+
+def test_marked_card_cannot_be_approved_and_stale_reasons_do_not_decide():
+    card = _marked()
+    assert rules.approval_check([card], TEXTS)
+    with pytest.raises(rs.StoryInvalid):
+        rules.require_approvable([card], TEXTS)
+    # a stale reason on a clean card does not block; the checks run again
+    clean = _card(group="New", title="Faster", what_changed="Search is quicker",
+                  sources=[_src("what_changed")])
+    clean["reasons"] = ["old reason"]
+    assert rules.approval_check([clean], TEXTS) == []
+    # a marked card with its reason stripped still blocks
+    assert rules.approval_check([_marked()], TEXTS)
+
+
+@pytest.mark.parametrize("how", ["edit", "remove_claim", "move"])
+def test_marked_card_is_cleared_three_ways(how):
+    card = rules.edit_card(_marked(), {}, TEXTS)
+    assert card["reasons"]
+    if how == "edit":
+        rules.edit_card(card, {"title": "Faster"}, TEXTS)
+    elif how == "remove_claim":
+        rules.edit_card(card, {"title": "Faster", "what_changed": "", "sources": []}, TEXTS)
+    else:
+        rules.edit_card(card, {"group": rs.UNDER_THE_HOOD}, TEXTS)
+    assert "reasons" not in card
+    assert rules.approval_check([card], TEXTS) == []
+
+
+def test_edit_reruns_checks_and_new_problem_appears():
+    card = rules.edit_card(_card(group="New", title="Faster", what_changed="Quicker",
+                                 sources=[_src("what_changed")]), {}, TEXTS)
+    assert "reasons" not in card
+    rules.edit_card(card, {"title": "Faster 77 times"}, TEXTS)
+    assert card["reasons"]
+
+
+@pytest.mark.parametrize("change", [{"title": "Other"}, {"what_changed": "Different"},
+                                    {"how_it_helps": "More"},
+                                    {"picture": {"template": "stat", "values": {}}}])
+def test_change_clears_security_confirmation(change):
+    card = rules.flag_security([_sec()], SEC)[0]
+    rules.confirm_security(card)
+    assert rules.approval_blockers([card], SEC) == []
+    card.update(change)
+    assert rules.approval_blockers([card], SEC)
+    card2 = rules.flag_security([_sec()], SEC)[0]
+    rules.confirm_security(card2)
+    rules.edit_card(card2, change, SEC)
+    assert "security_confirmed" not in card2
+
+
+def test_drafting_again_clears_confirmation():
+    card = rules.flag_security([_sec()], SEC)[0]
+    rules.confirm_security(card)
+    raw = dict(card)
+    facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
+    raw.update({"group": "Fixed", "order": 0})
+    assert "security_confirmed" not in rs._card(raw, facts, from_model=True)
