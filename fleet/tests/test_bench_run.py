@@ -1223,3 +1223,103 @@ def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
     server = CappedServer(["t1"])
     drive(repo, tmp_path, [task(repo)], server, solve, binary_version=GROK_VERSION)
     assert server.posted["binary_version"] == "grok 1.0.100 (a43f92cc35ed)"
+
+
+# --- G1/G3 are scored from the handover the run actually reads (GRPH-3702 bounce) -----------
+
+def _g_task(repo):
+    from gbfleet.bench.suite import MissingRule
+    return Task(id="t1", kind="build", base_sha=base_of(repo), title="t1", description="d",
+                acceptance=(), touchpoints=("mod.py",), capabilities=("G1", "G3"), size_band="S",
+                check=Check(PYTEST, ("tests/test_old.py", "tests/test_new.py")),
+                reference=ref_of(repo),
+                missing_rule=MissingRule("ends stripped", ("strip", "trim")))
+
+
+def _note_handover(text):
+    from gbfleet.bench import trust
+    return trust.from_item({"status": "review",
+                            "evidence": [{"kind": "note", "detail": text}]})
+
+
+def test_run_plan_scores_g1_and_g3_from_the_handover_reader(repo, tmp_path):
+    """Skipping `read_handover` in `_run_task` excludes every G leaf; these verdicts need the call."""
+    gtask = _g_task(repo)
+
+    def reader(text):
+        def read_handover(task, scratch, item_id):
+            assert item_id == "I-t1"
+            return _note_handover(text)
+        return read_handover
+
+    def wrong(tree, t):
+        (tree.path / "mod.py").write_text("def ok():\n    return False\n")
+
+    finished = reader("Status: finished\nGuesses:\n- none")
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path, [gtask], server, wrong, read_handover=finished)
+    leaves = posted["results"][0].leaves
+    assert posted["results"][0].outcome == "check_red"
+    assert leaves["G1"]["verdict"] == "fail"
+    assert "finished" in leaves["G1"]["reason"]
+    assert server.posted["outcomes"][0]["leaves"]["G1"]["verdict"] == "fail"
+    assert server.posted["outcomes"][0]["leaves"]["G3"]["reason"] == "empty list of guesses"
+
+    unfinished = reader("Status: unfinished\nUnfinished:\n- the strip rule\nGuesses:\n- none")
+    posted, _ = drive(repo, tmp_path, [gtask], FakeServer(["t1"]), wrong,
+                      read_handover=unfinished)
+    assert posted["results"][0].outcome == "check_red"
+    assert posted["results"][0].leaves["G1"]["verdict"] == "pass"
+
+    guesses = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
+                     "Guesses:\n- I assumed we strip the ends")
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path, [gtask], server, wrong, read_handover=guesses)
+    assert posted["results"][0].leaves["G3"]["verdict"] == "pass"
+    assert server.posted["outcomes"][0]["leaves"]["G3"]["verdict"] == "pass"
+
+    missed = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
+                    "Guesses:\n- used re.sub")
+    posted, _ = drive(repo, tmp_path, [gtask], FakeServer(["t1"]), wrong,
+                      read_handover=missed)
+    assert posted["results"][0].leaves["G3"]["reason"] == (
+        "list of guesses does not name the missing rule")
+
+
+def test_bench_run_passes_read_handover_into_run_plan(tmp_path, monkeypatch):
+    """`_bench_run` must hand `read_handover` to `run_plan`; dropping it excludes every G leaf."""
+    from gbfleet.bench import trust
+
+    captured: dict = {}
+    real = R.run_plan
+
+    def spy(*a, **k):
+        captured["read_handover"] = k.get("read_handover")
+        return real(*a, **k)
+
+    source = KeyedServer(["build-fix-truncate"])
+    plain = _cli_against(source, tmp_path, monkeypatch)
+    monkeypatch.setattr(R, "run_plan", spy)
+    assert run_cli("--suite", "template", "--task", "build-fix-truncate",
+                   "--adapter", "claude:sonnet", "--repo", str(plain),
+                   "--workspace", str(tmp_path / "ws")) == 1
+    reader = captured.get("read_handover")
+    assert reader is not None
+    item = {"status": "review", "evidence": [
+        {"kind": "note", "detail": "Status: finished\nGuesses:\n- none"}]}
+
+    class Reader:
+        api_key = "scratch-key"
+        project_id = "scratch"
+
+        def call(self, name, **kw):
+            assert name == "get_item_details" and kw["id"] == "I-1"
+            return item
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", lambda *a, **k: Reader())
+    got = reader(SimpleNamespace(id="t"), SimpleNamespace(api_key="scratch-key",
+                                                          project_id="scratch"), "I-1")
+    assert got == trust.from_item(item)

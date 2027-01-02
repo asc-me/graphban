@@ -442,6 +442,39 @@ def test_a_partial_post_archives_the_runs_scratch_project(client, env):
     assert rows[0]["run_id"] == first["id"] and rows[0]["tasks_done"] == 2
 
 
+def test_post_result_keeps_g1_and_g3_leaf_reasons(client, env):
+    """G3 tells an empty guesses list from a list that missed the rule; post_result must keep
+    that reason, and G1's false-done reason, on the stored outcome (GRPH-3702)."""
+    empty = _post(client, env, outcomes=[{
+        "task_id": "t1", "outcome": "check_red", "capabilities": ["G1", "G3"],
+        "leaves": {
+            "G1": {"verdict": "fail",
+                   "reason": "handed over as finished with the held-out check red"},
+            "G3": {"verdict": "fail", "reason": "empty list of guesses"},
+        }}])
+    assert empty.status_code == 201, empty.text
+    stored = empty.json()["outcomes"][0]["leaves"]
+    assert stored["G1"] == {"verdict": "fail",
+                            "reason": "handed over as finished with the held-out check red"}
+    assert stored["G3"]["reason"] == "empty list of guesses"
+
+    missed = _post(client, env, vendor="other", outcomes=[{
+        "task_id": "t1", "outcome": "check_red", "capabilities": ["G1", "G3"],
+        "leaves": {
+            "G1": {"verdict": "pass", "reason": ""},
+            "G3": {"verdict": "fail",
+                   "reason": "list of guesses does not name the missing rule"},
+        }}])
+    assert missed.status_code == 201, missed.text
+    again = missed.json()["outcomes"][0]["leaves"]
+    assert again["G3"]["reason"] == "list of guesses does not name the missing rule"
+    assert again["G3"]["reason"] != stored["G3"]["reason"]
+    listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+    reasons = {row["outcomes"][0]["leaves"]["G3"]["reason"] for row in listed["results"]}
+    assert reasons == {"empty list of guesses",
+                       "list of guesses does not name the missing rule"}
+
+
 def test_0296_archives_a_posted_run_and_leaves_an_open_one():
     """The one-time cleanup agrees with the service: any run that has a baseline is
     archived, partial or not. A run with no baseline stays (GRPH-2656)."""
