@@ -4,16 +4,16 @@ Adds `items.contribution_state`: `not_sent`, `proposed`, `changes_requested`, `a
 `declined`. Existing rows are `not_sent`, because nothing was sent before this column
 existed. Reversible.
 
-Revision ID: 0393
-Revises: 0392
+Revision ID: 0394
+Revises: 0393
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0393"
-down_revision: Union[str, None] = "0392"
+revision: str = "0394"
+down_revision: Union[str, None] = "0393"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
