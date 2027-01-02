@@ -92,11 +92,11 @@ class _Spy:
         return self.answer
 
 
-def _http_error(status: int):
+def _http_error(status: int, body: str = "upstream said no"):
     """A real provider error, produced the way production produces one — through
     `provider_errors`, so the status tagging under test is the tagging that ships."""
     request = httpx.Request("POST", "http://provider.test/v1/chat")
-    response = httpx.Response(status, request=request, text="upstream said no")
+    response = httpx.Response(status, request=request, text=body)
     try:
         with provider_errors("anthropic", endpoint="http://provider.test"):
             raise httpx.HTTPStatusError("boom", request=request, response=response)
@@ -289,19 +289,34 @@ def test_a_single_provider_message_names_it_with_its_own_error():
     )
 
 
+def _grilled_prd(db, project_id="p1"):
+    """A PRD with one recorded answer, so classify_grill has something to grade."""
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    prd = Prd(id="prd-failover", project_id=project_id, number=1, title="Spec",
+              body="## D1\n\nwork")
+    db.add(prd)
+    db.commit()
+    prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "an answer"}],
+                               via="test", actor="test", project_id=project_id)
+    db.commit()
+    return prd
+
+
 def test_no_failure_message_contains_an_api_key(db, project, monkeypatch):
     from app.services import prds as prd_svc
 
-    own = _cred(db, "cred_own", model="m_own")
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
     own.api_key = secrets.encrypt("sk-super-secret-own")
-    fallback = _cred(db, "cred_fb", model="m_fb")
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
     fallback.api_key = secrets.encrypt("sk-super-secret-fallback")
     db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
     project.credential_id = own.id
     db.commit()
     _fake_build(monkeypatch, {
-        "m_own": _Spy(exc=_http_error(429)),
-        "m_fb": _Spy(exc=_http_error(401)),
+        "m_own": _Spy(exc=_http_error(429, "sk-super-secret-own")),
+        "m_fb": _Spy(exc=_http_error(401, "sk-super-secret-fallback")),
     })
 
     chat = platform_svc.resolve_chat(db, "p1").chat
@@ -311,6 +326,108 @@ def test_no_failure_message_contains_an_api_key(db, project, monkeypatch):
     message = prd_svc._describe_grader_failure("openai", caught.value)
     assert "sk-super-secret-own" not in message
     assert "sk-super-secret-fallback" not in message
+    assert "429" in message and "401" in message, message
+
+
+def test_a_single_provider_failure_message_contains_no_api_key(db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(401, "invalid key sk-super-secret-own")),
+    })
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("openai", caught.value)
+    assert "sk-super-secret-own" not in message
+    assert "401" in message, message
+
+
+def test_classify_grill_names_each_provider_with_its_own_error_in_order(
+        db, project, monkeypatch):
+    """The review surface is classify_grill, not the formatter alone. Bypassing
+    `_describe_grader_failure` here must fail this test."""
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    first, second = _http_error(429), _http_error(401)
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=first),
+        "m_fb": _Spy(exc=second),
+    })
+
+    out = prd_svc.classify_grill(db, _grilled_prd(db))
+    reason = out["ungraded_reason"]
+
+    assert out["graded"] is False
+    assert f"openai failed ({first})" in reason
+    assert f"anthropic failed ({second})" in reason
+    assert reason.index("openai") < reason.index("anthropic"), reason
+
+
+def test_classify_grill_names_a_single_provider_with_its_own_error(
+        db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    project.credential_id = own.id
+    db.commit()
+    original = _http_error(429)
+    _fake_build(monkeypatch, {"m_own": _Spy(exc=original)})
+
+    out = prd_svc.classify_grill(db, _grilled_prd(db))
+    reason = out["ungraded_reason"]
+
+    assert out["graded"] is False
+    assert f"openai failed ({original})" in reason
+
+
+def test_classify_grill_does_not_publish_an_echoed_api_key(db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
+    fallback.api_key = secrets.encrypt("sk-super-secret-fallback")
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(429, "sk-super-secret-own")),
+        "m_fb": _Spy(exc=_http_error(401, "sk-super-secret-fallback")),
+    })
+
+    reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
+    assert "sk-super-secret-own" not in reason
+    assert "sk-super-secret-fallback" not in reason
+    assert "openai" in reason and "anthropic" in reason, reason
+
+
+def test_classify_grill_single_provider_does_not_publish_an_echoed_api_key(
+        db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(401, "invalid key sk-super-secret-own")),
+    })
+
+    reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
+    assert "sk-super-secret-own" not in reason
+    assert "openai" in reason, reason
 
 
 # ---- resolution wires it up -----------------------------------------------------------------

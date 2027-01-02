@@ -8,7 +8,9 @@ from __future__ import annotations
 from functools import lru_cache
 
 from app.config import settings
-from app.providers.base import ChatModel, Embedder, Extractor, cosine_similarity
+from app.providers.base import (
+    ChatModel, Embedder, Extractor, cosine_similarity, redact_provider_detail,
+)
 from app.providers.decide import Answer, Decision, Decider, Question, choice, noul, score
 from app.providers.stub import StubChat, StubEmbedder, StubExtractor
 
@@ -279,7 +281,7 @@ _FAILURE_TEXT = {
 def describe_failure(provider: str, exc: BaseException) -> str:
     """`"the <provider> grader is unreachable: <detail>"`-shaped text, without the subject."""
     kind = failure_kind(exc)
-    detail = str(getattr(exc, "primary", None) or exc)[:300]
+    detail = redact_provider_detail(str(getattr(exc, "primary", None) or exc))[:300]
     return f"{provider} {_FAILURE_TEXT[kind]}" + (f" ({detail})" if detail else "")
 
 
