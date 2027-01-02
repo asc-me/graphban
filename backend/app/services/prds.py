@@ -11,7 +11,9 @@ import itertools
 import json
 import logging
 import re
+import threading
 import time
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -17491,3 +17493,77 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
             row["spec"] = spec
         rows.append(row)
     return {"citations": rows}
+
+
+# --- GRPH-3803. Grill calls that outlast the MCP client's timeout ----------------------
+#
+# `answer_grill` and `grill_prd` each wait on a model call that can run past the client's
+# ~60 s limit. The work runs on a thread; the call waits `GRILL_INLINE_SECONDS` and, if it
+# is not done, says so. The same call sent again finds the job and returns its outcome.
+# Jobs live in process memory: a restart loses them, and a repeat call then finds no job
+# and runs the work afresh (`answer_grill` records no second turn either way), so
+# "running" is never reported for a job that no longer exists. A job that raises is kept
+# as failed and reported as such once.
+
+GRILL_INLINE_SECONDS = 45.0
+_GRILL_KEEP_SECONDS = 900.0
+
+
+class _GrillJob:
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+        self.finished: float | None = None
+
+
+_GRILL_JOBS: dict[str, _GrillJob] = {}
+_GRILL_LOCK = threading.Lock()
+
+
+def grill_job(key: str, work, *, wait: float | None = None, keep: bool = True):
+    """Run `work()` on a thread for `key`, or join the run already there.
+
+    Returns `(state, value)`: `("done", result)`, `("failed", error)` or `("running",
+    None)` once `wait` seconds (default `GRILL_INLINE_SECONDS`) have passed. With
+    `keep` false a finished job is forgotten when collected; otherwise its result stays
+    for repeat calls for a while.
+    """
+    wait = GRILL_INLINE_SECONDS if wait is None else wait
+    now = time.monotonic()
+    with _GRILL_LOCK:
+        for k, j in list(_GRILL_JOBS.items()):
+            if j.finished is not None and now - j.finished > _GRILL_KEEP_SECONDS:
+                del _GRILL_JOBS[k]
+        job = _GRILL_JOBS.get(key)
+        if job is not None and job.error is not None:
+            # A failed run is told once, then the next call starts over.
+            del _GRILL_JOBS[key]
+            return "failed", job.error
+        if job is None:
+            job = _GrillJob()
+            _GRILL_JOBS[key] = job
+
+            def _run(job=job) -> None:
+                try:
+                    job.result = work()
+                except BaseException as e:  # noqa: BLE001 - handed to the caller
+                    job.error = e
+                    logger.warning("grill job %s failed", key, exc_info=True)
+                finally:
+                    job.finished = time.monotonic()
+                    job.done.set()
+
+            ctx = contextvars.copy_context()
+            threading.Thread(target=ctx.run, args=(_run,), name="grill-job",
+                             daemon=True).start()
+    if not job.done.wait(timeout=max(wait, 0.0)):
+        return "running", None
+    with _GRILL_LOCK:
+        if job.error is not None:
+            if _GRILL_JOBS.get(key) is job:
+                del _GRILL_JOBS[key]
+            return "failed", job.error
+        if not keep and _GRILL_JOBS.get(key) is job:
+            del _GRILL_JOBS[key]
+    return "done", job.result

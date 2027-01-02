@@ -454,6 +454,16 @@ def _reset_rate_limit():
 
 
 @pytest.fixture(autouse=True)
+def _reset_grill_jobs():
+    # GRPH-3803: grill jobs are keyed on PRD ids, which repeat across fresh test databases.
+    from app.services import prds as prd_svc
+
+    prd_svc._GRILL_JOBS.clear()
+    yield
+    prd_svc._GRILL_JOBS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _reset_agent_call_counter():
     # GRPH-3335: `agent_calls._inserts` counts recorded calls per PROCESS, and every
     # SWEEP_EVERY-th one runs a DELETE inside the call being measured. Shared across tests,
