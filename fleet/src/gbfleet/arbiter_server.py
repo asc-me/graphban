@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import watcher as watcher_mod
+from . import negotiator, watcher as watcher_mod
 from .client import Graphban, ObservationRefused, ToolFailed
 
 #: The rules a 409 can name that hold for every question, not only the one asked: asking the
@@ -63,6 +63,7 @@ def cycle(client: Graphban, view: ServerArbiterView, *, directory: Path, server:
     for wait in watcher_mod.reap_arbiters(view, directory, now=now, kill=kill,
                                          log=log, read_exit=True):
         (directory / f"arbiter-{wait}{watcher_mod.ATTEMPT}").unlink(missing_ok=True)
+    negotiator.reap(client, directory, now=now, kill=kill, log=log)
     try:
         client.put_arbiter_watcher(machine=machine, model=last_model, check_every_seconds=every)
     except (OSError, ToolFailed, ObservationRefused) as exc:
@@ -147,12 +148,18 @@ def cycle(client: Graphban, view: ServerArbiterView, *, directory: Path, server:
         watcher_mod._report_start(view, directory, wait, version, log)
         log(f"watcher: {wait} started arbiter try {n}")
         started.append(wait)
+    # GRPH-3676: the contract agents, after the arbiter's questions.
+    started += negotiator.start_turns(
+        client, directory=directory, server=server, watcher_key=watcher_key, template=template,
+        binary=binary, machine=machine, log=log, now=now, command_for=command_for)
     return started, model or last_model
 
 
 def _running(directory: Path) -> bool:
     import json
 
+    if negotiator.running(directory):
+        return True
     for path in directory.glob(f"*{watcher_mod.ARBITER}"):
         try:
             rec = json.loads(path.read_text())
