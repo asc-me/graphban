@@ -15,6 +15,7 @@ import os
 import subprocess
 from pathlib import Path
 
+import httpx
 import pytest
 
 from gbfleet import contribute, upstream_sync, watcher
@@ -228,6 +229,29 @@ def test_ignored_submodules_are_filtered_and_the_tree_matches_the_preview(tmp_pa
     assert preview["file_versions"] == {
         path: _run(repo, "rev-parse", f"{branch}:{path}") for path in changed
     }
+
+
+def test_preview_json_preserves_raw_bytes_and_literal_escapes(tmp_path):
+    repo, target_bare, _, target = _repo_with_ticket_commits(tmp_path)
+    _local_fetch(repo, target_bare, "trunk")
+    paths = [b"bad\xff", rb"bad\xff"]
+    blobs = [_run(repo, "rev-parse", f"HEAD:{name}") for name in ("a.py", "b.py")]
+    entries = b"".join(
+        b"100644 blob " + blob.encode() + b"\t" + path + b"\0"
+        for path, blob in zip(paths, blobs, strict=True)
+    )
+    tree = subprocess.run(
+        ["git", "mktree", "-z"], cwd=repo, input=entries, capture_output=True, check=True
+    ).stdout.decode().strip()
+    request = httpx.Request("POST", "http://box.local/preview", json={
+        "files": contribute._numstat(repo, target, tree),
+        "file_versions": contribute._tree_versions(repo, target, tree, []),
+    })
+    payload = json.loads(request.content)
+    assert payload["file_versions"] == {
+        "README.md": "deleted", r"bad\xff": blobs[0], r"bad\\xff": blobs[1],
+    }
+    assert {entry["path"] for entry in payload["files"]} == set(payload["file_versions"])
 
 
 def test_an_unfiltered_tree_is_rejected_before_naming_the_branch(tmp_path, monkeypatch):

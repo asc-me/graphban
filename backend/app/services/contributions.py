@@ -1618,7 +1618,7 @@ def _preview_files(raw) -> list[dict]:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise Validation(f"{name} for {path!r} must be a non-negative integer")
         out.append({
-            "path": _visible_surrogates(path),
+            "path": path,
             "additions": additions,
             "deletions": deletions,
         })
@@ -1636,8 +1636,26 @@ def _preview_versions(raw) -> dict[str, str]:
         value = str(version or "")
         if not name or not value:
             raise Validation("file_versions entries must name a path and a version")
-        out[_visible_surrogates(name)] = value
+        out[name] = value
     return out
+
+
+def _escape_raw_preview_paths(files: list[dict], versions: dict[str, str]) -> dict[str, str]:
+    """The watcher sends escaped paths. Direct callers can supply raw Git names.
+
+    A surrogate identifies a raw report. Escape every literal backslash in that
+    report before rendering bytes, so a literal escape cannot overwrite a hash.
+    """
+    paths = [entry["path"] for entry in files]
+    if not any(re.search(r"[\ud800-\udfff]", path) for path in (*paths, *versions)):
+        return versions
+
+    def escape(path: str) -> str:
+        return _visible_surrogates(path.replace("\\", "\\\\"))
+
+    for entry in files:
+        entry["path"] = escape(entry["path"])
+    return {escape(path): version for path, version in versions.items()}
 
 
 def _preview_dependencies(raw) -> list[dict]:
@@ -1702,7 +1720,7 @@ def record_contribution_preview(
     if not plain_title:
         raise Validation("a contribution preview needs a title")
     plain_description = str(description or "").strip()
-    versions = _preview_versions(file_versions)
+    versions = _escape_raw_preview_paths(clean_files, _preview_versions(file_versions))
 
     merged = list(row.dependencies or [])
     known = {entry.get("id") for entry in merged if isinstance(entry, dict)}

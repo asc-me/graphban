@@ -536,6 +536,11 @@ def _last_unpicked_ticket(repo_path: Path | str, integration_ref: str, path: str
     return ""
 
 
+def _preview_path(path: str) -> str:
+    r"""Escape literal backslashes before rendering Git's non-UTF-8 bytes as \xNN."""
+    return upstream_sync._visible_surrogates(path.replace("\\", "\\\\"))
+
+
 def _numstat(repo_path: Path | str, target: str, tree: str) -> list[dict]:
     done = _git(repo_path, "diff", "--numstat", "-z", "--no-renames",
                 "--ignore-submodules=none", target, tree)
@@ -554,7 +559,7 @@ def _numstat(repo_path: Path | str, target: str, tree: str) -> list[dict]:
             deletions = int(deleted) if deleted != "-" else 0
         except ValueError as exc:
             raise ContributeError("the changed file sizes were not readable") from exc
-        files.append({"path": path, "additions": additions, "deletions": deletions})
+        files.append({"path": _preview_path(path), "additions": additions, "deletions": deletions})
     files.sort(key=lambda entry: entry["path"])
     return files
 
@@ -572,7 +577,7 @@ def _tree_versions(repo_path: Path | str, target: str, tree: str,
         if is_excluded(path, never_sent):
             raise ContributeError(f"could not leave {path} out of the prepared branch")
         _, _, _, object_id, status = metadata.split()
-        versions[path] = "deleted" if status == "D" else object_id
+        versions[_preview_path(path)] = "deleted" if status == "D" else object_id
     return versions
 
 

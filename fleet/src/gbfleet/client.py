@@ -238,6 +238,15 @@ def _is_contribution_update_problem(path: str) -> bool:
     return bool(_CONTRIBUTION_UPDATE_PROBLEM_RE.match(path))
 
 
+def _sent_file_path(path: str) -> str:
+    r"""Undo preview escapes in one pass, keeping literal \xNN text intact."""
+    def unescape(match: re.Match[str]) -> str:
+        byte = match.group(1)
+        return chr(0xDC00 + int(byte, 16)) if byte else "\\"
+
+    return re.sub(r"\\\\|\\x([89a-f][0-9a-f])", unescape, path)
+
+
 def _is_contribution_preview(path: str) -> bool:
     return bool(_CONTRIBUTION_PREVIEW_RE.match(path))
 
@@ -2069,7 +2078,7 @@ class Graphban:
             else:
                 versions = []
             if versions:
-                out[path_key] = versions
+                out[_sent_file_path(path_key)] = versions
         return out
 
     def post_update_problem(self, *, repo: str, target_repo: str, target_branch: str,

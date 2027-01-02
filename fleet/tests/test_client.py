@@ -423,6 +423,14 @@ def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
                      timeout=1.0)
 
 
+def test_sent_files_restore_git_paths_for_conflict_lookup():
+    files = {r"bad\xff": ["a" * 40], r"bad\\xff": ["b" * 40], "café": ["c" * 40]}
+    server = _server(lambda request: httpx.Response(200, json={"files": files}))
+    assert server.get_sent_files(repo="github.com/acme/app") == {
+        "bad\udcff": ["a" * 40], r"bad\xff": ["b" * 40], "café": ["c" * 40],
+    }
+
+
 def test_a_telemetry_post_that_cannot_land_returns_none_rather_than_raising():
     """D3: the supervisor posts this beside real work, twice per child. A measurement that
     could fail a spawn would be a worse bargain than having no measurement."""

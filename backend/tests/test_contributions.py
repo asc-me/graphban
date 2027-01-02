@@ -1543,6 +1543,22 @@ def test_a_picked_ticket_that_depends_on_an_unpicked_one_is_named(db):
     assert together["dependencies"] == []
 
 
+def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
+    item = _request_fixture(db)("Add two files")
+    req = contrib.request_contribution(db, "core", REPO, [item.key])
+    versions = {"bad\udcff": "a" * 40, r"bad\xff": "b" * 40}
+    contrib.record_contribution_preview(
+        db, "core", req["id"], repo=REPO, branch="preview", target_commit="c" * 40,
+        files=[{"path": path} for path in versions], size=2, title="Add two files",
+        description="", file_versions=versions,
+    )
+    expected = {r"bad\xff": "a" * 40, r"bad\\xff": "b" * 40}
+    saved = contrib.list_contributions(db, "core", status="prepared")[0]
+    assert saved["file_versions"] == expected
+    assert {entry["path"] for entry in saved["preview"]["files"]} == set(expected)
+    assert contrib.sent_files(db, "core", REPO) == {k: [v] for k, v in expected.items()}
+
+
 def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
     from app.errors import Validation
 
@@ -1631,25 +1647,29 @@ def test_the_contribution_request_and_preview_routes(client, auth, db):
     assert listed.status_code == 200, listed.text
     assert [row["id"] for row in listed.json()["requests"]] == [request_id]
 
+    versions = {"src/a.py": "a" * 40, r"bad\xff": "b" * 40, r"bad\\xff": "c" * 40}
     preview = client.post(
         f"/api/projects/core/contributions/requests/{request_id}/preview",
         json={
             "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
             "target_commit": "c" * 40,
-            "files": [{"path": "src/a.py", "additions": 2, "deletions": 0}],
-            "size": 2, "title": "Ready work",
+            "files": [{"path": path, "additions": 1, "deletions": 0} for path in versions],
+            "size": 3, "title": "Ready work",
             "description": "Adds it in plain words.",
-            "file_versions": {"src/a.py": "a" * 40},
+            "file_versions": versions,
         },
         headers=auth,
     )
     assert preview.status_code == 200, preview.text
     assert preview.json()["status"] == "prepared"
-    assert preview.json()["file_versions"] == {"src/a.py": "a" * 40}
+    assert preview.json()["file_versions"] == versions
 
     prepared = client.get("/api/projects/core/contributions/requests",
                           params={"status": "prepared"}, headers=auth)
     assert [row["id"] for row in prepared.json()["requests"]] == [request_id]
+    saved = prepared.json()["requests"][0]
+    assert saved["file_versions"] == versions
+    assert [entry["path"] for entry in saved["preview"]["files"]] == list(versions)
 
 
 def test_the_prepared_contributions_migration_upgrade_and_downgrade_round_trip():
