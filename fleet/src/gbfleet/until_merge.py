@@ -1169,11 +1169,18 @@ def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
     if not branch:
         return "missing"
     try:
-        if not Path(repo).is_dir():
+        root = Path(repo)
+        if not root.is_dir():
             return "unknown"
-        if wt_mod.branch_exists(Path(repo), branch):
+        # A directory that is not the top of a git checkout is not evidence of absence
+        # (GRPH-3775): `branch_exists` is false and `remote_for` sees no remote on any
+        # directory that exists, which would report every branch as missing.
+        top = wt_mod._git(root, "rev-parse", "--show-toplevel", check=False).strip()
+        if not top or Path(top).resolve() != root.resolve():
+            return "unknown"
+        if wt_mod.branch_exists(root, branch):
             return "exists"
-        named = wt_mod.remote_name(repo, branch)
+        named = wt_mod.remote_name(root, branch)
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
         return "unknown"
     if not named.known:
