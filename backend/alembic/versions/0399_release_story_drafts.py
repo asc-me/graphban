@@ -4,16 +4,16 @@ Adds `release_story_drafts`: one row per (project, version) with its state, how 
 done, the drafted cards and the tickets a person edited. `heartbeat_at` is written while a
 worker drafts, so a worker start can tell a live draft from one whose process died. Reversible.
 
-Revision ID: 0398
-Revises: 0397
+Revision ID: 0399
+Revises: 0398
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0398"
-down_revision: Union[str, None] = "0397"
+revision: str = "0399"
+down_revision: Union[str, None] = "0398"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
