@@ -16,11 +16,15 @@ else
 fi
 
 # proxy-timeout:begin
-# The API's wait for a model is LLM_TIMEOUT_SECONDS; the proxy must wait longer, or a slow answer
-# becomes the proxy's 504 while the call still runs (GRPH-3791). 30s past the AI limit, never
-# under the 120s a parked claim_cluster needs. A value that is not a number keeps the default.
+# One model call may take LLM_TIMEOUT_SECONDS, and a call that times out is asked once more, so
+# one request waits for a model up to LLM_ATTEMPTS times that. The proxy must wait longer, or
+# the answer becomes the proxy's 504 while the API is still working (GRPH-3791). 30s past that
+# worst case, never under the 120s a parked claim_cluster needs. A value that is not a number
+# keeps the default. LLM_ATTEMPTS is CHAT_ATTEMPTS in backend/app/services/prds.py; a test
+# holds the two equal.
+LLM_ATTEMPTS=2
 LLM_SECONDS=$(printf %s "${LLM_TIMEOUT_SECONDS:-90}" | awk '/^[0-9]+(\.[0-9]+)?$/ {print int($1 + 0.999); next} {print 90}')
-PROXY_SECONDS=$((LLM_SECONDS + 30))
+PROXY_SECONDS=$((LLM_SECONDS * LLM_ATTEMPTS + 30))
 [ "${PROXY_SECONDS}" -lt 120 ] && PROXY_SECONDS=120
 export PROXY_TIMEOUT="${PROXY_SECONDS}s"
 # proxy-timeout:end

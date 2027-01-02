@@ -258,3 +258,199 @@ def test_a_timed_out_request_at_180_returns_graphbans_message(client, auth, db, 
     assert "LLM_TIMEOUT_SECONDS" in text
     assert seen["timeout"] is not None and seen["timeout"].read == budget
     assert str(seen["url"]).endswith("/chat/completions")
+
+
+# ---- one budget for the retry and the credential chain (GRPH-3791, second defect) ----------
+#
+# The proxy's wait was sized for ONE model call. A provider that sends nothing is retried, and
+# each attempt walks a credential chain, so the API answered long after the proxy had sent its
+# own 504. These tests run a clock the fake provider moves, so a 180s wait costs no time.
+
+
+def _proxy_wait_seconds(llm: float) -> int:
+    """What the web proxy waits at this limit, read from the entrypoint that sets it."""
+    from tests.test_caddy_front_end import _proxy_timeout_for
+
+    return int(_proxy_timeout_for(str(int(llm))).rstrip("s"))
+
+
+@pytest.fixture()
+def clock(monkeypatch):
+    """A clock only a provider moves. `failover._now` is the budget's one reading of time."""
+    from app.services import failover
+
+    now = {"t": 1000.0}
+    monkeypatch.setattr(failover, "_now", lambda: now["t"])
+    return now
+
+
+def _silent_provider(monkeypatch, clock, limit: float):
+    """`httpx.stream` against a provider that connects and then sends nothing: the connect
+    takes its 5s, the read waits the whole limit, and httpx raises ReadTimeout."""
+    import httpx
+
+    calls = {"n": 0}
+
+    def hang(method, url, **kw):
+        calls["n"] += 1
+        assert kw["timeout"].read == limit, "the adapter waits the limit that is set"
+        clock["t"] += kw["timeout"].connect + kw["timeout"].read
+        raise httpx.ReadTimeout("The read operation timed out")
+
+    monkeypatch.setattr(httpx, "stream", hang)
+    return calls
+
+
+def test_a_read_timeout_at_180_answers_before_the_proxy_gives_up(
+        client, auth, db, monkeypatch, clock):
+    """THE CRITERION for GRPH-3791. A provider that sends nothing for 180s is asked twice, and
+    the caller still gets Graphban's own `model_timeout` inside the proxy's wait. The test
+    before this one could not see the defect: it took the one path that is not retried."""
+    from app import providers
+    from app.config import settings
+    from app.services import failover
+    from app.services.platform import Resolved
+
+    limit = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    calls = _silent_provider(monkeypatch, clock, limit)
+    chat = providers.build_chat("openai", base_url="https://gw.example/v1", api_key="k",
+                                model="slow-model", project_id="core")
+    monkeypatch.setattr(prd_svc.platform_svc, "resolve_role",
+                        lambda *_a, **_k: Resolved("openai", chat, model="slow-model"))
+    key = client.post("/api/api-keys", json={"name": "read-timeout-180"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Spec", project_id="core",
+                             body="# Spec\n\n## 1. Overview\n\nSomething.\n")
+
+    started = clock["t"]
+    response = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "grill_prd", "arguments": {"prd_id": prd.id}}},
+        headers={"X-API-Key": key},
+    )
+    waited = clock["t"] - started
+
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result.get("isError") is True, result
+    err = result["structuredContent"]["error"]
+    assert err["code"] == "model_timeout", err
+    assert "180.0s, twice" in err["message"] and "slow-model" in err["message"], err
+    assert calls["n"] == prd_svc.CHAT_ATTEMPTS, "the retry GRPH-505 bought is still made"
+    assert waited == prd_svc.CHAT_ATTEMPTS * (5 + limit)
+    assert waited <= failover.budget_seconds(prd_svc.CHAT_ATTEMPTS, limit)
+    assert waited < _proxy_wait_seconds(limit), (
+        f"the API answered after {waited}s and the proxy waits {_proxy_wait_seconds(limit)}s: "
+        "the caller got the proxy's 504, not this message")
+
+
+class Hangs:
+    """One credential of a chain: waits the whole limit, then fails the way a provider
+    adapter reports a read timeout (`providers.base.provider_errors`)."""
+
+    model = "m"
+
+    def __init__(self, clock, seconds: float, log: list, name: str):
+        self.clock, self.seconds, self.log, self.name = clock, seconds, log, name
+
+    def chat(self, **kwargs):
+        from app.providers.base import _tagged
+
+        self.log.append(self.name)
+        self.clock["t"] += self.seconds
+        raise _tagged(errors.Unavailable(f"{self.name} timed out"), status=None, retryable=True)
+
+
+@pytest.mark.parametrize("limit", [90.0, 180.0])
+def test_a_chain_of_silent_credentials_stops_inside_the_proxys_wait(monkeypatch, clock, limit):
+    """Two attempts down a chain of three was six full waits: 1110s at 180, against a proxy
+    that waits 390. The budget is shared, so the chain stops where the retry would."""
+    from app.config import settings
+    from app.services import failover
+
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    asked: list = []
+    chain = failover.FailoverChat(
+        primary=Hangs(clock, 5 + limit, asked, "primary"), primary_id="c1",
+        default=Hangs(clock, 5 + limit, asked, "default"), default_id="c2",
+        fallback=Hangs(clock, 5 + limit, asked, "fallback"), fallback_id="c3",
+    )
+
+    started = clock["t"]
+    with pytest.raises(errors.ModelTimedOut) as exc:
+        prd_svc.chat_with_retry(chain, provider="openai", model="m",
+                                system="s", context="c", question="q")
+    waited = clock["t"] - started
+
+    assert asked == ["primary", "default"], "a timeout still gets one more go, on the next rung"
+    assert waited <= failover.budget_seconds(prd_svc.CHAT_ATTEMPTS, limit)
+    assert waited < _proxy_wait_seconds(limit)
+    assert "was not asked again" in str(exc.value), "one attempt ran, so it does not say twice"
+    assert "twice" not in str(exc.value)
+    assert isinstance(exc.value.__cause__, failover.BothFailed), "both failures are kept"
+
+
+def test_a_first_attempt_that_used_the_retrys_time_is_not_retried(monkeypatch, clock):
+    """A stream that trickles up to the limit and then goes quiet ends near twice the limit.
+    A second attempt after that would end past the proxy's wait."""
+    from app.config import settings
+
+    limit = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    asked: list = []
+
+    with pytest.raises(errors.ModelTimedOut) as exc:
+        prd_svc.chat_with_retry(Hangs(clock, 2 * limit - 1, asked, "slow"), provider="openai",
+                                model="m", system="s", context="c", question="q")
+
+    assert asked == ["slow"]
+    assert "LLM_TIMEOUT_SECONDS" in str(exc.value) and "transient" in str(exc.value)
+
+
+def test_a_timeout_that_came_early_still_gets_its_retry(monkeypatch, clock):
+    """The control for the budget. A refused connect costs 5s, not the limit: the retry runs,
+    and a retry that hangs for the whole limit still ends inside the proxy's wait."""
+    from app.config import settings
+    from app.services import failover
+
+    limit = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+
+    class ConnectThenHang:
+        model = "m"
+        calls = 0
+
+        def chat(self, **kwargs):
+            self.calls += 1
+            clock["t"] += 5 if self.calls == 1 else 5 + limit
+            raise TimeoutError("timed out")
+
+    chat = ConnectThenHang()
+    started = clock["t"]
+    with pytest.raises(errors.ModelTimedOut) as exc:
+        prd_svc.chat_with_retry(chat, provider="openai", model="m",
+                                system="s", context="c", question="q")
+
+    assert chat.calls == 2 and "twice" in str(exc.value)
+    assert clock["t"] - started <= failover.budget_seconds(prd_svc.CHAT_ATTEMPTS, limit)
+
+
+def test_a_chain_outside_a_budget_walks_every_credential(clock):
+    """The budget is the caller's. A chain called with none in force is unchanged: failover
+    for embeddings, extraction and every other caller does not inherit a limit it never set."""
+    from app.services import failover
+
+    asked: list = []
+    chain = failover.FailoverChat(
+        primary=Hangs(clock, 500, asked, "primary"), primary_id="c1",
+        default=Hangs(clock, 500, asked, "default"), default_id="c2",
+        fallback=Hangs(clock, 500, asked, "fallback"), fallback_id="c3",
+    )
+
+    with pytest.raises(failover.BothFailed):
+        chain.chat(system="s", context="c", question="q")
+
+    assert asked == ["primary", "default", "fallback"]
+    assert failover.room_for_another_call(), "and no budget is left behind after one ends"

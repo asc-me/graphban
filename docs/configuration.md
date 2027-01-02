@@ -139,7 +139,7 @@ Two independent boundaries govern how tracker data is handled:
 | `ANTHROPIC_MODEL` | `claude-opus-4-8` | |
 | `OLLAMA_AUTH_KEY` | *(empty)* | Bearer token, for an Ollama behind a reverse proxy |
 | `OLLAMA_KEEP_ALIVE` | *(empty — Ollama's own 5m)* | How long Ollama holds the model resident: `30m`, `1h`, `-1` to pin. Measured cost of a reload: 9.7s for a 24B model, and on a single-slot host nobody else can use those seconds either |
-| `LLM_TIMEOUT_SECONDS` | `90` | Per model call. A local coding model can exceed this. On the packaged server the web proxy waits 30 seconds longer than this (at least 120), so a call that hits the limit returns Graphban's own message, not a 504 |
+| `LLM_TIMEOUT_SECONDS` | `90` | Per model call. A local coding model can exceed this. A call that times out is asked once more, so one request can wait twice this long before it fails. On the packaged server the web proxy waits 30 seconds longer than that (210 seconds at the default, 390 at `180`, never under 120), so a call that hits the limit returns Graphban's own message, not a 504 |
 | `EMBED_MAX_RETRIES` | `2` | Retries before an embedding write gives up |
 | `EMBED_MAX_CHARS` | `5000` | The longest text sent to the embedder, in characters; longer inputs are cut to their head. bge-m3 behind Ollama refuses anything over its 2048-token batch with a 500, and a decomposed item carries ~9k characters of PRD framing — one such item took the fleet planner down (2026-09-23). ~3.4 chars per token on English prose |
 | `REQUIRE_REAL_EMBEDDINGS` | `false` | **Refuses to write a stub vector.** Without it a misconfigured provider silently fills the index with vectors that match nothing |

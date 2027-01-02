@@ -18,7 +18,7 @@ step here has been run in anger.
   sets `DB_PORT=5433`, `API_PORT=8001`, `WEB_PORT=8080`
   (`CORS_ORIGINS=http://192.168.50.81:8080,...`, stub providers).
 - **Services:** `docker compose` — `db` (pgvector), `api`, `web` (Caddy: the SPA, the `/api` proxy, and the box's HTTPS listener).
-- **AI time limit:** `LLM_TIMEOUT_SECONDS` in `.env` (default 90) reaches the API, and the `web` proxy waits 30 seconds longer than it (at least 120), so a call that hits the limit returns Graphban's own message, not a 504. There is no second setting. Recreate `api` and `web` after changing it.
+- **AI time limit:** `LLM_TIMEOUT_SECONDS` in `.env` (default 90) reaches the API. A model call that times out is asked once more, so the `web` proxy waits twice the limit plus 30 seconds (210 at the default, 390 at `180`, never under 120), and a call that hits the limit returns Graphban's own message, not a 504. There is no second setting. Recreate `api` and `web` after changing it.
   Each runs with `restart: unless-stopped`, so the stack comes back after a host
   reboot; a container you `docker compose stop` stays stopped.
 - **Schema:** Alembic migrations run automatically on API startup (Postgres); the

@@ -120,11 +120,18 @@ def test_the_proxy_outlives_an_llm_bound_call():
 
     `extract_lessons` used to block on the model inside POST /api/mcp; with both limits at
     90s a slow distil returned 504 Gateway Time-out while the upstream was still working.
-    Asserted as a relation so raising either side without the other reintroduces it."""
+    Asserted as a relation so raising either side without the other reintroduces it.
+
+    The relation is to the whole wait, not one call (GRPH-3791): a call that times out is
+    asked once more, so a request waits for a model up to `CHAT_ATTEMPTS` times the limit."""
     from app.config import settings
+    from app.services import failover
+    from app.services.prds import CHAT_ATTEMPTS
 
     m = re.search(r"response_header_timeout\s+\{\$PROXY_TIMEOUT:(\d+)s\}", _CADDYFILE)
     assert m, "no response_header_timeout"
-    assert int(m.group(1)) > settings.llm_timeout_seconds, (
-        f"response_header_timeout {m.group(1)}s must exceed llm_timeout_seconds "
-        f"{settings.llm_timeout_seconds}s; equal values are a coin flip, not a bound")
+    longest = failover.budget_seconds(CHAT_ATTEMPTS, settings.llm_timeout_seconds)
+    assert int(m.group(1)) > longest, (
+        f"response_header_timeout {m.group(1)}s must exceed the {longest}s one request can "
+        f"wait for a model ({CHAT_ATTEMPTS} attempts of {settings.llm_timeout_seconds}s); "
+        "equal values are a coin flip, not a bound")
