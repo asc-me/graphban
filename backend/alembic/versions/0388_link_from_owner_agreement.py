@@ -4,16 +4,16 @@ Adds nullable `project_links.from_agreed_by_user_id` and `from_agreed_at`, the a
 project's owner agreeing. Existing rows keep their consent: a live link stays live.
 Reversible.
 
-Revision ID: 0387
-Revises: 0386
+Revision ID: 0388
+Revises: 0387
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0387"
-down_revision: Union[str, None] = "0386"
+revision: str = "0388"
+down_revision: Union[str, None] = "0387"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

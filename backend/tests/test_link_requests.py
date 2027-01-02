@@ -266,6 +266,35 @@ def test_each_owner_may_turn_actions_off_and_they_add_up(client, auth):
     assert wrong.status_code == 409  # already answered
 
 
+def test_widening_after_one_owner_agreed_does_not_keep_that_agreement(client, auth):
+    """Asker owns neither. A trims the back list off; the asker widens it again.
+
+    B accepting must not put the widened list live: A's earlier agreement was
+    for the trimmed list, and A never agreed to the eight (GRPH-3740 bounce)."""
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, _ = _owner(a)
+    h_b, _ = _owner(b)
+    link = _ask(client, h, a, b, back_actions=["read_prds"]).json()
+    trimmed = _answer(client, h_a, link["id"], back_actions=[])
+    assert trimmed.status_code == 200 and trimmed.json()["consent"] == "requested"
+    assert trimmed.json()["back_actions"] == []
+    widened = client.patch(f"/api/projects/{a}/links/{link['id']}",
+                           json={"back_actions": list(la.ALL_ACTIONS)}, headers=h)
+    assert widened.status_code == 200, widened.text
+    body = widened.json()
+    assert body["consent"] == "requested"
+    assert a in body["waiting_for_project_ids"]
+    assert body["from_agreed_at"] is None
+    after_b = _answer(client, h_b, link["id"])
+    assert after_b.status_code == 200, after_b.text
+    assert after_b.json()["consent"] == "requested"
+    assert _reach(a) == [] and _reach(b) == []
+    done = _answer(client, h_a, link["id"], back_actions=[])
+    assert done.status_code == 200 and done.json()["consent"] == "live"
+    assert done.json()["back_actions"] == []
+
+
 def test_asking_again_after_removal_does_not_skip_the_asking_owner(client, auth):
     a, b = _pair(client, auth)
     h, uid = _owner(b)

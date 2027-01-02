@@ -346,6 +346,12 @@ def turned_off_words(link: ProjectLink) -> dict:
             "back": [la.words(a) for a in link.turned_off_back or []]}
 
 
+def _list_widened(before, after) -> bool:
+    """True when `after` names an action `before` did not."""
+    old = set(before or [])
+    return any(a not in old for a in (after or []))
+
+
 def change_request(db: Session, link: ProjectLink, *, user_id: str,
                    forward_actions: list[str] | None = None,
                    back_actions: list[str] | None = None,
@@ -353,7 +359,9 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
     """The asker changes a request until it is answered (GRPH-3667).
 
     Only the person who asked, and only while it is still `requested`. A list or
-    choice left out stays as it was. Raises `PermissionError` for anyone else and
+    choice left out stays as it was. Widening a list after an owner of a project
+    the asker does not own has agreed clears that agreement, so the owner is
+    asked again (GRPH-3740). Raises `PermissionError` for anyone else and
     `ValueError` when the request is not waiting."""
     from app.services import link_actions as la
 
@@ -361,10 +369,20 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
         raise ValueError(filing_state(link))
     if not user_id or link.created_by_user_id != user_id:
         raise PermissionError("only the person who asked can change the request")
+    before_forward = list(link.forward_actions or [])
+    before_back = list(link.back_actions or [])
     _check_lists(forward_actions, back_actions)
     la.write_lists(link, forward=forward_actions, back=back_actions)
     if agree_contract is not None:
         link.agree_contract = bool(agree_contract)
+    if (_list_widened(before_forward, link.forward_actions)
+            or _list_widened(before_back, link.back_actions)):
+        if not _owns(db, user_id, link.from_project_id):
+            link.from_agreed_by_user_id = None
+            link.from_agreed_at = None
+        if not _owns(db, user_id, link.to_project_id):
+            link.agreed_by_user_id = None
+            link.agreed_at = None
     db.commit()
     db.refresh(link)
     return link
