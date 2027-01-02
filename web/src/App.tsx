@@ -7,6 +7,7 @@ import { useAuth } from "@/features/auth/AuthContext";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { ResetPasswordPage } from "@/features/auth/ResetPasswordPage";
 import { ActivityView } from "@/features/activity/ActivityView";
+import { ContributionsView } from "@/features/contributions/ContributionsView";
 import { CodeGraphView } from "@/features/code/CodeGraphView";
 import { RulesView } from "@/features/rules/RulesView";
 import { StackView } from "@/features/stack/StackView";
@@ -17,6 +18,8 @@ import { PublicFeedbackPage } from "@/features/public/PublicFeedbackPage";
 import { PublicRoadmapPage } from "@/features/public/PublicRoadmapPage";
 import { PublicTrackingPage } from "@/features/public/PublicTrackingPage";
 import { LinksGraphView } from "@/features/links/LinksGraphView";
+import { LinkView } from "@/features/links/LinkView";
+import { LinkSetupView } from "@/features/links/LinkSetupView";
 import { FleetPage } from "@/features/fleet/FleetPage";
 import { OutpostsView } from "@/features/fleet/OutpostsView";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
@@ -92,6 +95,8 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["requests", <RequestsView />],
   ["triage", <TriageView />],
   ["links", <LinksGraphView />],
+  ["links/new", <LinkSetupView />],
+  ["links/:linkId", <LinkView />],
   ["oversight", <OversightView />],
   ["code", <CodeGraphView />],
   ["stack", <StackView />],
@@ -104,6 +109,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["impact", <ImpactView />],
   ["flow", <FlowView />],
   ["activity", <ActivityView />],
+  ["contributions", <ContributionsView />],
   ["live", <LiveView />],
   ["runs", <RunsView />],
   ["runs/:runId", <RunDetailView />],

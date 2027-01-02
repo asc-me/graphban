@@ -9,7 +9,7 @@ record — `design_sets.put_preamble`, `design_sets.accept_set_constraints`,
 """
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,8 @@ from app.services import design_sets as design_svc
 from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
+from app.services import spec_checks as checks_svc
+from app.services import spec_causes as causes_svc
 from app.services import spec_evidence as evidence_svc
 from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
@@ -303,6 +305,17 @@ def spec_match(project_id: str, db: Session = Depends(get_db),
     return evidence_svc.match(db, project_id)
 
 
+@router.get("/causes")
+def spec_causes(project_id: str, db: Session = Depends(get_db),
+                who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The trail behind each gap the live specs have with the Stack map (GRPH-3732): the
+    ticket that added the part, its PRD section at the version built from, and the
+    instructions its agent received. `counts.with_missing_step` is how many trails name a
+    step the ledger could not prove. Calls no model and no network; reading writes nothing."""
+    _require_access(db, who, project_id, write=False)
+    return causes_svc.summary(db, project_id)
+
+
 @router.get("/labels")
 def spec_labels(project_id: str, db: Session = Depends(get_db),
                 who: User | ApiKey = Depends(get_user_or_agent_key)):
@@ -429,6 +442,39 @@ def reviews_waiting(project_id: str, db: Session = Depends(get_db),
     their newest version. Read by `gban fleet until --on spec-review`."""
     _require_access(db, who, project_id, write=False)
     return _call(reviews_svc.waiting, db, project_id=project_id)
+
+
+@router.get("/reviews/checks")
+def reviews_checks(project_id: str, path: list[str] = Query(default=[]), prd_id: str | None = None,
+                   db: Session = Depends(get_db),
+                   who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The reviewed live specs a change must be checked against (GRPH-3473): it touches
+    code a spec cites (`path`, repeated) or its `prd_id` changes the spec."""
+    _require_access(db, who, project_id, write=False)
+    return _call(checks_svc.checks_for_change, db, project_id=project_id, paths=path,
+                 prd_id=prd_id)
+
+
+class VerdictsIn(BaseModel):
+    project_id: str
+    verdicts: list[dict]
+    slug: str | None = None
+    commit: str | None = None
+    spec_version: str = ""
+
+
+@router.post("/reviews/verdicts")
+def reviews_verdicts(body: VerdictsIn, db: Session = Depends(get_db),
+                     who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Needs write access.
+    With `slug` and `commit`, the judged verdicts are stored with hashes at that commit (GRPH-3475)."""
+    _require_access(db, who, body.project_id, write=True)
+    if body.slug and body.commit:
+        who_id = f"user:{who.id}" if isinstance(who, User) else f"agent:{who.name or who.id}"
+        return _call(checks_svc.store_change_verdicts, db, project_id=body.project_id,
+                     slug=body.slug, commit=body.commit, verdicts=body.verdicts,
+                     spec_version=body.spec_version, recorded_by=who_id)
+    return _call(checks_svc.judge_verdicts, body.verdicts)
 
 
 @router.get("/{slug}/security-review")

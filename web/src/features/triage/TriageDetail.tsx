@@ -1,19 +1,25 @@
 import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
+import { Button } from "@/components/ui/button";
+import { errorDetail } from "@/lib/errors";
+import { useAnswerLinkClause, useMyMemberships, useProjectLinks, usePutLinkActions } from "@/lib/queries";
+import { LinkQuestion, type MissingAction, type QuestionCard } from "@/features/links/LinkQuestion";
+import { LINK_ACTIONS, LinkActionsList, linkActionName, type LinkLists } from "@/features/links/LinkActionsList";
+import { useProjectCtx } from "@/features/ProjectContext";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
+import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageNegotiationQuestionRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
 import type { TriageView } from "@/lib/types";
-import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
+import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, projectLinkTrim, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -562,6 +568,9 @@ export function TriageDetail({
 
       {row.kind === "project_link" && <ProjectLinkCard row={row} />}
 
+      {/* Not in TriageFeedRow: widening the union would break narrowing elsewhere. */}
+      {(row.kind as string) === "negotiation_question" && <NegotiationQuestionCard row={row as unknown as TriageNegotiationQuestionRow} />}
+
       {isRequest && (
         <>
           {row.duplicate && (
@@ -1011,8 +1020,99 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
   );
 }
 
+/** The agents' clause question, as the link page shows it (GRPH-3679): the same component. */
+function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow }) {
+  const { active } = useProjectCtx();
+  const mem = useMyMemberships();
+  const links = useProjectLinks(active?.id ?? "");
+  const answer = useAnswerLinkClause(row.link_id ?? "");
+  const put = usePutLinkActions(row.link_id ?? "");
+  const owner = (id: string) => !!mem.data?.some((m) => m.project_id === id && m.role === "owner");
+  const owned = { from: owner(row.from.id), to: owner(row.to.id) };
+  const strip = (o: string) => o.replace(/^[^:]*side's text: /, "");
+  const toTag = (active?.id === row.to.id ? active.tag : null) || active?.tag || row.to.id;
+  const fromTag = row.from.name || row.from.id;
+  const picks = answer.data?.picks;
+  const cards: QuestionCard[] = (["from", "to"] as const).map((side, i) => {
+    const text = strip(row.options[i] ?? "");
+    const named = picks?.find((p) => p.chosen_side === side)?.user;
+    return {
+      side, tag: side === "from" ? fromTag : toTag, text, why: "",
+      ...(named ? { chosenBy: named } : {}),
+    };
+  });
+  const actionState = links.data?.results?.find((r) => r.id === row.link_id)?.actions;
+  const needed = row.action ?? null;
+  let missing: MissingAction | null = null;
+  if (needed) {
+    const dirs = (["forward", "back"] as const).filter((d) => {
+      const r = actionState?.[d]?.find((x) => x.action === needed);
+      return r ? !r.on : true;
+    });
+    const can = dirs.find((d) => actionState?.[d]?.find((x) => x.action === needed)?.can_turn_on);
+    const name = linkActionName(needed);
+    if ((owned.from || owned.to) && can) {
+      missing = {
+        name, whoCan: null, pending: put.isPending,
+        onTurnOn: () => {
+          const link = links.data?.results?.find((r) => r.id === row.link_id);
+          const current = (can === "forward" ? link?.forward_actions : link?.back_actions) ?? [];
+          const next = current.includes(needed) ? current : [...current, needed];
+          const needs = LINK_ACTIONS.find((a) => a.key === needed)?.needs;
+          put.mutate({ direction: can, actions: needs && !next.includes(needs) ? [...next, needs] : next });
+        },
+      };
+    } else if (dirs.length) {
+      missing = { name, whoCan: `an owner of ${can === "back" || dirs[0] === "back" ? fromTag : toTag}` };
+    }
+  }
+  const turnOn = needed && actionState
+    ? (["forward", "back"] as const).find((d) => {
+        const r = actionState[d]?.find((x) => x.action === needed);
+        return r && !r.on && r.can_turn_on;
+      })
+    : undefined;
+  const withTurnOn = (body: { clause_id: number | null; option?: string; text?: string }) =>
+    turnOn && needed ? { ...body, turn_on: { direction: turnOn, action: needed } } : body;
+  const failed = row.clause_id === null;
+  return (
+    <div className="mt-5" data-testid="negotiation-question">
+      {failed ? (
+        <div className="space-y-2">
+          <p className="text-[14.5px] text-fg-2">{row.question}</p>
+          {(owned.from || owned.to) && (
+            <Button size="sm" disabled={answer.isPending} onClick={() => answer.mutate({ option: "Try again" })}>Try again</Button>
+          )}
+        </div>
+      ) : (
+        <LinkQuestion
+          heading={row.question ?? "The agents need an answer"} cards={cards} owned={owned}
+          canAnswer={owned.from || owned.to} pending={answer.isPending || put.isPending}
+          error={answer.isError ? errorDetail(answer.error, "Could not send the answer") : null}
+          missing={missing}
+          onChoose={(side) => answer.mutate(withTurnOn({ clause_id: row.clause_id, option: side }))}
+          onText={(text) => answer.mutate(withTurnOn({ clause_id: row.clause_id, text }))}
+        />
+      )}
+    </div>
+  );
+}
+
 /** A pending project-link request (GRPH-3496): what the link allows, and who may answer. */
 function ProjectLinkCard({ row }: { row: TriageProjectLinkRow }) {
+  // Keyed on the content: a refetch hands over new arrays for the same request.
+  const askedKey = JSON.stringify([row.id, row.forward_actions, row.back_actions]);
+  const asked = useMemo(
+    () => (row.forward_actions && row.back_actions
+      ? { forward: row.forward_actions, back: row.back_actions }
+      : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [askedKey],
+  );
+  const [left, setLeft] = useState<LinkLists | null>(asked);
+  useEffect(() => { setLeft(asked); projectLinkTrim.delete(row.id); }, [asked, row.id]);
+  const from = row.from.name || row.from.id;
+  const to = row.to.name || row.to.id;
   return (
     <div className="mt-5 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
       <div className="font-mono text-[11.5px] uppercase tracking-[0.07em] text-st-next">
@@ -1025,6 +1125,21 @@ function ProjectLinkCard({ row }: { row: TriageProjectLinkRow }) {
       </div>
       <p className="mt-2 text-[14.5px] leading-relaxed text-fg-2">{row.reason}</p>
       <p className="mt-1 text-[13px] text-muted">Asked by {row.by || "anonymous"}.</p>
+      {asked && left && (
+        <div className="mt-3" data-testid="project-link-actions">
+          <LinkActionsList
+            value={left}
+            asked={asked}
+            disabled={!row.can_decide}
+            forwardLabel={`${from} in ${to}`}
+            backLabel={`${to} in ${from}`}
+            onChange={(next) => { setLeft(next); projectLinkTrim.set(row.id, next); }}
+          />
+          <p className="mt-1 text-[12px] text-faint">
+            Turn off what you do not want. Accept sends what is left on.
+          </p>
+        </div>
+      )}
       {!row.can_decide && (
         <p data-testid="project-link-cannot-decide" className="mt-2 text-[13px] text-muted">
           Only the owner of this project can accept or decline this request.

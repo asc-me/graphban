@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -226,6 +226,7 @@ def list_link_targets(
 def remove_project_link(
     project_id: str,
     link_id: str,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -243,7 +244,7 @@ def remove_project_link(
     try:
         link, removed = project_links_svc.remove(
             db, from_project_id=link.from_project_id, to_project_id=link.to_project_id,
-            user_id=user.id,
+            user_id=user.id, defer=background.add_task,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
@@ -259,7 +260,7 @@ def remove_project_link(
         try:
             other, other_removed = project_links_svc.remove(
                 db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
-                user_id=user.id)
+                user_id=user.id, defer=background.add_task)
         except Validation as e:
             raise HTTPException(422, str(e)) from e
         if other_removed:
@@ -937,6 +938,25 @@ def get_contributions(
     return {"contributions": rows}
 
 
+@router.get("/{project_id}/contributions/ready")
+def get_ready_contributions(
+    project_id: str,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """Finished tickets the target does not have yet, grouped by PRD or line (GRPH-3565).
+
+    Only `done` tickets that are `not_sent` and build in a repository whose method sends
+    work to a target (`fork` or `shared`) appear; not done, already sent, or `own`/`follow`
+    repositories are left out. A signed-in project reader or an agent API key may read.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    return {"groups": contributions_svc.ready_groups(db, project_id)}
+
+
 @router.put("/{project_id}/contributions")
 def set_contribution(
     project_id: str,
@@ -1085,6 +1105,73 @@ def report_contribution_look(
     return saved
 
 
+@router.get("/{project_id}/contributions/sent-files")
+def get_contribution_sent_files(
+    project_id: str,
+    repo: str,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The versions of files sent for one repository (GRPH-3563, P170).
+
+    The watcher reads this before resolving a target squash conflict: a conflicting file
+    whose target version is exactly the version we sent keeps our version. A repository
+    with no sent rows returns an empty mapping. Readable by a signed-in project reader or
+    an agent API key, like the setting itself.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        files = contributions_svc.sent_files(db, project_id, repo)
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return {"files": files}
+
+
+class ContributionUpdateProblem(BaseModel):
+    """An update that needs work: conflicting files or failing tests (GRPH-3563, P170)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    target_branch: str = ""
+    target_commit: str
+    conflict_files: list[str] = Field(default_factory=list)
+    failing_tests: list[str] = Field(default_factory=list)
+
+
+@router.post("/{project_id}/contributions/update-problem")
+def report_contribution_update_problem(
+    project_id: str,
+    body: ContributionUpdateProblem,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher files or updates one maintenance ticket for an update that needs work.
+
+    A conflicting file or a failing test names the target commit, each conflicting file or
+    failing test, and the finished tickets here that last changed those files, all as
+    material to check. A second report while the ticket is open updates it instead of
+    filing another. An API key with write reach or a signed-in writer may report.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        result = contributions_svc.file_update_problem(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            target_branch=body.target_branch, target_commit=body.target_commit,
+            conflict_files=body.conflict_files, failing_tests=body.failing_tests,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return result
+
+
 @router.get("/{project_id}/areas")
 def get_areas(project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):
@@ -1187,6 +1274,21 @@ class SendBackIn(BaseModel):
     note: str
 
 
+class TurnOnIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    direction: str
+    action: str
+
+
+class ClauseAnswerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clause_id: int | None = None
+    option: str | None = None
+    text: str | None = None
+    accept_ruling: int | None = None
+    turn_on: TurnOnIn | None = None
+
+
 def _negotiation_for_person(db: Session, user: User, link_id: str):
     """The link's open negotiation, or the latest one; 404 when there is none."""
     from sqlalchemy import select
@@ -1217,6 +1319,18 @@ def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
             db, user, action=action, target_type="project_link", target_id=link.id,
             project_id=pid, meta={"negotiation_id": neg.id, "state": out["state"]})
     return out
+
+
+@links_router.get("/{link_id}")
+def get_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The link's page (GRPH-3678): to a person who can read either project; 404 otherwise."""
+    from app.services import negotiations as negotiations_svc
+
+    return negotiations_svc.link_page(db, _link_for_person(db, user, link_id))
 
 
 @links_router.get("/{link_id}/negotiation")
@@ -1256,6 +1370,38 @@ def send_back_link_contract(
         db, user, link_id, "send_back_contract",
         lambda nid: contract_signing_svc.send_back(
             db, negotiation_id=nid, user_id=user.id, note=body.note))
+
+
+@links_router.post("/{link_id}/negotiation/answer")
+def answer_link_clause(
+    link_id: str,
+    body: ClauseAnswerIn,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner of either project answers the question the agents stopped on: a clause
+    question (GRPH-3672) with `clause_id`, or the failed-turn question with no `clause_id`
+    (GRPH-3771), whose one option is `Try again`. An option, their own words, or the arbiter's
+    recommendation, and optionally the action the clause needs turned on. Keys and agents
+    never reach it."""
+    from app.services import negotiation_questions as nq
+
+    _, neg = _negotiation_for_person(db, user, link_id)
+    try:
+        return nq.answer(
+            db, user=user, neg_id=neg.id, clause_id=body.clause_id, option=body.option,
+            text=body.text, accept_ruling=body.accept_ruling,
+            turn_on=body.turn_on.model_dump() if body.turn_on else None,
+            defer=background.add_task)
+    except nq.NotOwner as e:
+        raise Refused(403, str(e), rule_id="project_links.clause_answer_owner_only") from e
+    except PermissionError as e:
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except (Validation, rulings_svc.RulingRefused) as e:
+        raise HTTPException(422, str(e)) from e
 
 
 def _decide_link(db: Session, user: User, link_id: str, accept: bool,

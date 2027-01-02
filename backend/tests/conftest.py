@@ -256,7 +256,7 @@ PROJECT_GUARD_FILES = frozenset({
     "test_key_route_reach.py", "test_lean_projection.py", "test_linear_adapter.py",
     "test_live.py", "test_llm_meter.py", "test_lock_constraints.py", "test_mcp_annotations.py",
     "test_mcp_contract_snapshot.py", "test_mcp_errors.py", "test_mcp_footprint.py",
-    "test_mcp_role_manifest.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
+    "test_mcp_role_manifest.py", "test_negotiation_key.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
     "test_prd_coverage.py", "test_prd_key_own_wave.py", "test_prd_key_routes.py",
     "test_prd_sync.py", "test_presence_no_write_path.py", "test_project_delete.py",
     "test_project_link_consent.py", "test_project_link_reach.py",
@@ -282,6 +282,7 @@ KIND_GATE_FILES = frozenset({
     "test_assistant_tools.py",
     "test_bench_key_limits.py",         # bench.open_run
     "test_bench_runs.py",
+    "test_contributions.py",            # contributions.file_update_problem
     "test_decompose.py",                # decompose_prd, splits, walk items
     "test_decompose_blocks.py",
     "test_decompose_prd.py",
@@ -290,6 +291,7 @@ KIND_GATE_FILES = frozenset({
     "test_delegation.py",               # the S attempt cap's wait
     "test_dropped_scope_promotion.py",  # prds.promote_dropped
     "test_evals.py",                    # eval fixtures
+    "test_negotiation_questions.py",    # negotiation_questions.ask's clause question
     "test_gitops.py",                   # gitops.file_migration_plan
     "test_item_kind.py",
     "test_line_intake.py",              # a bug request accepted onto the line

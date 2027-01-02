@@ -352,6 +352,21 @@ def _list_widened(before, after) -> bool:
     return any(a not in old for a in (after or []))
 
 
+def _lock_fresh(db: Session, link: ProjectLink) -> None:
+    """Re-read the link under a row lock so two answers cannot both act on a stale copy.
+
+    The lock is held until the caller's commit (GRPH-3744). SQLite ignores the lock;
+    its writes are serialised already."""
+    db.execute(
+        select(ProjectLink).where(ProjectLink.id == link.id).with_for_update()
+        .execution_options(populate_existing=True)
+    ).scalar_one()
+
+
+def _lists(link: ProjectLink) -> tuple[set, set]:
+    return set(link.forward_actions or []), set(link.back_actions or [])
+
+
 def change_request(db: Session, link: ProjectLink, *, user_id: str,
                    forward_actions: list[str] | None = None,
                    back_actions: list[str] | None = None,
@@ -365,8 +380,11 @@ def change_request(db: Session, link: ProjectLink, *, user_id: str,
     `ValueError` when the request is not waiting."""
     from app.services import link_actions as la
 
+    _lock_fresh(db, link)
     if link.removed_at is not None or link.consent != "requested":
-        raise ValueError(filing_state(link))
+        state = filing_state(link)
+        db.rollback()
+        raise ValueError(state)
     if not user_id or link.created_by_user_id != user_id:
         raise PermissionError("only the person who asked can change the request")
     before_forward = list(link.forward_actions or [])
@@ -405,11 +423,22 @@ def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool,
     `sides` and that each is still to answer. Anything but a waiting request
     changes nothing and returns False.
     """
+    seen = _lists(link)
+    _lock_fresh(db, link)
     if link.removed_at is not None:
+        db.rollback()
         return False
     legacy = link.made_before_owners_asked and accept
     if link.consent != "requested" and not legacy:
+        db.rollback()
         return False
+    if accept and link.consent == "requested":
+        now_forward, now_back = _lists(link)
+        if not (now_forward <= seen[0] and now_back <= seen[1]):
+            # The asker widened a list after this owner read it: do not agree to
+            # an action they have not seen. They answer again.
+            db.rollback()
+            return False
     from app.services import link_actions as la
 
     trimmed = {}
@@ -468,7 +497,7 @@ def _require_remover(*, agent_id, key_id, user_id) -> None:
         raise Validation("a link records who removed it")
 
 
-def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
+def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id, defer=None) -> bool:
     """True when this call set `removed_at`. A repeat changes nothing."""
     if link.removed_at is not None:
         return False
@@ -476,7 +505,7 @@ def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
     link.removed_by_agent_id = agent_id
     link.removed_by_key_id = key_id
     link.removed_by_user_id = user_id
-    negotiations.stop_for_link(object_session(link), link.id)
+    negotiations.stop_for_link(object_session(link), link.id, defer=defer)
     return True
 
 
@@ -488,6 +517,7 @@ def remove(
     agent_id: str | None = None,
     key_id: str | None = None,
     user_id: str | None = None,
+    defer=None,
 ) -> tuple[ProjectLink, bool]:
     """Mark this direction removed. The bool is whether this call did it.
 
@@ -504,7 +534,8 @@ def remove(
     found = _existing(db, from_project_id, to_project_id)
     if found is None:
         raise NotFound(_absent(from_project_id, to_project_id))
-    changed = _mark_removed(found, agent_id=agent_id, key_id=key_id, user_id=user_id)
+    changed = _mark_removed(found, agent_id=agent_id, key_id=key_id, user_id=user_id,
+                            defer=defer)
     if changed:
         db.commit()
         db.refresh(found)

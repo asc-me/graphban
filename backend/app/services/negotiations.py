@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Validation
-from app.models import ContractClause, ContractNegotiation, ContractTurn, ProjectLink
+from app.models import ApiKey, ContractClause, ContractNegotiation, ContractTurn, ProjectLink
 
 SIDES = ("from", "to")
 VERBS = ("propose", "accept", "counter", "refuse")
@@ -184,6 +184,14 @@ def turns(db: Session, negotiation_id: str) -> list[ContractTurn]:
         ContractTurn.negotiation_id == negotiation_id).order_by(ContractTurn.id)))
 
 
+def side_turn_count(db: Session, negotiation_id: str, side: str) -> int:
+    """Turns a side took since a person last answered in their own words: that answer gives
+    the negotiation a fresh turn allowance (GRPH-3672)."""
+    rows = turns(db, negotiation_id)
+    last = max((t.id for t in rows if t.verb == "answer"), default=0)
+    return len({t.round for t in rows if t.id > last and t.side == side})
+
+
 def waiting_for(clause: ContractClause, side: str) -> bool:
     """An open clause whose current text this side has not accepted."""
     return clause.state == "open" and side not in (clause.accepted_by or [])
@@ -191,7 +199,7 @@ def waiting_for(clause: ContractClause, side: str) -> bool:
 
 def take_turn(db: Session, *, negotiation_id: str, side: str,
               answers: list[dict] | None = None, new_clauses: list[str] | None = None,
-              agent_id: str | None = None) -> ContractNegotiation:
+              agent_id: str | None = None, defer=None) -> ContractNegotiation:
     """Store one side's turn and pass it. Raises before writing anything if it is refused.
 
     `answers`: {clause_id, verb: accept|counter|refuse, text?, reason?}.
@@ -209,8 +217,20 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
             raise Validation(f"the negotiation is {neg.state}; no turn can be taken")
         if neg.turn_side != side:
             raise Validation(f"it is not the {side} side's turn")
+        from app.services import negotiation_questions as nq
+
+        link = db.get(ProjectLink, neg.link_id)
         rows = {c.id: c for c in clauses(db, neg.id)}
         by_id: dict[int, dict] = {}
+        found: dict[int, tuple[str, dict]] = {}  # clause -> (cause, detail) for a question
+        kept_before = sum(1 for c in rows.values() if c.state != "dropped")
+        side_turns = side_turn_count(db, neg.id, side)
+        if side_turns >= nq.SIDE_TURN_LIMIT:
+            raise Validation(
+                f"the {side} side has taken {nq.SIDE_TURN_LIMIT} turns; no further turn")
+        if new_clauses and kept_before + len(new_clauses) > nq.CLAUSE_LIMIT:
+            raise Validation(
+                f"a negotiation keeps at most {nq.CLAUSE_LIMIT} clauses")
         for a in answers:
             cid = a.get("clause_id")
             if cid not in rows:
@@ -229,6 +249,17 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
                 raise Validation("a counter needs text")
             if verb == "refuse" and not (a.get("reason") or "").strip():
                 raise Validation("a refusal needs a reason")
+            if a.get("needs_action") or a.get("contradicts_prd"):
+                if a.get("needs_action") and a.get("contradicts_prd"):
+                    raise Validation("a clause needs an action or contradicts a PRD, not both")
+                if verb != "refuse":
+                    raise Validation("needs_action and contradicts_prd go on a refusal")
+                if a.get("needs_action"):
+                    found[cid] = ("action_off", {"action": nq.check_action(
+                        link, a["needs_action"])})
+                else:
+                    found[cid] = ("prd_conflict", {"prd": nq.check_prd(
+                        db, side_project(link, side), a["contradicts_prd"])})
             by_id[cid] = a
         unanswered = [c.id for c in rows.values() if waiting_for(c, side) and c.id not in by_id]
         if unanswered:
@@ -271,18 +302,47 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
                 negotiation_id=neg.id, clause_id=clause.id, round=neg.rounds, side=side,
                 agent_id=agent_id, verb="propose", text=clause.text, reason="", created_at=now))
 
+        db.flush()
+        for cid, a in by_id.items():
+            if rows[cid].state == "needs_person":
+                found.setdefault(cid, ("refused", {}))
+            elif (rows[cid].state == "open" and a["verb"] == "counter"
+                  and nq.clause_rounds(db, cid) >= 2 * nq.ROUNDS_LIMIT):
+                rows[cid].state = "needs_person"
+                found[cid] = ("rounds", {"n": nq.ROUNDS_LIMIT})
         kept = [c for c in rows.values() if c.state != "dropped"]
-        if any(c.state == "needs_person" for c in kept):
+        for cause, crossed, n in (
+                ("clause_limit", kept_before < nq.CLAUSE_LIMIT <= len(kept), nq.CLAUSE_LIMIT),
+                ("turn_limit", side_turns + 1 == nq.SIDE_TURN_LIMIT, nq.SIDE_TURN_LIMIT)):
+            first = next((c for c in sorted(kept, key=lambda c: c.position)
+                          if c.state == "open"), None)
+            if crossed and first is not None:
+                first.state = "needs_person"
+                found[first.id] = (cause, {"n": n})
+        for cid, (cause, detail) in found.items():
+            nq.ask(db, neg, rows[cid], cause=cause, agent_id=agent_id, **detail)
+        live = [c for c in kept if c.state != "needs_person"]
+        stopped = len(live) != len(kept)
+        next_side = _other(side)
+        next_turns = side_turn_count(db, neg.id, next_side)
+        if stopped and all(c.state == "agreed" for c in live):
+            # Nothing else can move: only a person can.
             neg.state, neg.turn_side = "needs_person", None
-        elif kept and all(c.state == "agreed" for c in kept):
+        elif not stopped and kept and all(c.state == "agreed" for c in kept):
             neg.state, neg.turn_side = "ready_to_sign", None
+        elif next_turns >= nq.SIDE_TURN_LIMIT:
+            # The side whose turn it would be has used its 12; nothing else can move.
+            neg.state, neg.turn_side = "needs_person", None
         else:
-            neg.state, neg.turn_side = "running", _other(side)
+            neg.state, neg.turn_side = "running", next_side
         neg.updated_at = now
         # A change to any clause clears the signatures in this same transaction (GRPH-3673).
         from app.services import contract_signing
 
         contract_signing.clear(db, neg, "a clause changed")
+        # A turn stored by a still-running agent settles the failed-turn question it left open.
+        nq.close_agent_failed(db, neg.id, reason="the turn was taken", side=side,
+                              round=neg.rounds - 1, defer=defer)
         db.commit()
         return neg
     except Exception:
@@ -290,7 +350,8 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         raise
 
 
-def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed") -> bool:
+def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed",
+                  defer=None) -> bool:
     """Stop the link's open negotiation, keeping its rows. Commits with the caller."""
     neg = open_negotiation(db, link_id)
     if neg is None:
@@ -298,4 +359,280 @@ def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed") ->
     neg.state, neg.turn_side = "stopped", None
     neg.stopped_at = neg.updated_at = _now()
     neg.stop_reason = reason
+    from app.services import negotiation_questions as nq
+
+    nq.close_agent_failed(db, neg.id, reason="the negotiation stopped", defer=defer)
     return True
+
+
+# ── The negotiation key (GRPH-3670) ────────────────────────────────────────────────────
+
+#: How long a negotiation key lasts if its turn is not taken.
+KEY_MINUTES = 20
+
+
+def side_project(link: ProjectLink, side: str) -> str:
+    """The project a side speaks for: `from` is the link's from project."""
+    _check_side(side)
+    return link.from_project_id if side == "from" else link.to_project_id
+
+
+def mint_key(db: Session, *, negotiation_id: str, side: str, user_id: str,
+             commit: bool = True) -> tuple[ApiKey, str]:
+    """Mint the key one side's agent takes its turn with. Returns `(row, plaintext)`.
+
+    Bound to this negotiation, this side and the round it is in. It reads as an ordinary
+    read key of the side's own project (and across the link only what the link's action list
+    allows), and its only write is `take_turn`. It carries no `gate` scope and no fleet role.
+    Refused unless it is that side's turn on an open negotiation.
+    """
+    from datetime import timedelta
+
+    from app.security.apikey import generate_api_key
+
+    _check_side(side)
+    neg = db.get(ContractNegotiation, negotiation_id)
+    if neg is None:
+        raise NotFound(f"no negotiation {negotiation_id}")
+    if neg.state not in TURN_STATES or neg.turn_side != side:
+        raise Validation(f"it is not the {side} side's turn")
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None or link.removed_at is not None:
+        raise NotFound(f"no live link {neg.link_id}")
+    row, plaintext = generate_api_key(
+        db, user_id, f"negotiation {neg.id} {side}", ["read", "write"],
+        side_project(link, side), None, origin="negotiation", roles=[], commit=False)
+    row.expires_at = _now() + timedelta(minutes=KEY_MINUTES)
+    row.negotiation_id, row.negotiation_side = neg.id, side
+    row.negotiation_round = neg.rounds
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row, plaintext
+
+
+def _not_running(db: Session, neg: ContractNegotiation) -> dict | None:
+    """Why no agent is running on the negotiation, in words (GRPH-3675); None when one is."""
+    from app.services import negotiation_starts
+
+    why = negotiation_starts.why_not_running(db, neg)
+    return None if why is None else {"reason": why["reason"], "text": why["text"],
+                                     "resume_at": why["resume_at"]}
+
+
+def view(db: Session, *, negotiation_id: str, side: str) -> dict:
+    """What a side reads before its turn: the clauses with their turns, which wait for
+    `side`, the shared work, the action list for `side`, and the contract it started from."""
+    from app.models import Item, Link
+    from app.security import authz
+    from app.services import project_links
+
+    _check_side(side)
+    neg = db.get(ContractNegotiation, negotiation_id)
+    if neg is None:
+        raise NotFound(f"no negotiation {negotiation_id}")
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None:
+        raise NotFound(f"no link {neg.link_id}")
+    all_turns = turns(db, neg.id)
+    by_clause: dict[int, list[dict]] = {}
+    for t in all_turns:
+        by_clause.setdefault(t.clause_id, []).append({
+            "round": t.round, "side": t.side, "verb": t.verb, "text": t.text,
+            "reason": t.reason,
+            **({"from_a_person": True, "by": t.agent_id} if t.side == "person" else {})})
+    rows = clauses(db, neg.id)
+    mine, theirs = side_project(link, side), side_project(link, _other(side))
+    # The other project's ticket text is only read when the link's action list allows it,
+    # the same check get_item_details goes through; otherwise the id alone is given.
+    via = authz.link_side(db, mine, theirs)
+    may_read = via is not None and "read_tickets" in authz.side_actions(*via)
+    ours = {i for i in db.scalars(select(Item.id).where(Item.project_id == mine))}
+    others = {i: (t, s) for i, t, s in db.execute(
+        select(Item.id, Item.title, Item.status).where(Item.project_id == theirs))}
+    shared = []
+    for lk in db.scalars(select(Link).where(Link.project_id.in_([mine, theirs]))):
+        for near, far in ((lk.a, lk.b), (lk.b, lk.a)):
+            if near in ours and far in others:
+                entry = {"item": near, "other_item": far, "type": lk.type}
+                if may_read:
+                    entry["other_title"], entry["other_status"] = others[far]
+                shared.append(entry)
+    actions = link.forward_actions if side == "from" else link.back_actions
+    base = project_links.load_contract(db, link, missing="soft")
+    return {
+        "id": neg.id, "link_id": link.id, "side": side, "state": neg.state,
+        "turn_side": neg.turn_side, "your_turn": neg.turn_side == side,
+        "rounds": neg.rounds,
+        "your_project": mine, "other_project": theirs,
+        "clauses": [{
+            "id": c.id, "position": c.position, "text": c.text, "state": c.state,
+            "written_by_side": c.written_by_side, "accepted_by": list(c.accepted_by or []),
+            "waiting_for_you": waiting_for(c, side),
+            "turns": by_clause.get(c.id, [])} for c in rows],
+        "waiting_for_you": [c.id for c in rows if waiting_for(c, side)],
+        "shared_work": shared,
+        "link_actions": list(actions or []),
+        "starting_contract": (None if base is None else {
+            "id": base.id, "version": base.version,
+            "body": project_links._documents().body_text(base)}),
+        "base_contract_version": neg.base_contract_version,
+        "not_running": _not_running(db, neg),
+        # What a person said on a clause, as an instruction to both sides (GRPH-3672).
+        "from_a_person": [{"clause_id": t.clause_id, "verb": t.verb, "text": t.text,
+                           "by": t.agent_id} for t in all_turns if t.side == "person"],
+    }
+
+
+_NO_AGENT = ("no_model", "no_machine", "out_of_quota", "signed_out")
+
+
+def _page_state(link: ProjectLink, neg: ContractNegotiation | None, contract,
+                why: dict | None) -> str:
+    if link.removed_at is not None:
+        return "removed"
+    if link.consent == "declined":
+        return "declined"
+    if link.consent == "requested":
+        return "waiting_for_owner"
+    if neg is None or neg.state == "stopped":
+        return "in_force" if contract is not None else "linked_no_contract"
+    if neg.state == "signed":
+        return "in_force"
+    if neg.state == "waiting_for_work":
+        return "nothing_to_agree"
+    if neg.state == "needs_person":
+        return "needs_person"
+    if neg.state == "ready_to_sign":
+        return "ready_to_sign"
+    if why is not None and why["reason"] in _NO_AGENT:
+        return why["reason"]
+    return "negotiating"
+
+
+_NOW_LINE = {
+    "waiting_for_owner": "Waiting for the other project's owner to answer the request",
+    "nothing_to_agree": "Nothing to agree yet: the projects share no work",
+    "negotiating": "The two agents are agreeing the contract",
+    "needs_person": "The agents could not agree; a question is waiting in Triage",
+    "ready_to_sign": "The agents agree. The contract is ready to sign",
+    "in_force": "The contract is in force",
+    "linked_no_contract": "Linked, with no contract to agree",
+    "removed": "This link was removed",
+    "declined": "The request was declined",
+}
+
+
+def link_page(db: Session, link: ProjectLink) -> dict:
+    """Everything the link's page shows (GRPH-3678): both ends, the steps, the two agents,
+    the clauses with their turns, the signatures, why nothing is running and the contract in
+    force. Text comes only from the link and its negotiation, never the projects' tickets."""
+    from app.models import NegotiationStart, Project, User
+    from app.services import contract_signing, negotiation_starts, project_links
+
+    def end(pid: str) -> dict:
+        p = db.get(Project, pid)
+        return {"id": pid, "name": p.name if p else pid, "tag": p.tag if p else "",
+                "accent": p.accent if p else "#c6f24e"}
+
+    neg = db.scalar(select(ContractNegotiation).where(
+        ContractNegotiation.link_id == link.id).order_by(
+        ContractNegotiation.created_at.desc(), ContractNegotiation.id.desc()).limit(1))
+    contract = project_links.load_contract(db, link, missing="soft")
+    why = _not_running(db, neg) if neg is not None and neg.state not in (
+        "signed", "stopped") else None
+    state = _page_state(link, neg, contract, why)
+    body = project_links.as_dict(link)
+
+    clause_rows: list[dict] = []
+    agents: list[dict] = []
+    signatures: list[dict] = []
+    if neg is not None:
+        by_clause: dict[int, list[dict]] = {}
+        for t in turns(db, neg.id):
+            by_clause.setdefault(t.clause_id, []).append({
+                "id": t.id, "round": t.round, "side": t.side, "verb": t.verb,
+                "text": t.text, "reason": t.reason,
+                "at": t.created_at.isoformat() if t.created_at else None})
+        from app.services import negotiation_questions as nq
+
+        def needed(c) -> str | None:
+            if c.state != "needs_person":
+                return None
+            q = nq.question_for(db, neg, c.id)
+            info = (q.decision or {}).get("negotiation") if q is not None else None
+            return info.get("action") if isinstance(info, dict) else None
+
+        clause_rows = [{
+            "id": c.id, "position": c.position, "text": c.text, "state": c.state,
+            "accepted_by": list(c.accepted_by or []), "turns": by_clause.get(c.id, []),
+            "needed_action": needed(c)}
+            for c in clauses(db, neg.id) if c.state != "dropped"]
+        read = contract_signing.read(db, neg.id)
+        names = {u.id: u.name for u in db.scalars(select(User).where(
+            User.id.in_([s["user_id"] for s in read["signatures"]] or [""])))}
+        signatures = [{"project_id": s["project_id"], "signed_at": s["signed_at"],
+                       "by": names.get(s["user_id"], "an owner")} for s in read["signatures"]]
+        open_start = (negotiation_starts.open_start(db, neg)
+                      if neg.state == "running" else None)
+        for side in ("from", "to"):
+            mine = open_start if open_start is not None and open_start.side == side else None
+            model = (mine.model if mine is not None else "")
+            if not model:
+                last = db.scalars(select(NegotiationStart).where(
+                    NegotiationStart.negotiation_id == neg.id,
+                    NegotiationStart.side == side).order_by(
+                    NegotiationStart.started_at.desc()).limit(1)).first()
+                model = last.model if last is not None else ""
+            if mine is not None:
+                other = end(side_project(link, _other(side)))["tag"]
+                doing = ("Writing" if side_turn_count(db, neg.id, side) else
+                         f"Reading {other}'s tickets")
+            elif neg.state == "running" and neg.turn_side == side:
+                doing = "Waiting for its turn to start"
+            else:
+                doing = "Waiting for its turn"
+            agents.append({"side": side, "project_id": side_project(link, side),
+                           "model": model, "machine": mine.machine if mine else "",
+                           "doing": doing,
+                           "its_turn": neg.state == "running" and neg.turn_side == side})
+    else:
+        for side in ("from", "to"):
+            agents.append({"side": side, "project_id": side_project(link, side), "model": "",
+                           "machine": "", "doing": "Waiting for its turn", "its_turn": False})
+
+    has_contract = state not in ("waiting_for_owner", "linked_no_contract", "removed", "declined")
+    order = ["linked", "agree", "sign", "in_force"]
+    current = {"needs_person": "agree", "negotiating": "agree", "nothing_to_agree": "agree",
+               "no_model": "agree", "no_machine": "agree", "out_of_quota": "agree",
+               "signed_out": "agree", "ready_to_sign": "sign",
+               "in_force": "in_force"}.get(state, "linked")
+    labels = {"linked": "Linked", "agree": "Agents agree", "sign": "You sign",
+              "in_force": "In force"}
+    steps = [{"key": k, "label": labels[k],
+              "done": order.index(k) < order.index(current) or (k == "in_force" and
+                                                                current == "in_force"),
+              "current": k == current} for k in (order if has_contract else order[:1])]
+    agreed = sum(1 for c in clause_rows if c["state"] == "agreed")
+    return {
+        "link": body, "state": state,
+        "now": (why["text"] if why is not None and state in _NO_AGENT else _NOW_LINE[state]),
+        "from_project": end(link.from_project_id), "to_project": end(link.to_project_id),
+        "steps": steps,
+        "asked": {"forward_actions": body["forward_actions"], "back_actions": body["back_actions"],
+                  "agree_contract": body["agree_contract"]},
+        "negotiation": None if neg is None else {
+            "id": neg.id, "state": neg.state, "turn_side": neg.turn_side, "rounds": neg.rounds,
+            "send_back_note": neg.send_back_note},
+        "agents": agents,
+        "clauses": clause_rows,
+        "clauses_agreed": agreed,
+        "signatures": signatures,
+        "not_running": why,
+        "contract": None if contract is None else {
+            "id": contract.id, "version": contract.version,
+            "signed": project_links._is_signed(contract, link)},
+        "setup_machine": state in ("no_model", "no_machine"),
+    }

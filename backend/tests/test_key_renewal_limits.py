@@ -13,7 +13,7 @@ CARRIED = {
     "project_id", "scopes", "roles", "tool_tiers", "fleet_wave", "origin", "posture",
     "prd_id", "review_seat_id", "review_item_id", "arbiter_seat_id",
     "arbiter_question_id", "spec_review_seat_id", "spec_review_slug", "base_url", "expires_at", "name", "minted_by_key_id",
-    "build_only",
+    "build_only", "negotiation_id", "negotiation_side", "negotiation_round",
 }
 # Columns that are per-key identity or lifecycle state, so are set fresh on the successor.
 FRESH = {

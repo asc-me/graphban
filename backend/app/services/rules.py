@@ -384,6 +384,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "refused; an action an adopted link rule holds off cannot be turned on (GRPH-3666).",
          "enforced", _src("app/routers/projects.py", "put_link_actions"), "code",
          risk="standard"),
+    Rule("project_links.clause_answer_owner_only", "plan",
+         "Only a signed-in owner of one of the two projects answers a contract clause",
+         "The question on a clause the agents stopped on is answered by a signed-in owner of "
+         "either linked project. Keys, agents and everyone else are refused, and turning an "
+         "action on inside the answer follows the same rule as the actions list (GRPH-3672).",
+         "enforced", _src("app/routers/projects.py", "answer_link_clause"), "code",
+         risk="standard"),
     Rule("project_links.actions_link_gone", "plan",
          "A gone link's action list cannot be changed",
          "Saving actions on a removed project link is refused with 409, naming that the "
@@ -508,6 +515,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3467).",
          "enforced", _src("app/security/authz.py", "_spec_review_refused"), "code",
          risk="standard"),
+    Rule("keys.negotiation_limited", "build",
+         "A negotiation key takes only its own side's turn",
+         "A key minted for one contract negotiation and one side reads like a normal read key "
+         "of its own project (and in the other project only what the link's action list "
+         "allows), reads its negotiation with get_negotiation and takes that side's turn with "
+         "take_turn. Every other write, and any tool added later, is refused by name; it never "
+         "carries `gate` or a fleet role, reaches only /api/mcp, and ends when its turn is "
+         "stored, the negotiation stops, or after 20 minutes. Text from the other project is "
+         "returned as material (GRPH-3670).",
+         "enforced", _src("app/security/authz.py", "_negotiation_refused"), "code",
+         risk="standard"),
     Rule("spec_review.tier", "build", "A spec review never runs on the cheap tier",
          "record_spec_review refuses an agent that declared no tier or a tier other than "
          "frontier or the hardest-task tier (GRPH-3467).",
@@ -523,6 +541,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "sharing a key, or a vendor and model, with that builder is stored as not independent "
          "(GRPH-3467).",
          "enforced", _src("app/services/spec_reviews.py", "_reviewer_standing"), "code",
+         risk="standard"),
+    Rule("spec_review.final_check_needs_write", "build",
+         "Recording a final check needs project write",
+         "POST /api/prds/{id}/final-check is refused to a key that can read the PRD's project "
+         "but not write it (GRPH-3475). A key that cannot read the project is told the PRD "
+         "does not exist.",
+         "enforced", _src("app/routers/prds.py", "prd_record_final_check"), "code",
          risk="standard"),
     Rule("spec_review.seat_only", "build", "Only a spec-review seat records a spec review",
          "record_spec_review is refused to a key with no spec_review_seat_id, and to a call "
@@ -556,6 +581,26 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "left behind and no try is used. A start made through POST /api/fleet/keys counts but "
          "is never refused by it (GRPH-3427).",
          "enforced", _src("app/services/arbiter_starts.py", "start_one"), "code",
+         risk="standard"),
+    Rule("negotiation.not_this_turn", "build",
+         "An agent starts only on the turn that is open",
+         "POST /api/arbiter/turns/starts names the negotiation, side and round from the turns list; a turn that was stored, passed on or whose link was removed is refused. A 409 that leaves no seat, key or start behind and uses no try (GRPH-3675).",
+         "enforced", _src("app/services/negotiation_starts.py", "start_one"), "code",
+         risk="standard"),
+    Rule("negotiation.one_start_per_turn", "build",
+         "One agent runs on a negotiation turn at a time",
+         "A turn with a start that has no ending refuses another start; a start with no ending after 20 minutes is given up as one failure. A 409 that leaves no seat, key or start behind and uses no try (GRPH-3675).",
+         "enforced", _src("app/services/negotiation_starts.py", "start_one"), "code",
+         risk="standard"),
+    Rule("negotiation.needs_person", "build",
+         "No third agent after two failures on a turn",
+         "After two failures on one turn a person is asked once (Try again) and no agent is started until they answer. A 409 that leaves no seat, key or start behind and uses no try (GRPH-3675).",
+         "enforced", _src("app/services/negotiation_starts.py", "start_one"), "code",
+         risk="standard"),
+    Rule("negotiation.behind_arbiter", "build",
+         "A negotiation agent waits for the arbiter's questions",
+         "A start is refused while any arbiter question is waiting and could start. A 409 that leaves no seat, key or start behind and uses no try (GRPH-3675).",
+         "enforced", _src("app/services/negotiation_starts.py", "start_one"), "code",
          risk="standard"),
     Rule("arbiter.model_not_chosen", "build",
          "No arbiter starts until the server has a model chosen",

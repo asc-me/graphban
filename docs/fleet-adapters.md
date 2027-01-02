@@ -124,7 +124,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc29` | **exactly `0.18.78rc29`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc30` | **exactly `0.18.78rc30`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1304,6 +1304,7 @@ what its skill calls (`watcher.tool_grant`, the one helper all three use):
 | answer (`answer_grant`) | `register_agent`, `get_context`, `search_items`, `get_item_details`, `get_prd`, `search_memory`, `related_work`, `answer_wait`, `link_items`, `add_memory`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-answer)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
 | unstick (`unstick_grant`) | `register_agent`, `get_context`, `fleet_status`, `get_item_details`, `search_items`, `related_work`, `get_prd`, `search_memory`, `collision_clusters`, `release_item`, `bounce`, `create_item`, `link_items`, `update_item`, `heartbeat`, `report_entitlement_event` | `Read` of its seat file, `Skill(graphban-unstick)`, `Skill(graphban-red-ci)`, and six shell prefixes: `gban fleet service status`, `gh run view`, `gh run list`, `gh run rerun`, `gh pr view`, `gh pr checks` | `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
 | arbiter (`arbiter_grant`) | the ten its key may call (`ARBITER_GRAPHBAN_TOOLS`) | `Read` of its seat file, `Skill(graphban-arbiter)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
+| negotiation agent (`negotiator_grant`, GRPH-3676) | the eight its key may call (`NEGOTIATOR_GRAPHBAN_TOOLS`, `get_negotiation` and `take_turn` among them) | `Read` of its seat file, `Skill(graphban-negotiate)` | `Bash`, `Write`, `Edit`, `NotebookEdit`, `WebFetch`, `WebSearch` |
 
 The grant names the MCP server `graphban` (`mcp__graphban__<tool>`), which is the name the
 host's Claude configuration must use for it. The seat file is granted by its absolute path

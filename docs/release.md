@@ -558,3 +558,30 @@ boilerplate body.
 
 Compose deploy without a named cut remains [deploy.md](deploy.md)
 (`scripts/deploy.sh`). This document is the cut that Updates can see.
+
+## The release story file
+
+A release's story is one JSON file, `release-story.json` (`backend/app/services/release_story.py`,
+GRPH-P177). It holds `format_version` (1), the release `version`, `totals` and one card per ticket in
+the release. A card has a ticket, a group (New, Better, Fixed, Under the hood), a title, what changed,
+how it helps, the PRD, the model, send-backs, a picture, an optional `try_it` and its `sources`, plus
+`large` and `order`.
+
+- Model, send-backs, PRD and totals come from Graphban's records; a draft's values are dropped.
+- "How it helps" is optional, but where present it needs a `how_it_helps` source (a ticket in the
+  release, its evidence, or its PRD section), in any group.
+- `order` is one sequence for the file and may not repeat. The page shows large cards, then smaller
+  ones, then under the hood; `order` sets the order inside each. Under the hood is never large.
+- A picture is `{template, values}` with a template of `before_after_bars`, `before_after_screens`,
+  `steps`, `allowed_refused`, `list_with_states` or `page_outline`. A card may have none; one under
+  the hood has none.
+- Every ticket has exactly one card. An unknown format version, template, ticket, or a missing or
+  repeated ticket is refused with the reason.
+
+### Reading a story
+
+The server reads a story more kindly than it makes one (`read_story`). A card with a picture
+template the server does not know is shown without the picture; the rest of the page is shown and the
+release can still be installed. A file with an unknown format version, or one that fails validation
+for any other reason, is no story: the page shows today's grouped notes. Making a story still refuses
+an unknown template.

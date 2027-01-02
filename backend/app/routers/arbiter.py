@@ -6,7 +6,7 @@ Four calls: the ordered list (`/wanted`), the start, the try and the report (GRP
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -118,6 +118,64 @@ def record_try(body: TryIn, key: ApiKey = Depends(_watcher), db: Session = Depen
                                       reset_at=body.reset_at)
     except rulings_svc.ArbiterTryRefused as e:
         raise HTTPException(422, str(e)) from e
+
+
+class TurnStartIn(BaseModel):
+    negotiation: str = Field(min_length=1, max_length=200)
+    side: str = Field(pattern="^(from|to)$")
+    #: The turn from `GET /api/arbiter/turns` (`round`); a start on any other turn is refused.
+    round: int = Field(ge=0)
+    machine: str = Field(default="", max_length=200)
+    model: str = Field(default="", max_length=200)
+    harness: str = Field(default="", max_length=200)
+
+
+class TurnTryIn(BaseModel):
+    start_id: str = Field(min_length=1, max_length=200)
+    ended: str = Field(max_length=40)
+    detail: str = Field(default="", max_length=2000)
+    reset_at: str = Field(default="", max_length=64)
+
+
+@router.get("/turns")
+def list_turns(background: BackgroundTasks, key: ApiKey = Depends(_watcher),
+               db: Session = Depends(get_db)):
+    """Contract negotiations that are running with no agent on the current turn, oldest first,
+    and the model chosen for the arbiter (GRPH-3675). Projects where the arbiter is off are
+    included. Each row says whether one can start now and, if not, why."""
+    from app.services import arbiter_config, negotiation_starts
+
+    cfg = arbiter_config.read(db)
+    return {"max_running": cfg["max_running"], "model": cfg["model"],
+            "turns": negotiation_starts.waiting_turns(db, defer=background.add_task)}
+
+
+@router.post("/turns/starts", status_code=201)
+def start_turn(body: TurnStartIn, background: BackgroundTasks,
+               key: ApiKey = Depends(_watcher),
+               db: Session = Depends(get_db)):
+    """Start an agent on one turn: records the start and makes the seat and the side's
+    negotiation key in one transaction. 409, nothing left behind and no try used, when the
+    shared limit is reached, an arbiter question is waiting, the machine is paused, the model
+    is not chosen or below frontier, or the turn is no longer open."""
+    from app.services import negotiation_starts
+
+    return negotiation_starts.start_one(
+        db, user_id=key.user_id, negotiation_id=body.negotiation, side=body.side,
+        round=body.round, machine=body.machine, model=body.model, harness=body.harness,
+        defer=background.add_task)
+
+
+@router.post("/turns/tries", status_code=201)
+def end_turn(body: TurnTryIn, background: BackgroundTasks,
+             key: ApiKey = Depends(_watcher), db: Session = Depends(get_db)):
+    """How an agent ended: `exited`, `timed_out`, `failed_to_start` (one failure each),
+    `out_of_quota` or `signed_out` (the machine pauses, no try)."""
+    from app.services import negotiation_starts
+
+    return negotiation_starts.record_end(
+        db, start_id=body.start_id, ended=body.ended, detail=body.detail,
+        reset_at=body.reset_at, defer=background.add_task)
 
 
 @router.put("/watcher")

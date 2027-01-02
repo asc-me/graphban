@@ -85,6 +85,19 @@ change is one `change_link_actions` event on both projects' activity.
 
 A link is asked for with an action list for each direction and a choice to agree a contract (defaults: all eight, yes). A link is live once an owner of each project has agreed (GRPH-3740). Asking counts as agreeing for each project the signed-in asker owns, so a person who owns both projects gets a live link; anyone else gets a request that waits on an owner of each project they do not own, and the asker may change or withdraw it until it is answered. Widening a list after an owner of a project the asker does not own has agreed asks that owner again. An API key or an agent never agrees for anyone. The request shows in Triage and on the Linked projects panel of each project that has yet to answer, and not of one that has; either owner's decline ends it, and asking again (even after a removal) starts the agreement over. A link that was live before this change stays live and is not asked about again. Either owner may turn actions off when accepting (what each turns off is kept), never on one that was not asked for, and the asker's Activity names what was turned off. `GET /api/projects/{id}/links` shows A→B and B→A as one link, and removing it removes both rows.
 
+### The link setup page (GRPH-3677)
+
+`links/new` (opened by "Link a project" on Linked projects) is the one screen for asking: pick a
+project (radio rows: "You own it", "Its owner will be asked", or why it cannot be picked), set the
+eight actions each way, choose whether two agents agree a contract, and press "Link projects"
+(the person owns both) or "Ask <project>'s owner". It posts `POST /api/projects/{id}/links` with
+`forward_actions`, `back_actions` and `agree_contract`. `LinkActionsList` is the table (grouped Read,
+Open, Change; one switch per action per direction; turning one off turns off and disables what needs
+it; an action held off by a rule is disabled and names it). Triage renders the same list for a
+link request with the actions not asked for off and disabled; Accept sends what is left on as
+`forward_actions` and `back_actions`. After linking it returns to Linked projects until a page for
+the link exists. The page is checked at 1280 and 390 px by `web/e2e/link-setup.play.ts`.
+
 ## Contract negotiation (GRPH-3668)
 
 A project link can carry one open contract negotiation: clauses and turns stored in
@@ -110,3 +123,32 @@ added, removed and reworded since. The last signature stores the next contract v
 through `project_links.put_contract`, so builders get it with their tickets; until then the
 earlier version stays in force. A contract from before signing stays in force, `signed: false`.
 Each owner has a Triage row (`contract_signature`) until they sign or the contract changes.
+
+### When the agents stop on a clause (GRPH-3671)
+
+A clause becomes `needs_person` when it has had three rounds without agreement (six stored
+turns that are not acceptances), when the negotiation reaches 20 clauses or one side its 12th
+turn (the turn that crosses the limit stops the first open clause; a 21st clause and a 13th
+turn from that side are refused), when a side refuses it,
+when a refusal carries `needs_action` (a link action that is off in a direction), or when it
+carries `contradicts_prd` `{prd_id, section}` (an approved PRD of that side's project with that
+section). `services/negotiation_questions.py:ask` files one `wait:decision` item in the linking
+project: the clause, each side's text and why, two options (one per side's text), and, for an
+action, the action and who can turn it on. The linked project's Triage lists the same item as a
+`negotiation_question` row, so there is one question. Other clauses carry on; the negotiation is
+`needs_person` only when no other clause can move. No time limit: an unanswered question agrees
+nothing and the contract in force stays. Answering it is GRPH-3672.
+
+## The link's page
+
+`links/:linkId` (GRPH-3678), reached from Linked projects ("Open") shows the link from
+`GET /api/project-links/{id}`: the four steps (only Linked when there is no contract), the two
+agents (the one whose turn it is blinks with three moving dots), the clauses with a count and their
+turns (a new turn slides in and its text is written out), and why nothing is running, with a
+"Set up a machine" link to Arbiter settings when no machine is set up. It polls every 3 seconds
+while agents work and every 30 otherwise. Motion is CSS only; with reduced motion on nothing moves.
+Answering, signing and changing the list are on the same page (GRPH-3679). Signing sends the
+hash of the text on screen; a refused sign shows the new text and what changed. The in-force
+line names the version that stays until both owners sign the next one. "Ask for a change" and
+"Start a contract" wait until `PUT /contract` starts a negotiation instead of writing a version
+(GRPH-3674).

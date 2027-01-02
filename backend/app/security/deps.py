@@ -111,6 +111,16 @@ def get_agent_key(
                       f"call {_route_path(request) or 'this route'}",
                       rule_id=ARBITER_KEY_RULE,
                       hint="this key reaches only " + ", ".join(sorted(ARBITER_KEY_ROUTES)))
+    if key.negotiation_id and _route_path(request) not in NEGOTIATION_KEY_ROUTES:
+        # GRPH-3670. A negotiation key reaches the MCP endpoint only; there every tool it may
+        # call is narrowed (`authz.require_negotiation_key_call`).
+        from app.errors import Refused
+        from app.security.authz import NEGOTIATION_KEY_RULE
+
+        raise Refused(403, f"api key {key.name!r} can only take its own side's turn; it "
+                      f"cannot call {_route_path(request) or 'this route'}",
+                      rule_id=NEGOTIATION_KEY_RULE,
+                      hint="this key reaches only " + ", ".join(sorted(NEGOTIATION_KEY_ROUTES)))
     if key.arbiter_watcher and not watcher_route_allowed(_route_path(request)):
         from app.security.authz import refuse_arbiter_watcher
 
@@ -123,11 +133,17 @@ def get_agent_key(
 #: added later is refused until it is named here. `main.fence_arbiter_watcher_key` applies the
 #: same list to every request, so a route that never reads a key still refuses one.
 ARBITER_WATCHER_KEY_ROUTES = frozenset({
-    "/api/arbiter/wanted", "/api/arbiter/starts", "/api/arbiter/tries", "/api/arbiter/watcher"})
+    "/api/arbiter/wanted", "/api/arbiter/starts", "/api/arbiter/tries", "/api/arbiter/watcher",
+    # GRPH-3675: the same watcher also starts agents on contract negotiation turns.
+    "/api/arbiter/turns", "/api/arbiter/turns/starts", "/api/arbiter/turns/tries"})
 
 
 def watcher_route_allowed(path: str) -> bool:
     return path in ARBITER_WATCHER_KEY_ROUTES
+
+
+#: The only route a negotiation key reaches (GRPH-3670).
+NEGOTIATION_KEY_ROUTES = frozenset({"/api/mcp"})
 
 
 #: The only route an arbiter key reaches (GRPH-3109).

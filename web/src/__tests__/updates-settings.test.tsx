@@ -76,6 +76,7 @@ vi.mock("@/lib/api", () => ({
     projects: projectsSpy,
     config: configSpy,
     updateCheck: updateCheckSpy,
+    releaseStory: vi.fn(async () => ({ state: "none", tag: "2026.09.1" })),
     setUpdateChannel: vi.fn(async (channel: string) => ({ channel })),
     updateApply: updateApplySpy,
     health: healthSpy,
@@ -474,6 +475,26 @@ describe("Updates Settings page", () => {
     expect(await screen.findByText("This release")).toBeInTheDocument();
     expect(screen.getByText(/on this box/i)).toBeInTheDocument();
     expect(screen.queryByText("Latest release")).not.toBeInTheDocument();
+  });
+
+  it("opens a release as its own page from Updates", async () => {
+    updateCheckSpy.mockResolvedValue(
+      payload({
+        notes: {
+          running: { tag: "2026.09.1", state: "present", body: "On this box.\n" },
+          latest: null,
+        },
+      }),
+    );
+    renderPage();
+    const link = await screen.findByRole("link", { name: /open 2026.09.1 as a page/i });
+    expect(link).toHaveAttribute("href", settingsPath("deployment/updates/2026.09.1"));
+  });
+
+  it("the nested updates path is the release page, not the Updates panel", async () => {
+    renderPage(settingsPath("deployment/updates/2026.09.1"));
+    expect(await screen.findByTestId("release-page")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /check for updates/i })).not.toBeInTheDocument();
   });
 
   it("available shows this release and latest notes", async () => {

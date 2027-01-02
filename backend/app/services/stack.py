@@ -1835,6 +1835,14 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
     if db.get(Project, project_id) is None:
         raise TopologyRefused([{"path": "project_id", "reason": "unknown project"}])
 
+    # GRPH-3732: the range each new part and connection first appeared in, added to this
+    # transaction and committed with the map (`spec_causes.record_first_seen`).
+    from app.services import spec_causes
+
+    payload_at = datetime.now(timezone.utc)
+    spec_causes.record_first_seen(db, project_id, db.get(AppTopology, project_id), norm,
+                                  at=payload_at)
+
     # One UPDATE. `previous_mapped_sha = mapped_sha` is the old sha, evaluated
     # from the row being replaced, so two valid posts cannot blank it and the
     # last committed post is the record. No SELECT ... FOR UPDATE: an untested
@@ -1844,7 +1852,7 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
         "producer_id": norm["producer_id"],
         "producer_version": norm["producer_version"],
         "mapped_sha": norm["mapped_sha"],
-        "mapped_at": datetime.now(timezone.utc),
+        "mapped_at": payload_at,
         "posted_by": posted_by or "",
         "components": list(norm["components"]),
         "infrastructure": list(norm["infrastructure"]),
@@ -1876,6 +1884,8 @@ def replace_app_topology(db: Session, project_id: str, body: dict, *, posted_by:
         db.commit()
     except IntegrityError:
         db.rollback()
+        spec_causes.record_first_seen(db, project_id, db.get(AppTopology, project_id), norm,
+                                      at=payload_at)
         db.execute(
             update(AppTopology).where(AppTopology.project_id == project_id).values(**payload)
         )

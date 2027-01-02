@@ -225,6 +225,8 @@ function answer(path: string): unknown {
   if (path.startsWith("/api/assistant/providers")) return { providers: PROVIDERS };
   // The panel's own Activity list (GRPH-1199) reads an EventPage, not a bare array.
   if (path.startsWith("/api/events")) return { results: [], total: 0, limit: 50, offset: 0, has_more: false };
+  // GRPH-3731: AttemptInstructions reads `attempts`. The default `[]` is not that shape.
+  if (/^\/api\/items\/[^/]+\/instructions$/.test(path)) return { item: "CP-19", attempts: [] };
   return [];
 }
 

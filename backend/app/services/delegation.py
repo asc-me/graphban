@@ -728,6 +728,9 @@ def _attempt(row: Delegation) -> dict:
         "state": state(row),
         "failure_class": row.failure_class,
         "bounce_reason": row.bounce_reason or "",
+        # GRPH-3731: whether the text this attempt's child was sent is kept. The text itself
+        # is read through `agent_instructions.for_delegation`.
+        "instructions_recorded": bool(row.instructions_hash),
     }
 
 
@@ -2088,6 +2091,17 @@ def delegate(db: Session, *, agent: Agent, item: Item, lane: str, tier: str,
             bound_only=bound_only,
             # GRPH-2495. The seed's seat, or the batch that seat already belongs to.
             batch_of=(batch_seat.batch_of or batch_seat.id) if batch_seat else None)
+    # GRPH-3731: keep the brief `_text` built for this handover. Rebuilding it later
+    # (after evidence, the attempt's own state, PR notes) is a different text.
+    try:
+        from app.services import agent_instructions as instr_svc
+
+        user_id = getattr(api_key, "user_id", None)
+        instr_svc.remember_brief(row, brief(db, item, user_id=user_id).get("text"))
+        db.commit()
+    except Exception:  # noqa: BLE001 — a brief that cannot be kept must not refuse the delegate
+        db.rollback()
+        db.refresh(row)
     return row, withdrew, code
 
 

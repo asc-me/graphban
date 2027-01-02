@@ -820,6 +820,12 @@ class Item(Base):
     title: Mapped[str] = mapped_column(String)
     description: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String, default="backlog")
+    #: Whether the target repository has this ticket (GRPH-3565, P170). A second fact on
+    #: the ticket, never its status: `not_sent`, `proposed`, `changes_requested`,
+    #: `accepted` or `declined` (services/contributions.CONTRIBUTION_STATES). Merging here
+    #: leaves a ticket `done` and `not_sent` until a contribution is sent.
+    contribution_state: Mapped[str] = mapped_column(
+        String, default="not_sent", server_default="not_sent", nullable=False)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     touchpoints: Mapped[list] = mapped_column(JSON, default=list)  # files/globs/modules the item affects
     #: The one area of the project this item belongs to (GRPH-3486), by name. Suggested from the
@@ -2558,6 +2564,14 @@ class ApiKey(Base):
     #: (`authz.require_spec_review_key_call`). Dies with its seat (`verify_api_key`).
     spec_review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     spec_review_slug: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: A NEGOTIATION key (GRPH-3670, P174): bound to one contract negotiation, one side of it
+    #: and the round it was minted in. It takes that side's turn and nothing else, and
+    #: authenticates no one once the turn is stored, the negotiation stops, or it expires
+    #: (`authz.require_negotiation_key_call`, `apikey.negotiation_key_alive`). Frozen ids, not
+    #: ForeignKeys, for the reason `prd_id` gives.
+    negotiation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    negotiation_side: Mapped[str | None] = mapped_column(String, nullable=True)
+    negotiation_round: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: The WATCHER key (GRPH-3426, P163 "Keys"): the whole-server arbiter watcher's key. It
     #: belongs to no project (`project_id` NULL does NOT mean "every project" for it), never
     #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
@@ -2875,6 +2889,50 @@ class SpecFinding(Base):
     accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecChangeVerdict(Base):
+    """Verdicts on the rules a change affects (GRPH-3475, P165).
+
+    Stored so the final check can reuse an earlier match. Each verdict carries the hashes of
+    the cited code, its test and the locked dependencies at the commit that was checked.
+    A later check reuses a match only when those hashes are unchanged."""
+
+    __tablename__ = "spec_change_verdicts"
+    __table_args__ = (Index("ix_spec_change_verdicts_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String, default="", server_default="")
+    commit: Mapped[str] = mapped_column(String)
+    verdicts: Mapped[list] = mapped_column(JSON)
+    recorded_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecFinalCheck(Base):
+    """The final check of one PRD against one approved spec version (GRPH-3475, P165).
+
+    One row per PRD and spec version. `verdicts` is every rule of that version; `plan` is
+    which rules reused an earlier verdict. Close reads this row and never a list the client
+    sends."""
+
+    __tablename__ = "spec_final_checks"
+    __table_args__ = (Index("ux_spec_final_checks_prd_spec", "prd_id", "slug", "spec_version",
+                            unique=True),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    prd_id: Mapped[str] = mapped_column(String)
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String)
+    commit: Mapped[str] = mapped_column(String)
+    verdicts: Mapped[list] = mapped_column(JSON)
+    plan: Mapped[list] = mapped_column(JSON)
+    counts: Mapped[dict] = mapped_column(JSON)
+    recorded_by: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -3759,11 +3817,41 @@ class Delegation(Base):
     #: GRPH-2315: the tier scorer head (`tier_for(...)["head"]`) that routed this delegation,
     #: set with `tier_basis`; null otherwise. Copied onto `AttemptTelemetry.tier_head`.
     tier_head: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: GRPH-3731. The hash of the instruction text this delegation's child was sent, in
+    #: `agent_instructions`. NULL is "not recorded" (an older fleet, or nothing posted).
+    instructions_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-3731. The brief `_text` built when this delegation was handed over. Kept so
+    #: the fleet's later post can join it without rebuilding a brief that has since moved.
+    #: NULL when nothing was stored (a caller that never handed a brief over).
+    instructions_brief: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index("ix_delegations_item_created", "item_id", "created_at"),
         Index("ix_delegations_delegator_created", "delegated_by", "created_at"),
     )
+
+
+class AgentInstruction(Base):
+    """The exact instruction text an agent was sent, once per distinct text (GRPH-3731).
+
+    Keyed by the SHA-256 of the text, so two delegations that sent the same words share one
+    row. The access key and the seat token are removed before storing
+    (`services/agent_instructions.py`). `last_used_at` moves with each delegation that uses
+    it; the text is deleted 180 days after it, the hash and `skills` staying, and
+    `text_deleted_at` says so. `skills` maps each Graphban skill the text names to the
+    version (a digest of its body) the pack carried then.
+    """
+
+    __tablename__ = "agent_instructions"
+
+    hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    skills: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                   index=True)
+    text_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                             nullable=True)
 
 
 class BlockPiece(Base):
@@ -6259,6 +6347,36 @@ class RepoContribution(Base):
     last_look: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class ContributionSentFile(Base):
+    """The exact version of one file sent in a contribution (GRPH-3563, P170).
+
+    Recorded per `(project_id, repo, contribution_id, path)`. A later update reads these
+    versions to tell whether the target's version of a conflicting file is exactly the
+    version we sent, so that conflict can keep our version instead of filing a ticket.
+    No row for a file means nothing was sent for it. Written by
+    `services/contributions`."""
+
+    __tablename__ = "contribution_sent_files"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "repo", "contribution_id", "path",
+            name="uq_contribution_sent_files_project_repo_contribution_path",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    repo: Mapped[str] = mapped_column(String, nullable=False)
+    #: The contribution this file version was sent with.
+    contribution_id: Mapped[str] = mapped_column(String, nullable=False)
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    #: The git blob id of the file version sent (never its bytes).
+    file_version: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class ArbiterWatcherReport(Base):
     """What a watcher key last reported about itself (GRPH-3426): one row per key and machine."""
 
@@ -6320,6 +6438,39 @@ class ArbiterStart(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ending: Mapped[str | None] = mapped_column(String, nullable=True)
     open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+
+
+class NegotiationStart(Base):
+    """One agent start on one turn of a contract negotiation (GRPH-3675, GRPH-P174).
+
+    Written in the transaction that makes the seat and the side's negotiation key. `round` is
+    the negotiation's `rounds` when the turn was open. `open_slot` is
+    `"<negotiation id>:<side>:<round>"` while the start has no ending and NULL after, under a
+    unique index: one open start per turn. `ending`: `taken` (the turn was stored), a failure
+    (`exited`, `timed_out`, `failed_to_start`, `gave_up`), or `out_of_quota` / `signed_out`
+    (no try used)."""
+
+    __tablename__ = "negotiation_starts"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    negotiation_id: Mapped[str] = mapped_column(
+        ForeignKey("contract_negotiations.id", ondelete="CASCADE"), index=True, nullable=False)
+    side: Mapped[str] = mapped_column(String, nullable=False)
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    seat_id: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    key_id: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    machine: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    harness: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ending: Mapped[str | None] = mapped_column(String, nullable=True)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    open_slot: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (Index("ix_negotiation_starts_open_slot", "open_slot", unique=True),)
 
 
 class Release(Base):
@@ -6755,6 +6906,7 @@ from app.models.drain import (  # noqa: E402,F401
 # after `_key_of` is defined because `MemoryShard` uses it.
 from app.models.knowledge import (  # noqa: E402,F401
     AppTopology,
+    StackFirstSeen,
     CodeEdge,
     CodeNode,
     CodeRef,

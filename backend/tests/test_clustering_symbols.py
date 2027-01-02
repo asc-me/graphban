@@ -59,7 +59,7 @@ def test_a_name_the_map_cannot_place_is_still_the_whole_file(client, auth, db):
 
 
 def test_every_tool_has_a_public_handler_of_its_own():
-    names = {t["name"] for t in mcp_server.TOOLS}
+    names = {t["name"] for t in [*mcp_server.TOOLS, *mcp_server.NEGOTIATION_TOOLS]}
     assert set(mcp_server.TOOL_HANDLERS) == names
     for name, handler in mcp_server.TOOL_HANDLERS.items():
         assert handler.__name__ == f"tool_{name}"

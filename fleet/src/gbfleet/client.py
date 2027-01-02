@@ -198,6 +198,10 @@ ARBITER_WANTED_PATH = "/api/arbiter/wanted"
 ARBITER_STARTS_PATH = "/api/arbiter/starts"
 ARBITER_SERVER_TRIES_PATH = "/api/arbiter/tries"
 ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
+#: The same key's contract-negotiation routes (GRPH-3675, GRPH-3676).
+ARBITER_TURNS_PATH = "/api/arbiter/turns"
+ARBITER_TURN_STARTS_PATH = "/api/arbiter/turns/starts"
+ARBITER_TURN_TRIES_PATH = "/api/arbiter/turns/tries"
 
 #: A repository's contribution setting and the watcher's target-read report (GRPH-3556, P170).
 #: The project id is part of the path, so `_post` admits the report by its shape, like the
@@ -206,10 +210,14 @@ ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
 CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
 CONTRIBUTION_LOOK_REPORT_PATH = CONTRIBUTIONS_PATH + "/look-report"
+CONTRIBUTION_SENT_FILES_PATH = CONTRIBUTIONS_PATH + "/sent-files"
+CONTRIBUTION_UPDATE_PROBLEM_PATH = CONTRIBUTIONS_PATH + "/update-problem"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/target-report$")
 _CONTRIBUTION_LOOK_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/look-report$")
+_CONTRIBUTION_UPDATE_PROBLEM_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/update-problem$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
@@ -218,6 +226,10 @@ def _is_contribution_target_report(path: str) -> bool:
 
 def _is_contribution_look_report(path: str) -> bool:
     return bool(_CONTRIBUTION_LOOK_REPORT_RE.match(path))
+
+
+def _is_contribution_update_problem(path: str) -> bool:
+    return bool(_CONTRIBUTION_UPDATE_PROBLEM_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1814,6 +1826,27 @@ class Graphban:
             body["reset_at"] = reset_at
         return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, body)
 
+    def get_arbiter_turns(self) -> dict:
+        """`{max_running, model, turns: [...]}`: negotiation turns with no agent (GRPH-3675)."""
+        return self._arbiter_server_call("GET", ARBITER_TURNS_PATH)
+
+    def post_arbiter_turn_start(self, *, negotiation: str, side: str, round: int,
+                                machine: str = "", model: str = "", harness: str = "") -> dict:
+        """Ask to start one agent on a negotiation turn: the server records the start and makes
+        the seat and the side's negotiation key in one transaction. A 409 is "not now"."""
+        return self._arbiter_server_call("POST", ARBITER_TURN_STARTS_PATH, {
+            "negotiation": negotiation, "side": side, "round": round,
+            "machine": machine or None, "model": model or None, "harness": harness or None})
+
+    def post_arbiter_turn_try(self, *, start_id: str, ended: str, detail: str = "",
+                              reset_at: str = "") -> dict:
+        """How a negotiation agent ended (`exited`, `timed_out`, `failed_to_start`,
+        `out_of_quota`, `signed_out`)."""
+        body = {"start_id": start_id, "ended": ended, "detail": detail}
+        if reset_at:
+            body["reset_at"] = reset_at
+        return self._arbiter_server_call("POST", ARBITER_TURN_TRIES_PATH, body)
+
     def put_arbiter_watcher(self, *, machine: str, model: str = "",
                             check_every_seconds: int = 0) -> dict:
         """The watcher reports it is running: machine, model and interval."""
@@ -1919,6 +1952,63 @@ class Graphban:
             raise ObservationRefused(f"{path}: empty reply")
         return got
 
+    def get_sent_files(self, *, repo: str, project_id: str = "",
+                       timeout: float = 20.0) -> dict:
+        """The versions of files sent for one repository (GRPH-3563, P170).
+
+        Returns `{path: file_version}`; a repository with no sent rows returns `{}`.
+        Raises ObservationRefused on any failure."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_SENT_FILES_PATH.format(project=project)
+        try:
+            reply = self._client().get(
+                self.base_url.rstrip("/") + path, params={"repo": repo}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("files"), dict):
+            raise ObservationRefused(f"{path}: reply has no files mapping")
+        out: dict[str, list[str]] = {}
+        for key, value in parsed["files"].items():
+            path_key = str(key or "")
+            if not path_key:
+                continue
+            if isinstance(value, list):
+                versions = [str(v) for v in value if str(v)]
+            elif isinstance(value, str) and value:
+                versions = [value]
+            else:
+                versions = []
+            if versions:
+                out[path_key] = versions
+        return out
+
+    def post_update_problem(self, *, repo: str, target_repo: str, target_branch: str,
+                            target_commit: str, conflict_files: list[str] | None = None,
+                            failing_tests: list[str] | None = None,
+                            project_id: str = "", timeout: float = 10.0) -> dict:
+        """File or update one maintenance ticket for an update that needs work
+        (GRPH-3563, P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_UPDATE_PROBLEM_PATH.format(project=project)
+        payload = {
+            "repo": repo, "target_repo": target_repo, "target_branch": target_branch,
+            "target_commit": target_commit,
+            "conflict_files": list(conflict_files or []),
+            "failing_tests": list(failing_tests or []),
+        }
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_model_inventory(self, *, timeout: float = 10.0, **payload: Any) -> dict:
         """One harness's model listing on this machine (GRPH-2279).
 
@@ -1939,6 +2029,7 @@ class Graphban:
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and not _is_contribution_target_report(path)
                 and not _is_contribution_look_report(path)
+                and not _is_contribution_update_problem(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

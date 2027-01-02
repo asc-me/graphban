@@ -632,6 +632,11 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
         answer = (wait.decision or {}).get("answer")
         if not answer:
             continue
+        # A negotiation question closed because the turn was taken or the link stopped
+        # stores a system answer so the completion gate can mark it done. That is not a
+        # person answering, so it is not an answered receipt.
+        if answer.get("closed"):
+            continue
         at = _aware(wait.done_at) or now
         if at < since:
             continue
@@ -874,6 +879,44 @@ def _signing_rows(db: Session, project_id: str, now, user: User | None = None) -
     return rows
 
 
+def _negotiation_question_rows(db: Session, project_id: str, now) -> list[dict]:
+    """The clause question a contract negotiation asked in the linking project, shown here
+    when this project is the linked one (GRPH-3671). The linking project's own Triage lists
+    the same item as a question, so there is one question and one row in each project."""
+    from app.models import Project
+    from app.services import negotiation_questions as nq
+
+    rows = []
+    for item in nq.for_project(db, project_id):
+        info = item.decision["negotiation"]
+        if info["from_project_id"] == project_id:
+            continue
+        src = db.get(Project, info["from_project_id"])
+        failed = info.get("cause") == "agent_failed"
+        rows.append({
+            "id": item.key, "kind": "negotiation_question",
+            "title": item.title, "age_seconds": _age(item.created_at, now),
+            "by": "", "reason": item.description or "", "paths": [],
+            "question": item.decision.get("question"),
+            "options": list(item.decision.get("options") or []),
+            "link_id": info.get("link_id"),
+            "negotiation_id": info["id"], "clause_id": info["clause_id"],
+            "cause": info["cause"], "action": info.get("action"), "prd_conflict": info.get("prd"),
+            "from": {"id": info["from_project_id"], "name": src.name if src else None},
+            "to": {"id": project_id},
+            "can_decide": False,
+            "view": "needs_you", "group": "other",
+            "rank_reason": ("a negotiation turn to retry" if failed
+                            else "a contract clause to decide"),
+            "next_step": ("An owner of either project answers Try again on the link"
+                          if failed else
+                          "A person answers the question in the linking project"),
+            "issue": item.title, "work": "not_filed", "prd": None,
+            "affects": [], "holds_up": [], "outpost": None, "agent": None,
+        })
+    return rows
+
+
 def _pending_signing_count(db: Session, project_id: str) -> int:
     from app.services import contract_signing
 
@@ -996,6 +1039,7 @@ def feed(db: Session, project_id: str, user: User | None = None) -> dict:
                      ("collisions", _collision_rows), ("prd_links", partial(_prd_link_rows, user=user)),
                      ("project_links", partial(_project_link_rows, user=user)),
                      ("contract_signatures", partial(_signing_rows, user=user)),
+                     ("negotiation_questions", _negotiation_question_rows),
                      ("answered", _answered_rows)):
         try:
             rows.extend(fn(db, project_id, now))

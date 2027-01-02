@@ -1,4 +1,4 @@
-import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, PlayCircle, Radar, Radio, Server, Settings, ShieldCheck, Star, Timer, Users, UsersRound, Workflow } from "lucide-react";
+import { Activity, BarChart3, BookOpen, Brain, Building2, ChartLine, ChevronDown, ChevronsUpDown, ClipboardCheck, Gauge, GitBranch, GitFork, Hammer, History, Layers, LayoutGrid, Link as LinkIcon, ListChecks, Map, MessageSquare, PanelLeftClose, PanelLeftOpen, Plug, PlayCircle, Radar, Radio, Server, Settings, ShieldCheck, Star, Timer, Users, UsersRound, Workflow } from "lucide-react";
 import * as React from "react";
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from "react-router-dom";
 
@@ -8,6 +8,8 @@ import { LEVELS } from "@/features/rules/levels";
 import { CloudOrgLinkDialog, onOrgWindowRequested } from "@/features/settings/CloudOrgLinkDialog";
 import { cn } from "@/lib/cn";
 import {
+  hasSendingRepository,
+  useContributions,
   useCounts,
   useGitops,
   useIsPlatformAdmin,
@@ -48,6 +50,8 @@ type Page = {
   /** The count reads as presence ("2 live"), so it is green. */
   live?: boolean;
   hostedOnly?: boolean;
+  /** Shown only when a repository in the project sends work to another one (GRPH-3565). */
+  contributionsOnly?: boolean;
   /** A muted dot when this count is above zero, never a number (Live). */
   dot?: CountKey;
   dotFallback?: CountKey;
@@ -100,6 +104,7 @@ export const SECTIONS: SectionDef[] = [
       { view: "mcp-tools", icon: <Plug size={15} />, label: "MCP Tools", desc: "How agents connect and call tools", hostedOnly: true },
       { view: "fleet", icon: <Users size={15} />, label: "Fleet", desc: "Who works here and what they spawn as" },
       { view: "outposts", icon: <Server size={15} />, label: "Outposts", desc: "Machines your agents run on" },
+      { view: "contributions", icon: <GitFork size={15} />, label: "Contributions", desc: "Finished tickets ready to send to a target", contributionsOnly: true },
     ],
   },
   {
@@ -257,6 +262,9 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
     withReviewUnsigned(withPageOnline(shellCounts, pageOnline), reviewUnsigned),
     waitQ.isError ? undefined : waitQ.data?.rule_proposals,
   );
+  const contributionsQ = useContributions(activeId);
+  const showContributions = contributionsQ.isSuccess
+    && hasSendingRepository(contributionsQ.data?.contributions);
   const { data: orgs = [] } = useOrgs(hosted);
   const org = hosted ? (orgs[0] ?? null) : null;
   const canAdminister = org?.role === "owner" || org?.role === "admin";
@@ -391,7 +399,9 @@ export function LeftNav({ hosted = false }: { hosted?: boolean }) {
   const dashboardPath = hosted ? (homeTag ? projectPath(homeTag) : null) : "/home";
   const sections = SECTIONS.map((s) => ({
     ...s,
-    pages: s.pages.filter((p) => hosted || !p.hostedOnly),
+    pages: s.pages.filter(
+      (p) => (hosted || !p.hostedOnly) && (!p.contributionsOnly || showContributions),
+    ),
   }));
   const onMenu = (open: boolean) => setMenus((n) => Math.max(0, n + (open ? 1 : -1)));
   // A missing console URL drops these links. Passing an empty href would make

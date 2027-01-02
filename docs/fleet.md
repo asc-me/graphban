@@ -746,6 +746,35 @@ once: it only recommends, and the person decides on the Triage page
   server recorded its start is recorded as `failed_to_start` in the same cycle. The watcher's
   key is in neither the child's environment, command line nor files. A server without
   `/api/arbiter` answers 404 and the watcher says so and starts nothing.
+- **Agents on contract negotiation turns (GRPH-3675, GRPH-P174).** The same whole-server watcher
+  key reads `GET /api/arbiter/turns` (running negotiations with no agent on the current turn,
+  oldest first, with the arbiter's model and, per turn, whether one can start and why not), asks
+  `POST /api/arbiter/turns/starts` for one (seat and the side's negotiation key in one
+  transaction; a 409 leaves nothing behind and uses no try) and reports how it ended at
+  `POST /api/arbiter/turns/tries`. Arbiter starts and negotiation starts count together against
+  `max_running` under one lock, a start waits while an arbiter question could start, and the
+  arbiter's model check and machine pause apply. A start with no ending is given up after 20
+  minutes; a turn already stored counts as finished (`taken`), so an agent that died leaves the
+  earlier turns saved and the turn open. The second failure on one turn files one question in
+  the linking project (in both projects' Triage) offering `Try again`. An owner of either project
+  answers it on `POST /api/project-links/{id}/negotiation/answer` with no clause and
+  `option: "Try again"` (GRPH-3771); the turn then gets two fresh tries and failures count from
+  the answer time, not from a later edit of the ticket. The question closes when the negotiation
+  stops or a still-running agent stores the turn. A negotiation's view says why nothing runs
+  (`not_running`): no model, no machine, out of quota, signed out on a named machine, behind
+  arbiter questions, or a person asked.
+- **The same watcher runs the contract agents (GRPH-3676, GRPH-P174).** Each cycle of
+  `gbfleet until --on ruling-wanted --all-projects`, after the arbiter's questions,
+  (`arbiter_server.cycle` → `negotiator.start_turns`) reads `GET /api/arbiter/turns` and asks
+  `POST /api/arbiter/turns/starts` for each turn that can start, until the server says not now.
+  No new command, key or setting. The child is spawned like an arbiter child with the same
+  model: its own negotiation key in `GRAPHBAN_API_KEY`, never the watcher's; a grant with no
+  shell and no writes; the `graphban-negotiate` skill. It is stopped after 20 minutes
+  (`NEGOTIATOR_LIMIT`), reaped and recorded at `POST /api/arbiter/turns/tries` as `exited`,
+  `timed_out`, `out_of_quota` or `signed_out` (`arbiter_exit.classify`). A record file per turn
+  (`neg-<negotiation>-<side><round>.negotiator`) lets a restarted watcher find the child and
+  start no second one. A server without the route (404) is said once and skipped; the arbiter's
+  questions still run.
 - **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
   `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
   `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools
@@ -966,3 +995,18 @@ A drain also mints a build-only key per builder (`POST /api/fleet/keys` with `bu
 A drain says it can mint those keys with a `review_keys` capability on its registration, next to the version it already reports. The server decides from that capability and never from the version number. The Fleet page names each live drain that did not declare it, with the version it reported, or `unknown` when it reported none. `GET /api/fleet` carries that list as `stale_review_key_drains`; `[]` means it looked and found none.
 
 The key that counts is the one the agent registered on. The item keeps each author's key (`items.author_keys`), so the check still works after that key is renewed or revoked. A renewed key counts as the key it replaced. Every author counts: the builder, and anyone else who asked for the review. Today's other rules stay: an agent cannot review its own work, its parent's or its child's, or work it handed out. The same rule applies when a review is claimed, at sign-off, and when recording that an item's checks passed. An author with no recorded key is shown as "author's key not recorded" and is never reported as a different key.
+
+### The negotiation key (GRPH-3670)
+
+`negotiations.mint_key(negotiation_id, side)` mints the key one side's agent takes its turn with: read-and-write scope with no `gate`, no fleet role, 20 minutes. It is refused unless it is that side's turn. The key is an allowlist (`authz.require_negotiation_key_call`, rule `keys.negotiation_limited`) and is shown `get_negotiation` and `take_turn`; see `docs/mcp.md`. It ends when the turn is stored, when the negotiation stops, or at expiry.
+
+## A pull request link that could not be recorded (GRPH-3741)
+
+When the server refuses the `pr_opened` post, the drain logs `pr_link_refused` with the
+ticket, the pull request and the server's own reason, and the `review_waits_on_pr` line
+carries the same reason. A ticket that stays in this wait for more than three cycles raises
+one `drain_notice` event naming what is missing. A later wave of the same drain may record
+the pull request link when its key has declared as a host of that drain (`POST
+/api/fleet/drain-host`); `_key_supervises_seat` is unchanged, so a later wave still cannot
+plant `cut_from` on an item an earlier wave cut. A key of another project, or a later wave
+that has not declared on that drain, is still refused.

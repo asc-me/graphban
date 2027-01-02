@@ -289,6 +289,8 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: (GRPH-3556): the target's read outcome and time, never the GitHub login.
 #: `post_look_report` POSTs its /look-report the same way (GRPH-3720): the last look's fixed
 #: fields only, never Git output, file contents or the login.
+#: `get_sent_files` and `post_update_problem` (GRPH-3563) read the sent file versions and
+#: report an update that needs work, POSTing through the checked `_post` by path shape.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "list_sendback_pairs", "bench_task_seat", "post_drain_notice", "post_model_inventory",
@@ -297,7 +299,9 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "bench_task_outcome", "read_bench_request", "mint_review_seat_key",
                  "mint_arbiter_key", "mint_spec_review_key", "get_spec_reviews_waiting", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
-                 "get_contributions", "post_target_report", "post_look_report"}
+                 "get_arbiter_turns", "post_arbiter_turn_start", "post_arbiter_turn_try",
+                 "get_contributions", "post_target_report", "post_look_report",
+                 "get_sent_files", "post_update_problem"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -343,7 +347,9 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                               "read_bench_request", "mint_review_seat_key",
                               "mint_arbiter_key", "mint_spec_review_key", "get_spec_reviews_waiting", "mint_build_key", "get_arbiter", "post_arbiter_try", "get_arbiter_wanted",
                  "post_arbiter_start", "post_arbiter_server_try", "put_arbiter_watcher",
-                 "get_contributions", "post_target_report", "post_look_report"}
+                 "get_arbiter_turns", "post_arbiter_turn_start", "post_arbiter_turn_try",
+                 "get_contributions", "post_target_report", "post_look_report",
+                 "get_sent_files", "post_update_problem"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

@@ -8,11 +8,12 @@ import type { SpecPrdFacts } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { lineDiff } from "@/lib/diff";
 import {
-  useCloseReport, useDismissPrdRenumber, useItems, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecLibrary, useSpecPrd,
+  useCloseReport, useDismissPrdRenumber, useItems, usePrdFinalCheck, usePrdRenumbers, usePrdRequests, usePrdVersions, useSpecLibrary, useSpecPrd,
 } from "@/lib/queries";
 import type { Prd, PrdVersion } from "@/lib/types";
 
 import { TargetActivity } from "@/features/activity/TargetActivity";
+import { PrdClosePanel, finalCheckGap } from "./PrdClose";
 import { PrdRequestsPanel } from "./PrdRequests";
 import { RenumberNotice } from "./RenumberNotice";
 import {
@@ -463,6 +464,38 @@ function SpecsBlock({ prd, body }: { prd: Prd; body: string }) {
   );
 }
 
+/** The final check of this PRD against each reviewed spec it changes (GRPH-3475). */
+export function PrdFinalCheckPanel({ prdId }: { prdId: string }) {
+  const { data } = usePrdFinalCheck(prdId);
+  const checks = data?.checks ?? [];
+  const missing = data?.missing ?? [];
+  const stale = new Map((data?.stale ?? []).map((s) => [s.slug, s]));
+  if (!checks.length && !missing.length) return null;
+  return (
+    <section data-testid="prd-final-check" className="rounded-[10px] border border-line-2 bg-surface-2 p-3">
+      <h2 className="text-[13px] font-medium">Final check</h2>
+      {missing.map((slug) => (
+        <p key={slug} className="mt-2 text-small" data-testid="prd-final-check-missing">
+          {finalCheckGap(slug, stale.get(slug))}
+        </p>
+      ))}
+      {checks.map((c) => (
+        <div key={c.id} className="mt-2 text-small" data-testid="prd-final-check-spec">
+          <p>
+            {c.slug} {c.spec_version}: {c.counts.matches} match, {c.counts.differs} differ,{" "}
+            {c.counts.not_verified} not verified
+          </p>
+          {c.named.matches.length > 0 && <p data-testid="prd-final-matches">Match: {c.named.matches.join("; ")}</p>}
+          {c.named.differs.length > 0 && <p data-testid="prd-final-differs">Differ: {c.named.differs.join("; ")}</p>}
+          {c.named.not_verified.length > 0 && (
+            <p data-testid="prd-final-not-verified">Not verified: {c.named.not_verified.join("; ")}</p>
+          )}
+        </div>
+      ))}
+    </section>
+  );
+}
+
 /** The column beside the text on the reading page. */
 export function PrdSide({ prd, body, hasDiagram, refresh, coverageLine }: {
   prd: Prd; body: string; hasDiagram: boolean; refresh: () => void;
@@ -486,6 +519,8 @@ export function PrdSide({ prd, body, hasDiagram, refresh, coverageLine }: {
         <DesignSetBlock prd={prd} />
       </div>
       <SpecsBlock prd={prd} body={body} />
+      <PrdFinalCheckPanel prdId={prd.id} />
+      <PrdClosePanel prd={prd} refresh={refresh} />
       <LinkedItemsBlock prd={prd} />
       <LinkedRequestsBlock prd={prd} />
       <DocumentsBlock prd={prd} />

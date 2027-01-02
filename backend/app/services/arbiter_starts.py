@@ -175,6 +175,13 @@ def open_count(db: Session) -> int:
         ArbiterStart.open_slot.is_not(None))) or 0
 
 
+def shared_open_count(db: Session) -> int:
+    """Arbiter starts and negotiation starts with no ending, counted together: the one limit."""
+    from app.services import negotiation_starts
+
+    return open_count(db) + negotiation_starts.open_count(db)
+
+
 def _check_model(db: Session, model: str, harness: str) -> None:
     """Refuse, before any key is made, a start whose server model is not chosen or no longer
     frontier or S, or whose model the watcher says it runs is not (GRPH-3428). A 409 that uses
@@ -244,7 +251,7 @@ def start_one(db: Session, *, user_id: str, question_ref: str, version: str, mac
                           f"{arbiter_pause._aware(paused.resume_at).isoformat()}; no try was used")
         _check_model(db, model, harness)
         limit = arbiter_config.read(db)["max_running"]
-        if open_count(db) >= limit:
+        if shared_open_count(db) >= limit:
             raise Refused(409, f"{limit} arbiters are already running; no arbiter key was minted",
                           rule_id=AT_LIMIT_RULE,
                           hint="ask again when one has ended; no try was used")

@@ -350,6 +350,29 @@ def test_terminate_still_breaks_a_child_spawn_put_in_its_own_group(monkeypatch):
     assert _windows_breaks(monkeypatch, own_group=True) == [(_FakePopen.pid, 1)]
 
 
+def test_terminate_sends_no_break_to_a_child_that_already_exited(monkeypatch):
+    """A child that led its own group and has exited leads none now, so a break to its
+    pid would reach the whole console (GRPH-3750).
+
+    Sabotage: drop the `poll()` check in `terminate()` and this fails.
+    """
+    class _Exited(_FakePopen):
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    import signal as _signal
+
+    calls: list[tuple[int, int]] = []
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_make_job", lambda: None, raising=False)
+    monkeypatch.setattr(_signal, "CTRL_BREAK_EVENT", 1, raising=False)
+    monkeypatch.setattr(hostos.os, "kill", lambda pid, sig: calls.append((pid, sig)))
+    hostos.ProcessTree(_Exited(), own_group=True).terminate()
+    assert calls == [], "terminate() sent a console break to a child that had exited"
+
+
 def test_spawn_declares_its_child_a_group_leader(tmp_path: Path):
     """`spawn()` is the one caller that SAW `spawn_kwargs()` reach Popen, so it is the
     one that says so. Without it every Windows child loses its graceful stop."""

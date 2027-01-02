@@ -221,3 +221,35 @@ to a user here (GRPH-3447, see `project-sync.md`).
 - A list row is four short lines, each fact once: title and age; next step; bot, type of work and PRD (id and title); the state, id and why it is ranked there. Each Needs you group heading shows its row count, which follows the filters.
 - The detail leaves out "Affects" when there are no recorded links, and "Asked by" when nobody asked or reported. Other missing facts still say "Not recorded".
 - At 390px wide the Arbiter switch buttons wrap their text in full and the page does not scroll sideways.
+
+## A contract clause the agents stopped on (GRPH-3671)
+
+When the agents negotiating a link's contract stop on a clause, the linking project's Triage
+shows the question as a normal question, and the linked project's Triage shows the same one as
+a `negotiation_question` row carrying the clause and both sides' texts. It is the only way the
+linked project's people see the other side's text. Only someone who can read one of the two
+projects sees it.
+
+### The same component on the link page (GRPH-3679)
+
+Triage shows the clause question with the `LinkQuestion` component the link's page uses: two cards
+and a box to answer in words. Choosing a side and sending words work from either place. Each card
+names the project by tag or name, and after a pick it names who chose. When the clause needs an
+action that is off, the same switch (or who can turn it on) is shown.
+
+### Answering it (GRPH-3672)
+
+Only a signed-in owner of one of the two projects answers, with `POST
+/api/project-links/{id}/negotiation/answer`; an API key or an agent is refused (401/403).
+The generic `/answer` on the question refuses a clause question and names this route.
+
+- Picking the **other** side's text gives way and settles the clause at once.
+- Picking **your own** side's text is one of two answers: the question stays open for the other
+  owner and says what the first one chose. A person who owns both projects settles it either way.
+- **Words of your own** go to both agents as an instruction from a person (`from_a_person` in
+  the negotiation view, and a turn on the clause naming the person). The clause opens again and
+  gets three more rounds, and the negotiation continues with the side whose turn it was.
+- When the question is about an action that is off, the answer may carry `turn_on`
+  (`{direction, action}`). It uses the function behind `PUT /api/project-links/{id}/actions`, so
+  the same people are allowed and the same activity is recorded; a refusal stores nothing.
+- Accepting the arbiter's recommendation (`accept_ruling`) is the same as picking that option.
