@@ -4,13 +4,21 @@ from __future__ import annotations
 import pytest
 
 from app.models import Item, Line, SpecCauseDecision
+from app.services import fleet as fleet_svc
+from app.services import items as items_svc
+from app.services import prds as prd_svc
 from app.services import spec_causes as causes
 from app.services import stack as stack_svc
 
+from tests.prd_approve import approve
 from tests.test_harness_telemetry import _agent, _item, db, key, proj  # noqa: F401
 from tests.test_spec_cause_trails import SHA1, SHA2, _body, _merge  # noqa: F401
 from tests.test_spec_causes import (SPEC_DRAWS_API, _live_spec, _mapped,  # noqa: F401
                                     _traced_web)
+
+PRD_BODY = (
+    "## Tokens\nUse the teal accent everywhere.\n\n### Acceptance\n- the accent is teal\n"
+)
 
 GAP = {"project_id": None, "kind": "part", "key": "app:web"}
 
@@ -137,22 +145,51 @@ def test_the_report_is_offered_and_sent_only_as_the_person_read_it(
 
 def test_get_document_returns_the_cause_and_its_trail_for_a_live_spec(
         client, auth, key, proj, db, gap):
-    r = client.get("/api/specs/documents/x", headers=auth, params={"project_id": proj}) \
-        if False else None
     from app.services import documents as docs
     doc = docs.get_document(db, proj, slug="auth-flow")
     got = doc["evidence"]["causes"]
     assert got and got[0]["tag"] == "Possible PRD gap" and got[0]["trail"]["tickets"]
 
 
-def test_causes_never_change_the_console_report_or_block_a_decision(
-        client, auth, proj, db, gap):
+def test_the_console_report_is_the_same_with_and_without_causes(db, proj, gap, monkeypatch):
     from app.services import spec_evidence as ev
-    with_causes = ev.design_summary(db, proj)
-    db.query(SpecCauseDecision).delete()
-    db.commit()
-    client.post("/api/specs/causes/decide", headers=auth, json=gap | {"decision": "rejected"})
-    assert ev.design_summary(db, proj) == with_causes
-    # Accepting a spec still works with a possible cause open.
+    assert any(t["possible_cause"].get("possible") for t in causes.summary(db, proj)["trails"])
+    with_causes = ev.design_summary(db, proj)["sent"]
+    monkeypatch.setattr(causes, "gap_needs", lambda *a, **k: {})
+    monkeypatch.setattr(causes, "visible_causes", lambda *a, **k: [])
+    monkeypatch.setattr(causes, "summary", lambda *a, **k: {
+        "trails": [],
+        "counts": {"trails": 0, "with_missing_step": 0},
+    })
+    assert causes.summary(db, proj)["trails"] == []
+    assert ev.design_summary(db, proj)["sent"] == with_causes
+
+
+@pytest.mark.parametrize("decision", [None, "confirmed"])
+def test_an_open_or_confirmed_cause_does_not_block_accept_approve_or_sign_off(
+        client, auth, key, proj, db, gap, decision):
+    if decision:
+        r = client.post("/api/specs/causes/decide", headers=auth,
+                        json=gap | {"decision": decision})
+        assert r.status_code == 200, r.text
+        assert _trail(db, proj)["decision"]["decision"] == "confirmed"
+    else:
+        assert any(u["gap"]["key"] == "app:web" for u in causes.undecided(db, proj))
+
     _live_spec(client, auth, proj, SPEC_DRAWS_API + "- Keep notes.\n- Keep more notes.\n")
-    assert any(u["gap"]["key"] == "app:backend > app:web" for u in causes.undecided(db, proj))
+
+    prd = prd_svc.create_prd(db, title="Cause does not block approval",
+                             project_id=proj, body=PRD_BODY)
+    approve(db, prd)
+    db.refresh(prd)
+    assert prd.status == "approved"
+
+    item = items_svc.create_item(db, title="ticket under review", project_id=proj,
+                                 kind="chore", status="review")
+    item.built_by = "builder-agent"
+    db.commit()
+    reviewer = _agent(client, key, "reviewer")
+    signed = fleet_svc.sign_off(db, item_id=item.id, agent_id=reviewer,
+                                evidence=[{"kind": "test", "detail": "ok",
+                                           "passed": 1, "failed": 0}])
+    assert signed.status == "done"
