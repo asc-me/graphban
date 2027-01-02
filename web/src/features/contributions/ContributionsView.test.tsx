@@ -1,11 +1,16 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ContributionsView } from "@/features/contributions/ContributionsView";
 import { ProjectProvider } from "@/features/ProjectContext";
-import type { ContributionReadyGroup, ContributionSetting } from "@/lib/types";
+import type {
+  ContributionReadyGroup,
+  ContributionRequest,
+  ContributionSetting,
+} from "@/lib/types";
 
 const ready = vi.fn(async (..._a: unknown[]): Promise<{ groups: ContributionReadyGroup[] }> => ({
   groups: [],
@@ -15,6 +20,24 @@ const contributions = vi.fn(
     contributions: [],
   }),
 );
+const requests = vi.fn(
+  async (..._a: unknown[]): Promise<{ requests: ContributionRequest[] }> => ({ requests: [] }),
+);
+const createRequest = vi.fn(
+  async (..._a: unknown[]): Promise<ContributionRequest> => ({
+    id: "req1",
+    repo: "github.com/acme/app",
+    status: "requested",
+    target_repo: "github.com/upstream/project",
+    target_branch: "trunk",
+    items: [],
+    dependencies: [],
+    preview: null,
+    file_versions: {},
+    created_at: null,
+    prepared_at: null,
+  }),
+);
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
@@ -22,6 +45,8 @@ vi.mock("@/lib/api", () => ({
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     contributionReady: (...a: unknown[]) => ready(...a),
     contributions: (...a: unknown[]) => contributions(...a),
+    contributionRequests: (...a: unknown[]) => requests(...a),
+    createContributionRequest: (...a: unknown[]) => createRequest(...a),
   },
 }));
 
@@ -61,11 +86,31 @@ const APP = Object.values(
   >,
 )[0];
 
+const READY_GROUP: ContributionReadyGroup = {
+  kind: "prd",
+  id: "GRPH-P170",
+  title: "Contributing",
+  items: [
+    {
+      id: "GRPH-1",
+      title: "A finished ticket with a very long unbroken titleThatKeepsGoingAndGoing",
+      status: "done",
+      contribution_state: "not_sent",
+      prd_id: "GRPH-P170",
+      line_id: null,
+      repo: "github.com/acme/app",
+    },
+  ],
+};
+
 beforeEach(() => {
   ready.mockReset();
   ready.mockResolvedValue({ groups: [] });
   contributions.mockReset();
   contributions.mockResolvedValue({ contributions: [] });
+  requests.mockReset();
+  requests.mockResolvedValue({ requests: [] });
+  createRequest.mockReset();
 });
 
 describe("Contributions route", () => {
@@ -122,6 +167,142 @@ describe("ContributionsView", () => {
     expect(line).toHaveTextContent("GRPH-2");
     expect(line).toHaveTextContent("A finished fix");
     expect(ready).toHaveBeenCalledWith("core");
+  });
+
+  it("links each ticket id to the ticket and wraps a long title", async () => {
+    ready.mockResolvedValue({ groups: [READY_GROUP] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    show();
+    const item = await screen.findByTestId("contribution-item-GRPH-1");
+    expect(item).toHaveClass("break-words");
+    const link = screen.getByRole("link", { name: "GRPH-1" });
+    expect(link).toHaveAttribute("href", "/tracker?select=GRPH-1");
+  });
+
+  it("sends the picked tickets to prepare a contribution", async () => {
+    ready.mockResolvedValue({ groups: [READY_GROUP] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    createRequest.mockResolvedValue({
+      id: "req1",
+      repo: "github.com/acme/app",
+      status: "requested",
+      target_repo: "github.com/upstream/project",
+      target_branch: "trunk",
+      items: [{ id: "GRPH-1", title: READY_GROUP.items[0].title }],
+      dependencies: [],
+      preview: null,
+      file_versions: {},
+      created_at: null,
+      prepared_at: null,
+    });
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("contribution-select-GRPH-1"));
+    await user.click(screen.getByRole("button", { name: "Prepare contribution" }));
+    await waitFor(() =>
+      expect(createRequest).toHaveBeenCalledWith("core", {
+        repo: "github.com/acme/app",
+        items: ["GRPH-1"],
+      }),
+    );
+  });
+
+  it("shows the prepared preview, its file list, size and unpicked dependencies", async () => {
+    ready.mockResolvedValue({ groups: [] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    requests.mockResolvedValue({
+      requests: [
+        {
+          id: "req1",
+          repo: "github.com/acme/app",
+          status: "prepared",
+          target_repo: "github.com/upstream/project",
+          target_branch: "trunk",
+          items: [{ id: "GRPH-1", title: "Add a feature" }],
+          dependencies: [{ id: "GRPH-9", title: "Unpicked prerequisite" }],
+          preview: {
+            title: "Add a feature",
+            description: "Adds the feature in plain words.",
+            files: [{ path: "src/a.py", additions: 3, deletions: 1 }],
+            size: 4,
+            branch: "gbfleet/contribute/req1",
+            target_commit: "c".repeat(40),
+          },
+          file_versions: { "src/a.py": "a".repeat(40) },
+          created_at: "2027-01-01T00:00:00+00:00",
+          prepared_at: "2027-01-01T00:01:00+00:00",
+        },
+      ],
+    });
+    show();
+    const card = await screen.findByTestId("contribution-request-req1");
+    expect(card).toHaveTextContent("Add a feature");
+    expect(card).toHaveTextContent("Adds the feature in plain words.");
+    expect(screen.getByTestId("contribution-preview-files-req1")).toHaveTextContent("src/a.py");
+    expect(screen.getByTestId("contribution-preview-files-req1")).toHaveTextContent("+3 -1");
+    expect(screen.getByTestId("contribution-preview-size-req1")).toHaveTextContent(
+      "4 changed lines",
+    );
+    expect(screen.getByTestId("contribution-preview-dependencies-req1")).toHaveTextContent(
+      "GRPH-9",
+    );
+    expect(screen.getByTestId("contribution-preview-dependencies-req1")).toHaveTextContent(
+      "Unpicked prerequisite",
+    );
+  });
+
+  it("shows the plain reason when a contribution could not be prepared", async () => {
+    ready.mockResolvedValue({ groups: [] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    requests.mockResolvedValue({
+      requests: [
+        {
+          id: "req3",
+          repo: "github.com/acme/app",
+          status: "failed",
+          target_repo: "github.com/upstream/project",
+          target_branch: "trunk",
+          items: [{ id: "GRPH-1", title: "Add a feature" }],
+          dependencies: [],
+          preview: null,
+          failure_reason: "src/a.py conflicts with GRPH-9: needs one that was not picked",
+          file_versions: {},
+          created_at: null,
+          prepared_at: null,
+        },
+      ],
+    });
+    show();
+    expect(await screen.findByTestId("contribution-request-req3-failed")).toHaveTextContent(
+      "src/a.py conflicts with GRPH-9: needs one that was not picked",
+    );
+    expect(screen.queryByTestId("contribution-request-req3-waiting")).not.toBeInTheDocument();
+  });
+
+  it("says a requested contribution is waiting for the watcher", async () => {
+    ready.mockResolvedValue({ groups: [] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    requests.mockResolvedValue({
+      requests: [
+        {
+          id: "req2",
+          repo: "github.com/acme/app",
+          status: "requested",
+          target_repo: "github.com/upstream/project",
+          target_branch: "trunk",
+          items: [{ id: "GRPH-1", title: "Add a feature" }],
+          dependencies: [],
+          preview: null,
+          file_versions: {},
+          created_at: null,
+          prepared_at: null,
+        },
+      ],
+    });
+    show();
+    expect(await screen.findByTestId("contribution-request-req2-waiting")).toHaveTextContent(
+      "Waiting for the watcher to prepare this branch.",
+    );
   });
 
   it("says nothing is ready when a repository sends work and no groups are ready", async () => {

@@ -361,6 +361,16 @@ def file_cause(body: CauseFileIn, db: Session = Depends(get_db),
                  f"user:{user.id}", local=body.local)
 
 
+@router.post("/causes/file-prd")
+def file_prd_gap(body: CauseIn, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    """File a confirmed PRD gap: a ticket on the PRD section, or, when the PRD is closed, a
+    fix on the maintenance line that names it."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(causes_svc.file_prd_gap, db, body.project_id, body.kind, body.key,
+                 f"user:{user.id}")
+
+
 @router.post("/causes/report")
 def report_cause(body: CauseReportIn, db: Session = Depends(get_db),
                  user: User = Depends(get_current_user)):

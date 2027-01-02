@@ -6384,14 +6384,56 @@ class RepoContribution(Base):
     last_look: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class Contribution(Base):
+    """A person's request to prepare finished tickets for a target (GRPH-3566, P170).
+
+    `items` is the snapshot of picked tickets, `dependencies` the unpicked tickets they
+    depend on, and `files`/`size`/`title`/`description` the watcher's preview of the
+    branch it built from the target branch. Written only by `services/contributions`."""
+
+    __tablename__ = "contributions"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    repo: Mapped[str] = mapped_column(String, nullable=False)
+    target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: requested | prepared | failed | opened (services/contributions.CONTRIBUTION_REQUEST_STATES)
+    status: Mapped[str] = mapped_column(
+        String, nullable=False, default="requested", server_default="requested")
+    requested_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: [{id: rendered ticket key, item_id, title, description, plain_title,
+    #: plain_description, merge_commit}] as picked; the plain fields carry the text
+    #: already cleaned for the target.
+    items: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default="[]")
+    #: [{id, title}] tickets the picked ones depend on that were not picked.
+    dependencies: Mapped[list] = mapped_column(
+        JSON, nullable=False, default=list, server_default="[]")
+    branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    target_commit: Mapped[str | None] = mapped_column(String, nullable=True)
+    title: Mapped[str | None] = mapped_column(String, nullable=True)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Plain reason the watcher could not prepare the branch (status `failed`).
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: [{path, additions, deletions}] changed in the prepared branch.
+    files: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default="[]")
+    #: Total changed lines (additions + deletions) in the prepared branch.
+    size: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    prepared_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+
+
 class ContributionSentFile(Base):
-    """The exact version of one file sent in a contribution (GRPH-3563, P170).
+    """The exact version of one file in a contribution (GRPH-3563, P170).
 
     Recorded per `(project_id, repo, contribution_id, path)`. A later update reads these
     versions to tell whether the target's version of a conflicting file is exactly the
     version we sent, so that conflict can keep our version instead of filing a ticket.
-    No row for a file means nothing was sent for it. Written by
-    `services/contributions`."""
+    A request's versions count as sent only after its target PR opens. Standalone sent
+    records predate requests. Written by `services/contributions`."""
 
     __tablename__ = "contribution_sent_files"
     __table_args__ = (
@@ -6406,10 +6448,10 @@ class ContributionSentFile(Base):
     project_id: Mapped[str] = mapped_column(
         String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
     repo: Mapped[str] = mapped_column(String, nullable=False)
-    #: The contribution this file version was sent with.
+    #: The contribution this file version belongs to.
     contribution_id: Mapped[str] = mapped_column(String, nullable=False)
     path: Mapped[str] = mapped_column(String, nullable=False)
-    #: The git blob id of the file version sent (never its bytes).
+    #: The git blob id of the file version (never its bytes).
     file_version: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 

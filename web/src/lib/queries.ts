@@ -5,6 +5,7 @@ import { api, type GitLabConsentBody, type LinkAnswerBody, type OAuthAccess, typ
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+
 import type { TriageFeed } from "./types";
 
 export const keys = {
@@ -91,6 +92,7 @@ export const keys = {
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
   contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
   contributionReady: (projectId: string) => ["contribution-ready", projectId] as const,
+  contributionRequests: (projectId: string) => ["contribution-requests", projectId] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -867,6 +869,7 @@ export function useSpecCauseActions(projectId: string) {
   return {
     decide: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; decision: "confirmed" | "rejected" }) => api.specCauseDecide(projectId, gapOf(v.gap), v.decision), onSuccess: done }),
     file: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; local?: boolean }) => api.specCauseFile(projectId, gapOf(v.gap), v.local), onSuccess: done }),
+    filePrd: useMutation({ mutationFn: (v: { gap: { kind: string; key: string } }) => api.specCauseFilePrd(projectId, gapOf(v.gap)), onSuccess: done }),
     report: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; title: string; detail: string }) => api.specCauseReport(projectId, gapOf(v.gap), v.title, v.detail), onSuccess: done }),
   };
 }
@@ -1938,6 +1941,28 @@ export function useContributionReady(projectId: string) {
     queryKey: keys.contributionReady(projectId),
     queryFn: () => api.contributionReady(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** Contribution requests and their prepared previews (GRPH-3566, P170). */
+export function useContributionRequests(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributionRequests(projectId),
+    queryFn: () => api.contributionRequests(projectId),
+    enabled: !!projectId,
+  });
+}
+
+/** Pick finished tickets to prepare for the target (GRPH-3566). */
+export function useCreateContributionRequest(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { repo: string; items: string[] }) =>
+      api.createContributionRequest(projectId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["contribution-requests", projectId] });
+      qc.invalidateQueries({ queryKey: ["contribution-ready", projectId] });
+    },
   });
 }
 

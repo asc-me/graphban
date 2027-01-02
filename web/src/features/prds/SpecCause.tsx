@@ -46,6 +46,8 @@ export interface CauseActions {
   /** Files a confirmed prompt issue. With a report offered it returns that offer, unfiled. */
   file: (gap: Gap, local?: boolean) => Promise<{ filed: boolean; item_id?: string; report_offer?: SpecCauseReportOffer; sent?: boolean }>;
   report: (gap: Gap, title: string, detail: string) => Promise<unknown>;
+  /** Files a confirmed PRD gap: a ticket on the section, or a fix on the line when the PRD is closed. */
+  filePrd: (gap: Gap) => Promise<unknown>;
 }
 
 function Step({ n, title, children, missing }: { n: number; title: string; children?: React.ReactNode; missing?: string }) {
@@ -66,6 +68,7 @@ function TrailLink({ href, testid, children }: { href: string; testid: string; c
  *  is recorded is linked; a step that is not says what is missing (GRPH-P176 D1). */
 export function CauseTrail({ cause, hosted = pageHosted() }: { cause: SpecCause; hosted?: boolean }) {
   const t = cause.trail;
+  const prdShown = t.prd_section?.prd_key ?? t.prd_section?.prd_id ?? "";
   const why = (name: string) => t.missing.find((m) => m.startsWith(`${name}:`))?.slice(name.length + 1).trim() ?? "";
   const ticket = t.tickets[0];
   const gapTo = gapHref(cause.gap, hosted, ticket?.id);
@@ -83,7 +86,7 @@ export function CauseTrail({ cause, hosted = pageHosted() }: { cause: SpecCause;
       </Step>
       <Step n={3} title="Its PRD section" missing={t.prd_section?.recorded ? undefined : (why("prd_section") || "not recorded")}>
         {t.prd_section?.recorded && t.prd_section.prd_id && (
-          <> <TrailLink href={prdHref(t.prd_section.prd_id, hosted, t.prd_section.section)} testid="trail-prd">{t.prd_section.prd_id}</TrailLink>
+          <> <TrailLink href={prdHref(prdShown, hosted, t.prd_section.section)} testid="trail-prd">{prdShown}</TrailLink>
             {" · "}{t.prd_section.section} · v{t.prd_section.version}</>
         )}
       </Step>
@@ -102,7 +105,7 @@ export function CauseTrail({ cause, hosted = pageHosted() }: { cause: SpecCause;
 
 /** One possible cause: its tag, a button that opens the trail under the row, and, for a member
  *  who can edit, the two answers. Nothing here blocks anything (GRPH-P176 D4). */
-export function SpecCauseTag({ cause, actions, hosted = pageHosted() }: { cause: SpecCause; actions?: CauseActions; hosted?: boolean }) {
+export function SpecCauseTag({ cause, actions, hosted = pageHosted(), named = false }: { cause: SpecCause; actions?: CauseActions; hosted?: boolean; named?: boolean }) {
   const [open, setOpen] = React.useState(false);
   const [busy, setBusy] = React.useState(false);
   const [err, setErr] = React.useState("");
@@ -113,6 +116,7 @@ export function SpecCauseTag({ cause, actions, hosted = pageHosted() }: { cause:
   const d = cause.decision && cause.decision.current ? cause.decision : null;
   const confirmed = d?.decision === "confirmed";
   const isPrompt = cause.cause === "prompt_issue";
+  const isPrdGap = cause.tag === "Possible PRD gap";
   const reported = !!d?.reported_request_id || justSent;
   const filedId = d?.filed_item_id ?? null;
 
@@ -129,7 +133,7 @@ export function SpecCauseTag({ cause, actions, hosted = pageHosted() }: { cause:
   return (
     <>
       <button type="button" className="rounded border border-control px-1.5 py-0.5 text-[10.5px] text-fg-2" aria-expanded={open}
-        onClick={() => setOpen((o) => !o)} data-testid="cause-tag">{cause.tag}</button>
+        onClick={() => setOpen((o) => !o)} data-testid="cause-tag">{named ? `${cause.tag}: ${cause.gap.key}` : cause.tag}</button>
       {confirmed && (
         <span className="text-small text-muted" data-testid="cause-confirmed">
           Confirmed by a person
@@ -141,9 +145,10 @@ export function SpecCauseTag({ cause, actions, hosted = pageHosted() }: { cause:
           <CauseTrail cause={cause} hosted={hosted} />
           <p className="mt-1 text-small text-muted">A possible cause, not a finding. Nothing here blocks an approval or a sign-off.</p>
           {actions && (
-            <div className="mt-2 flex flex-wrap items-center gap-2">
+            <div className="mt-2 flex w-full flex-wrap items-center gap-2 max-sm:[&>button]:w-full" data-testid="cause-actions">
               {!confirmed && <Button size="sm" disabled={busy} data-testid="cause-confirm" onClick={() => run(async () => { await actions.decide(cause.gap, "confirmed"); })}>This is the cause</Button>}
               {confirmed && isPrompt && !filedId && !reported && !offer && <Button size="sm" disabled={busy} data-testid="cause-file" onClick={() => file(false)}>File as a prompt issue</Button>}
+              {confirmed && isPrdGap && !filedId && <Button size="sm" disabled={busy} data-testid="cause-file-prd" onClick={() => run(async () => { await actions.filePrd(cause.gap); })}>File as a PRD gap</Button>}
               <Button size="sm" variant="ghost" disabled={busy} data-testid="cause-reject" onClick={() => run(async () => { await actions.decide(cause.gap, "rejected"); })}>That&apos;s not the cause</Button>
             </div>
           )}
@@ -170,5 +175,5 @@ export function SpecCauseTag({ cause, actions, hosted = pageHosted() }: { cause:
 export function SpecCauseTags({ causes, need, actions, hosted }: { causes: SpecCause[]; need: "spec" | "label"; actions?: CauseActions; hosted?: boolean }) {
   const mine = causes.filter((c) => c.need === need);
   if (mine.length === 0) return null;
-  return <span className="contents" data-testid="cause-tags">{mine.map((c) => <SpecCauseTag key={`${c.gap.kind}:${c.gap.key}:${c.trail_hash}`} cause={c} actions={actions} hosted={hosted} />)}</span>;
+  return <span className="contents" data-testid="cause-tags">{mine.map((c) => <SpecCauseTag key={`${c.gap.kind}:${c.gap.key}:${c.trail_hash}`} cause={c} actions={actions} hosted={hosted} named={mine.length > 1} />)}</span>;
 }
