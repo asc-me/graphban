@@ -398,6 +398,15 @@ def mint_key(db: Session, *, negotiation_id: str, side: str, user_id: str,
     return row, plaintext
 
 
+def _not_running(db: Session, neg: ContractNegotiation) -> dict | None:
+    """Why no agent is running on the negotiation, in words (GRPH-3675); None when one is."""
+    from app.services import negotiation_starts
+
+    why = negotiation_starts.why_not_running(db, neg)
+    return None if why is None else {"reason": why["reason"], "text": why["text"],
+                                     "resume_at": why["resume_at"]}
+
+
 def view(db: Session, *, negotiation_id: str, side: str) -> dict:
     """What a side reads before its turn: the clauses with their turns, which wait for
     `side`, the shared work, the action list for `side`, and the contract it started from."""
@@ -454,4 +463,5 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
             "id": base.id, "version": base.version,
             "body": project_links._documents().body_text(base)}),
         "base_contract_version": neg.base_contract_version,
+        "not_running": _not_running(db, neg),
     }

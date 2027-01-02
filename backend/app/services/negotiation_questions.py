@@ -28,7 +28,8 @@ ROUNDS_LIMIT = 3          # rounds on one clause without agreement
 CLAUSE_LIMIT = 20         # clauses in one negotiation
 SIDE_TURN_LIMIT = 12      # turns taken by one side
 
-CAUSES = ("rounds", "clause_limit", "turn_limit", "action_off", "prd_conflict", "refused")
+CAUSES = ("rounds", "clause_limit", "turn_limit", "action_off", "prd_conflict", "refused",
+          "agent_failed")  # the last is filed by negotiation_starts, on a turn, not a clause
 
 _WHY = {
     "rounds": "it had {n} rounds without agreement",
