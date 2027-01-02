@@ -300,6 +300,7 @@ def test_marked_card_is_cleared_three_ways(how):
         rules.edit_card(card, {"group": rs.UNDER_THE_HOOD}, TEXTS)
         assert card["what_changed"] == "" and card["how_it_helps"] == ""
         assert card["sources"] == [] and card["picture"] is None
+        assert card.get("try_it") is None
         assert card["title"] == "Search now takes 100 ms instead of 600 ms"
         assert rules.is_plain(card)
     assert "reasons" not in card
@@ -466,6 +467,47 @@ def test_draft_cards_marks_unknown_try_it_page_and_keeps_the_other_nine():
     reasons = cards["T-0"].get("reasons") or []
     assert len(reasons) == 1 and "try it out" in reasons[0]
     _assert_nine_neighbours_drafted(cards)
+
+
+_RULE_CASES = [
+    (dict(how_it_helps="Quicker"), TEXTS),
+    (dict(how_it_helps="Quicker", sources=[_src("how_it_helps", "GRPH-99")]), TEXTS),
+    (dict(what_changed="Now 42 pages", sources=[_src("what_changed")]), TEXTS),
+    (dict(picture={"template": "before_after_bars", "values": {"before": 600, "after": 77}},
+          sources=[_src("what_changed")]), TEXTS),
+    (dict(what_changed="Takes 100 ms", sources=[_src("what_changed")]), TEXTS),
+    (dict(picture={"template": "before_after_bars", "values": {"before": 600}},
+          sources=[_src("what_changed")], what_changed="Faster"), TEXTS),
+    (dict(try_it="/nowhere", what_changed="Faster", sources=[_src("what_changed")]), TEXTS),
+]
+
+
+@pytest.mark.parametrize("card_kw, texts", _RULE_CASES)
+def test_moving_a_card_marked_by_one_rule_under_the_hood_clears_it(card_kw, texts):
+    """Each remainder rule's mark is cleared by moving the card under the hood."""
+    card = _card(group="New", title="Faster", **card_kw)
+    rules.mark_cards([card], texts)
+    assert card.get("reasons")
+    assert rules.approval_check([card], texts)
+    rules.edit_card(card, {"group": rs.UNDER_THE_HOOD}, texts)
+    assert card.get("try_it") is None
+    assert "reasons" not in card
+    assert rules.approval_check([card], texts) == []
+
+
+def test_failed_draft_plain_card_carries_no_try_it():
+    """A batch that fails twice becomes a plain card with no try-it place."""
+    from app.services import release_story_draft as rsd
+
+    es = _draft_entries(1)
+
+    def ask(prompt, timeout=None):
+        raise RuntimeError("boom")
+
+    out = rsd.draft_cards(es, _draft_facts(es), ask, clock=_DraftClock())
+    assert out["state"] == "partial"
+    assert out["cards"][0]["group"] == "Under the hood"
+    assert out["cards"][0].get("try_it") is None
 
 
 def test_draft_cards_marks_how_it_helps_with_no_source_and_keeps_the_other_nine():

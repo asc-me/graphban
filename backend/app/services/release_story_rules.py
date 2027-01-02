@@ -125,13 +125,15 @@ def _ticket_title(card: dict, texts: dict) -> str:
 
 
 def make_plain(card: dict, texts: dict) -> dict:
-    """Drop claims, picture and sources, and restore the ticket title. Under the hood
-    is a list of ticket titles; leftover text would still open in the sheet."""
+    """Drop claims, picture, sources and try-it, and restore the ticket title. Under the
+    hood is a list of ticket titles; leftover text or a leftover place would still open
+    in the sheet, and a leftover unknown page would still mark the card."""
     card["group"] = story_svc.UNDER_THE_HOOD
     card["title"] = _ticket_title(card, texts)
     card["what_changed"] = ""
     card["how_it_helps"] = ""
     card["picture"] = None
+    card["try_it"] = None
     card["sources"] = []
     card["large"] = False
     return card
