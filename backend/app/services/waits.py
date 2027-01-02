@@ -954,9 +954,30 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
         raise ActionRefused(f"{wait.key} is already answered")
     if "contract-clause" in (wait.tags or []) and isinstance(decision.get("negotiation"), dict):
         # A clause question is answered on the link, where the owners of both projects can
-        # (GRPH-3672): POST /api/project-links/{id}/negotiation/answer.
+        # (GRPH-3672): POST /api/project-links/{id}/negotiation/answer. The failed-turn
+        # question (GRPH-3771) has no clause; a signed-in person answering it through Triage's
+        # ordinary answer route is passed on to the same link answer, while an agent is still
+        # refused on that route.
+        info = decision["negotiation"]
+        if info.get("cause") == "agent_failed" and not agent:
+            from app.errors import Validation as DomainValidation
+            from app.services import negotiation_questions as nq
+
+            try:
+                nq.answer(db, user=actor, neg_id=info["id"], clause_id=None,
+                          option=choice, text=text, defer=defer)
+            except nq.NotOwner as e:
+                raise ActionRefused(str(e)) from e
+            except DomainValidation as e:
+                raise ValueError(str(e)) from e
+            db.refresh(wait)
+            answer = (wait.decision or {}).get("answer") or {}
+            return {"wait": wait.key, "status": wait.status, "answer": answer,
+                    "released": [], "event_id": None,
+                    "answered_by": answered_by_line(answer), "quote": None,
+                    "drain": drain_note(db, wait)}
         raise ActionRefused(f"{wait.key} is a contract clause: answer it on the link "
-                            f"({decision['negotiation']['link_id']}/negotiation/answer)")
+                            f"({info['link_id']}/negotiation/answer)")
     if agent:
         dependents = db.scalars(select(Item).join(Link, Link.a == Item.id).where(
             Link.type == "dependency", Link.b == wait.id)).all()

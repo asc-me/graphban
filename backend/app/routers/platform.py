@@ -127,6 +127,23 @@ def update_check(refresh: bool = False, db: Session = Depends(get_db),
     return out
 
 
+@router.get("/release-story/{tag}")
+def release_story(tag: str, db: Session = Depends(get_db),
+                  _: User = Depends(get_current_user)):
+    """The illustrated story for one release (GRPH-3767), or `{"state": "none"}`.
+
+    No story, an unreadable one or one of an unknown format version is `none`: the page then
+    shows the release's grouped notes. `linked` says whether this server holds the tickets, so
+    cards can link to them; elsewhere the id is text."""
+    from app.services import release_story as story_svc
+
+    story = story_svc.read_story(instance_update.fetch_story(tag))
+    if story is None:
+        return {"state": "none", "tag": tag}
+    return {"state": "present", "tag": tag, "story": story,
+            "linked": story_svc.tickets_linked(db, story)}
+
+
 @router.get("/update-progress")
 def update_progress(_: User = Depends(get_current_user)):
     """Where the current Install is, read from the install log (GRPH-1298).

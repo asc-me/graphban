@@ -497,7 +497,7 @@ def _require_remover(*, agent_id, key_id, user_id) -> None:
         raise Validation("a link records who removed it")
 
 
-def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
+def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id, defer=None) -> bool:
     """True when this call set `removed_at`. A repeat changes nothing."""
     if link.removed_at is not None:
         return False
@@ -505,7 +505,7 @@ def _mark_removed(link: ProjectLink, *, agent_id, key_id, user_id) -> bool:
     link.removed_by_agent_id = agent_id
     link.removed_by_key_id = key_id
     link.removed_by_user_id = user_id
-    negotiations.stop_for_link(object_session(link), link.id)
+    negotiations.stop_for_link(object_session(link), link.id, defer=defer)
     return True
 
 
@@ -517,6 +517,7 @@ def remove(
     agent_id: str | None = None,
     key_id: str | None = None,
     user_id: str | None = None,
+    defer=None,
 ) -> tuple[ProjectLink, bool]:
     """Mark this direction removed. The bool is whether this call did it.
 
@@ -533,7 +534,8 @@ def remove(
     found = _existing(db, from_project_id, to_project_id)
     if found is None:
         raise NotFound(_absent(from_project_id, to_project_id))
-    changed = _mark_removed(found, agent_id=agent_id, key_id=key_id, user_id=user_id)
+    changed = _mark_removed(found, agent_id=agent_id, key_id=key_id, user_id=user_id,
+                            defer=defer)
     if changed:
         db.commit()
         db.refresh(found)
