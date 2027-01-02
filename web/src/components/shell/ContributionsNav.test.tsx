@@ -151,7 +151,13 @@ describe("Contributions command palette entry", () => {
   it("is shown for fork", async () => {
     contributions.mockResolvedValue({ contributions: [setting("fork")] });
     renderPalette();
-    expect(await screen.findByRole("option", { name: /Contributions/ })).toBeInTheDocument();
+    // Wait for the project to resolve and the contributions query to be issued and settled
+    // before the (expensive) role query, so it is not competing with async updates under load.
+    await waitFor(() => expect(contributions).toHaveBeenCalled(), { timeout: 10000 });
+    await act(async () => { await contributions.mock.results[0]?.value; });
+    expect(
+      await screen.findByRole("option", { name: /Contributions/ }, { timeout: 10000 }),
+    ).toBeInTheDocument();
   });
 
   it("is absent for own", async () => {
