@@ -1,0 +1,224 @@
+"""GRPH-3775: a ticket whose branch disagrees with its pull request is corrected or stuck.
+
+A review row that names a branch which is not on the remote used to log
+`review_branch_mismatch` and start no reviewer, leaving the item in review silently.
+The drain now corrects the ticket to the open drain PR's branch when the recorded one
+does not exist, leaves an existing branch alone and writes the disagreement and remedy
+on the ticket, refuses a branch named after a rework folder whose checkout is on another
+branch, and counts a review left without a reviewer as stuck with the reason.
+"""
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+from gbfleet import propose as propose_mod
+from gbfleet import until as until_mod
+from gbfleet import until_merge
+from gbfleet import worktree as wt_mod
+from gbfleet.until import _ci_attested
+
+PR_URL = "https://github.com/o/r/pull/900"
+
+
+class _Planner:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict]] = []
+        self.posts: list[dict] = []
+
+    def call(self, tool, /, **args):
+        self.calls.append((tool, args))
+        return {}
+
+    def post_observation(self, **payload):
+        self.posts.append(payload)
+        return {"recorded": True}
+
+
+def _git(cwd: Path, *args: str, check: bool = True) -> str:
+    done = subprocess.run(
+        ["git", *args], cwd=str(cwd), capture_output=True, text=True, check=check)
+    return (done.stdout or "").strip()
+
+
+def _repo(tmp_path: Path, *, remote: bool = False) -> Path:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q", "-b", "main")
+    _git(repo, "config", "user.email", "t@t.t")
+    _git(repo, "config", "user.name", "t")
+    (repo / "README.md").write_text("base\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", "base")
+    if remote:
+        bare = tmp_path / "remote.git"
+        bare.mkdir()
+        _git(bare, "init", "--bare", "-q")
+        _git(repo, "remote", "add", "origin", str(bare))
+        _git(repo, "push", "-q", "-u", "origin", "main")
+    return repo
+
+
+def _branch(repo: Path, name: str, parent: str = "main", *, push: bool = False) -> str:
+    _git(repo, "checkout", "-q", "-B", name, parent)
+    (repo / f"{name.replace('/', '_')}.txt").write_text(name + "\n")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-qm", name)
+    sha = _git(repo, "rev-parse", "HEAD")
+    if push:
+        _git(repo, "push", "-q", "-u", "origin", name)
+    _git(repo, "checkout", "-q", "main")
+    return sha
+
+
+def _pr_row(branch: str, pr_branch: str, url: str = PR_URL, **extra) -> dict:
+    row = {
+        "id": "GRPH-3775",
+        "status": "review",
+        "branch": branch,
+        "pr": url,
+        "evidence": [{
+            "kind": "url", "url": url,
+            "detail": f"draft PR opened by gbfleet for {pr_branch}",
+        }],
+    }
+    row.update(extra)
+    return row
+
+
+def _wire_pr(monkeypatch, pr_branch: str, head: str, *, state: str = "OPEN") -> None:
+    monkeypatch.setattr(propose_mod, "view", lambda *_a, **_k: ({
+        "state": state,
+        "headRefName": pr_branch,
+        "headRefOid": head,
+        "title": "GRPH-3775: a review never starts",
+        "body": f"Opened by `gbfleet` after reaping `{pr_branch}`.\n\nItems: GRPH-3775\n",
+    }, ""))
+
+
+def test_missing_ticket_branch_is_corrected_from_its_open_drain_pr(tmp_path, monkeypatch):
+    """Acceptance 1: the branch is not on the remote, an open drain PR is; correct and review.
+
+    Sabotage: make reconcile return before `_correct_review_branch`; the row stays on the
+    missing branch and is not ready for a reviewer.
+    """
+    repo = _repo(tmp_path, remote=True)
+    real = "gb/watch-prd-approved-shared-a0065d-9"
+    sha = _branch(repo, real, push=True)
+    row = _pr_row("gb/watch-prd-approved-shared-9-bounce", real)
+    _wire_pr(monkeypatch, real, sha)
+    planner = _Planner()
+    asked: list[str] = []
+    monkeypatch.setattr(until_merge, "ci_verdict",
+                        lambda _repo, branch: (asked.append(branch) or ("green", sha, "")))
+    events: list[tuple] = []
+    monkeypatch.setattr(until_merge.observe, "emit",
+                        lambda ev, **kw: events.append((ev, kw)))
+
+    ready, waiting, blocked = _ci_attested(
+        [row], repo, set(), planner=planner, agent_id="GRPH-P1")
+
+    assert ready == [row] and waiting == [] and blocked == []
+    assert row["branch"] == real
+    assert asked == [real]
+    updates = [args for tool, args in planner.calls if tool == "update_item"]
+    assert updates and updates[0]["branch"] == real
+    assert "is not on the remote" in updates[0]["evidence"][0]["detail"]
+    assert any(ev == "review_branch_corrected" for ev, _ in events)
+
+
+def test_existing_ticket_branch_that_differs_is_left_and_the_ticket_says_what_to_do(
+    tmp_path, monkeypatch,
+):
+    """Acceptance 2: the branch exists and differs; nothing changes, the ticket says why.
+
+    Sabotage: skip `_note_branch_mismatch_on_ticket`; the ticket carries no remedy and the
+    row is not counted as stuck.
+    """
+    repo = _repo(tmp_path)
+    ticket = "gb/ticket-branch"
+    other = "gb/pr-branch"
+    ticket_sha = _branch(repo, ticket)
+    other_sha = _branch(repo, other)
+    row = _pr_row(ticket, other)
+    _wire_pr(monkeypatch, other, other_sha)
+    planner = _Planner()
+    monkeypatch.setattr(until_merge, "ci_verdict",
+                        lambda _repo, branch: ("green", ticket_sha, ""))
+    monkeypatch.setattr(until_merge.observe, "emit", lambda *_a, **_k: None)
+
+    _ci_attested([row], repo, set(), planner=planner, agent_id="GRPH-P1")
+
+    assert row["branch"] == ticket
+    updates = [args for tool, args in planner.calls if tool == "update_item"]
+    assert updates and "branch" not in updates[0]
+    note = updates[0]["evidence"][0]["detail"]
+    assert ticket in note and other in note
+    assert "Point the ticket at" in note and "move the pull request back" in note
+    assert until_merge.ci_unattestable(row)
+    stuck = until_merge.ci_stuck_detail(row)
+    assert "review branch mismatch" in stuck
+    assert ticket in stuck and other in stuck
+
+
+def test_rework_folder_branch_is_not_accepted_from_a_worktree_on_another_branch(
+    tmp_path, monkeypatch,
+):
+    """Acceptance 3: `gb/<wave>-<slot>-bounce` is a folder, not the branch it is checked out on.
+
+    Sabotage: drop `worktree_folder_branch` from reconcile; the folder-named branch is
+    accepted even though the `-bounce` checkout is on `gb/wave-host-9`.
+    """
+    repo = _repo(tmp_path)
+    real = "gb/wave-host-9"
+    bounce_folder = tmp_path / "wave-9-bounce"
+    _git(repo, "worktree", "add", "-q", "-b", real, str(bounce_folder), "main")
+    # The bogus folder-named branch even exists as a ref, which makes the old existence
+    # test accept it. The child's worktree is on `real`, so the folder name is refused.
+    _git(repo, "branch", "gb/wave-9-bounce", "main")
+    sha = _git(repo, "rev-parse", real)
+
+    assert wt_mod.worktree_folder_branch(repo, "gb/wave-9-bounce") == real
+    assert wt_mod.worktree_folder_branch(repo, real) == ""
+
+    row = _pr_row("gb/wave-9-bounce", real)
+    _wire_pr(monkeypatch, real, sha)
+    planner = _Planner()
+    monkeypatch.setattr(until_merge, "ci_verdict",
+                        lambda _repo, branch: ("green", sha, ""))
+    monkeypatch.setattr(until_merge.observe, "emit", lambda *_a, **_k: None)
+
+    ready, waiting, blocked = _ci_attested(
+        [row], repo, set(), planner=planner, agent_id="GRPH-P1")
+
+    assert ready == [row] and waiting == [] and blocked == []
+    assert row["branch"] == real
+    updates = [args for tool, args in planner.calls if tool == "update_item"]
+    assert updates and updates[0]["branch"] == real
+    assert "worktree folder" in updates[0]["evidence"][0]["detail"]
+
+
+def test_a_review_left_without_a_reviewer_is_counted_stuck_with_the_reason(
+    tmp_path, monkeypatch,
+):
+    """Acceptance 4: a missing branch with no drain PR is stuck, naming the reason.
+
+    Sabotage: return the row as ready instead of waiting; a reviewer is spawned for a
+    branch nobody can read and the drain reports unsigned instead of citing the reason.
+    """
+    repo = _repo(tmp_path, remote=True)
+    row = {"id": "GRPH-3775", "status": "review", "branch": "gb/never-existed"}
+    planner = _Planner()
+    monkeypatch.setattr(until_merge.observe, "emit", lambda *_a, **_k: None)
+
+    ready, waiting, blocked = _ci_attested(
+        [row], repo, set(), planner=planner, agent_id="GRPH-P1")
+
+    assert ready == [] and waiting == [row] and blocked == []
+    updates = [args for tool, args in planner.calls if tool == "update_item"]
+    assert updates
+    note = updates[0]["evidence"][0]["detail"]
+    assert "is not on the remote" in note and "no reviewer can read it" in note
+    assert until_merge.ci_unattestable(row)
+    assert "review branch mismatch" in until_merge.ci_stuck_detail(row)
+    assert "gb/never-existed" in until_merge.ci_stuck_detail(row)

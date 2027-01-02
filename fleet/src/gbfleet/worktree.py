@@ -1986,6 +1986,36 @@ def worktree_holding(repo: Path | str, branch: str) -> Path | None:
     return None
 
 
+def worktree_folder_branch(repo: Path | str, branch: str) -> str:
+    """The branch a worktree is on when `branch` names that worktree's folder, else "".
+
+    A child that registered `gb/<folder>` where `<folder>` is the worktree directory it
+    ran in (a rework `<wave>-<slot>-bounce` folder, say) named no branch: the checkout is
+    actually on another branch. Return that branch so a caller can refuse the folder name
+    and work from what git has checked out there. A real branch, or a folder no worktree
+    of this repository occupies, answers "".
+    """
+    name = (branch or "").strip()
+    if not name.startswith(BRANCH_PREFIX):
+        return ""
+    folder = name[len(BRANCH_PREFIX):]
+    if not folder or "/" in folder or "\\" in folder:
+        return ""
+    try:
+        out = _git(repo, "worktree", "list", "--porcelain", check=False)
+    except (OSError, subprocess.SubprocessError, GitError):
+        return ""
+    current = ""
+    for line in out.splitlines():
+        if line.startswith("worktree "):
+            current = line.split(" ", 1)[1].strip()
+        elif line.startswith("branch refs/heads/") and current:
+            actual = line.split("refs/heads/", 1)[1].strip()
+            if Path(worktree_key(current)).name == folder and actual and actual != name:
+                return actual
+    return ""
+
+
 def holds_branch_tip(repo: Path | str, branch: str, worktree: Path) -> bool:
     """True when `worktree`'s HEAD is the local tip of `branch` (GRPH-2031).
 

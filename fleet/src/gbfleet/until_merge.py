@@ -590,12 +590,16 @@ def _latest_refusal(row: dict) -> str:
 
 
 def ci_unattestable(row: dict) -> bool:
-    """GRPH-1409. The newest `done` refusal on this row is `pr_ci_not_green` after the cooldown.
+    """GRPH-1409. The newest `done` refusal on this row is `pr_ci_not_green` after the cooldown,
+    or the row is held by a branch mismatch that leaves no reviewer able to read it.
 
     Silence from CI past the cooldown does not change on its own, so another reviewer would
     only be refused the same way. Only that wording counts: a CI run that FAILED is a bounce
-    a reviewer can make, so it keeps its reviewer.
+    a reviewer can make, so it keeps its reviewer. A branch mismatch note naming the row's
+    current branch is the same dead end until a person corrects the branch or the PR.
     """
+    if branch_mismatch_note(row):
+        return True
     detail = _latest_refusal(row)
     return (detail.startswith(_REFUSED_AT_DONE + "pr_ci_not_green)")
             and "cooldown over" in detail)
@@ -644,6 +648,10 @@ def _name_ci_stuck(report: Report, ci_stuck: list[dict]) -> Report:
 
 
 def ci_stuck_detail(row: dict) -> str:
+    note = branch_mismatch_note(row)
+    if note:
+        reason = note[len(BRANCH_MISMATCH_MARKER):].strip()
+        return f"{row.get('id')}: review branch mismatch: {reason[:500]}"
     detail = _latest_refusal(row).split("): ", 1)[-1]
     return (f"{row.get('id')}: sign_off refused pr_ci_not_green ({detail[:300]}); another "
             "reviewer cannot clear it — needs a CI attestation or an owner close")
@@ -1143,6 +1151,271 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     return True
 
 
+#: The ticket note recording a review branch that disagrees with its pull request, or is
+#: gone. A row left without a reviewer for this reason is counted as stuck, with this text.
+BRANCH_MISMATCH_MARKER = "gbfleet: review branch mismatch: "
+#: The ticket note written when the branch is corrected to an open drain pull request's head.
+BRANCH_CORRECTED_MARKER = "gbfleet: branch corrected: "
+
+
+def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
+    """`exists`, `missing` or `unknown` for `branch` in this clone and its remote.
+
+    A branch only on the remote exists: the review reads it through `branch_ref`. A branch
+    on neither, with the remote answering, is missing. A repo that is not a checkout, git
+    that raises, or a remote that could not be asked is `unknown`, never missing: an absent
+    answer is not evidence the branch never existed.
+    """
+    if not branch:
+        return "missing"
+    try:
+        if not Path(repo).is_dir():
+            return "unknown"
+        if wt_mod.branch_exists(Path(repo), branch):
+            return "exists"
+        named = wt_mod.remote_name(repo, branch)
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        return "unknown"
+    if not named.known:
+        return "unknown"
+    return "exists" if named.exists else "missing"
+
+
+def branch_mismatch_note(row: dict) -> str:
+    """The newest branch-mismatch note naming this row's CURRENT branch, or "".
+
+    A newer drain PR receipt naming the current branch supersedes an older mismatch note:
+    that is the new PR the drain opened for a rebuilt item's branch, and the disagreement
+    it recorded against the old PR is no longer this row's gate.
+    """
+    branch = str(row.get("branch") or "").strip()
+    for entry in reversed(row.get("evidence") or []):
+        if not isinstance(entry, dict):
+            continue
+        detail = str(entry.get("detail") or "")
+        if entry.get("kind") == "url" and branch:
+            from . import propose as propose_mod
+            if propose_mod._receipt_branch(detail) == branch:
+                return ""
+            continue
+        if entry.get("kind") != "note" or not detail.startswith(BRANCH_MISMATCH_MARKER):
+            continue
+        named = re.search(r"item\.branch `([^`]+)`", detail)
+        if branch and named and named.group(1) != branch:
+            continue
+        return detail
+    return ""
+
+
+def _pr_is_open(pr: dict) -> bool:
+    state = str(pr.get("state") or "").strip().upper()
+    return state in ("", "OPEN")
+
+
+def _pr_made_by_drain(row: dict, url: str, pr: dict, propose_mod) -> bool:
+    """Whether `pr` is a pull request gbfleet opened for this item.
+
+    The supervisor's receipt says `draft PR opened by gbfleet for <branch>`; the PR body
+    `Opened by \\`gbfleet\\`` with the item named is the other form. A PR linked without
+    either is not known to be the drain's, and is left for a person to resolve.
+    """
+    for entry in row.get("evidence") or []:
+        if not isinstance(entry, dict) or entry.get("kind") != "url":
+            continue
+        if str(entry.get("url") or "").strip() != url:
+            continue
+        detail = str(entry.get("detail") or "")
+        if "gbfleet" in detail.lower() or propose_mod._receipt_branch(detail):
+            return True
+    text = f"{pr.get('title') or ''}\n{pr.get('body') or ''}"
+    if "gbfleet" not in text.lower():
+        return False
+    item = str(row.get("id") or "").strip()
+    return _pr_text_names_item(pr, item) or (bool(item) and _names_token(text, item))
+
+
+def _post_item_note(planner, agent_id: str, row: dict, detail: str,
+                    key: tuple | None = None, logged: set | None = None) -> bool:
+    """Record one evidence note on the ticket. True when this call posted it.
+
+    The in-memory row carries the note too, so the same pass reads the reason that the
+    next server listing will carry. A note already in the row's evidence is not posted
+    again.
+    """
+    item = str(row.get("id") or "").strip()
+    call = getattr(planner, "call", None)
+    if planner is None or not callable(call) or not item:
+        return False
+    existing = [
+        str(entry.get("detail") or "") for entry in row.get("evidence") or []
+        if isinstance(entry, dict)
+    ]
+    if detail in existing:
+        return False
+    if key is not None and logged is not None and key in logged:
+        return False
+    args: dict = {"id": item, "evidence": [{"kind": "note", "detail": detail}]}
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_branch_note_refused", item=item, detail=f"{item}: {detail}; {exc}")
+        return False
+    evidence = list(row.get("evidence") or [])
+    evidence.append({"kind": "note", "detail": detail})
+    row["evidence"] = evidence
+    if key is not None and logged is not None:
+        logged.add(key)
+    return True
+
+
+def _correct_review_branch(planner, agent_id: str, row: dict, old_branch: str,
+                           pr_branch: str, url: str, why: str, logged: set | None) -> bool:
+    """Point the ticket's `branch` at `pr_branch`. True when the write landed."""
+    item = str(row.get("id") or "").strip()
+    call = getattr(planner, "call", None)
+    if planner is None or not callable(call) or not item or not pr_branch:
+        return False
+    key = ("review_branch_corrected", item, old_branch, pr_branch)
+    if logged is not None and key in logged:
+        row["branch"] = pr_branch
+        return True
+    detail = (f"{BRANCH_CORRECTED_MARKER}item.branch `{old_branch}` {why}; "
+              f"pull request {url} is on `{pr_branch}` — ticket branch set to `{pr_branch}`.")
+    args: dict = {
+        "id": item,
+        "branch": pr_branch,
+        "evidence": [{"kind": "note", "detail": detail}],
+    }
+    if agent_id:
+        args["agent_id"] = agent_id
+    try:
+        call("update_item", **args)
+    except (ToolFailed, NotPermitted, ServerUnreachable) as exc:
+        observe.emit("review_branch_correct_refused", item=item, branch=old_branch,
+                     detail=f"{item}: could not point branch `{old_branch}` at `{pr_branch}`: {exc}")
+        return False
+    row["branch"] = pr_branch
+    evidence = list(row.get("evidence") or [])
+    evidence.append({"kind": "note", "detail": detail})
+    row["evidence"] = evidence
+    if logged is not None:
+        logged.add(key)
+    observe.emit("review_branch_corrected", item=item, branch=old_branch,
+                 pr_branch=pr_branch,
+                 detail=f"{item}: branch corrected from {old_branch} to {pr_branch}; {why}")
+    return True
+
+
+def _note_branch_mismatch_on_ticket(planner, agent_id: str, row: dict, item_branch: str,
+                                    item_head: str, pr_branch: str, pr_head: str,
+                                    url: str, logged: set | None) -> None:
+    """Post the disagreement and remedy on the ticket once per pair of heads."""
+    item = str(row.get("id") or "").strip()
+    detail = (
+        f"{BRANCH_MISMATCH_MARKER}item.branch `{item_branch}` exists and differs from "
+        f"pull request {url} on `{pr_branch}`@{(pr_head or '?')[:12]}; nothing changed. "
+        f"Point the ticket at `{pr_branch}` or move the pull request back to `{item_branch}`."
+    )
+    key = ("review_branch_mismatch_note", item,
+           f"{item_branch}@{item_head[:12]}|{pr_branch}@{pr_head[:12]}")
+    if _post_item_note(planner, agent_id, row, detail, key, logged):
+        observe.emit("review_branch_mismatch_ticket", item=item, branch=item_branch,
+                     pr_branch=pr_branch, detail=detail)
+
+
+def _note_missing_branch_on_ticket(planner, agent_id: str, row: dict, item_branch: str,
+                                   url: str, pr_branch: str, logged: set | None) -> None:
+    """Post why a missing branch left the review without a reviewer."""
+    item = str(row.get("id") or "").strip()
+    if pr_branch:
+        reason = (
+            f"item.branch `{item_branch}` is not on the remote while the linked pull request "
+            f"{url} is on `{pr_branch}`; no reviewer can read it. Correct the ticket's branch "
+            f"to `{pr_branch}` or restore `{item_branch}`."
+        )
+    else:
+        reason = (
+            f"item.branch `{item_branch}` is not on the remote and no open drain pull request "
+            f"gives another branch; no reviewer can read it. Correct the ticket's branch or "
+            f"reopen its pull request."
+        )
+    detail = BRANCH_MISMATCH_MARKER + reason
+    key = ("review_branch_missing_note", item, f"{item_branch}|{url}|{pr_branch}")
+    if _post_item_note(planner, agent_id, row, detail, key, logged):
+        observe.emit("review_branch_missing_ticket", item=item, branch=item_branch,
+                     pr_branch=pr_branch, detail=detail)
+
+
+def reconcile_review_branch(repo: Path, row: dict, *, planner=None, agent_id: str = "",
+                            logged: set | None = None) -> bool:
+    """Correct or annotate a review row whose branch disagrees with its pull request.
+
+    - When the ticket's branch does not exist here or on the remote, or is named after a
+      worktree folder whose checkout is on another branch, and an open pull request the
+      drain opened for this item is on another branch: the ticket's branch is corrected to
+      the PR branch, and the row follows so the review gate reads it and a reviewer starts.
+    - When the ticket's branch exists and differs from the PR head that does not descend
+      from it: nothing is changed; the ticket gets a note naming both branches and what to
+      do, and the row is counted as stuck with that reason.
+    - A branch named after a rework folder (`gb/<wave>-<slot>-bounce`) is not accepted
+      from a child whose worktree is on another branch (GRPH-3775).
+    """
+    item_branch = str(row.get("branch") or "").strip()
+    item = str(row.get("id") or "").strip()
+    if not item or not item_branch:
+        return False
+    try:
+        folder_branch = wt_mod.worktree_folder_branch(repo, item_branch)
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        folder_branch = ""
+    folder_named = bool(folder_branch and folder_branch != item_branch)
+    state = _branch_exists_on_remote_or_local(repo, item_branch)
+    if state == "unknown" and not folder_named:
+        return False
+    absent = state == "missing" or folder_named
+    url = _recorded_pr_url(row)
+    if not url:
+        if absent:
+            _note_missing_branch_on_ticket(planner, agent_id, row, item_branch, "", "", logged)
+        return False
+    from . import propose as propose_mod
+    try:
+        pr, _err = propose_mod.view(repo, url)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        pr = None
+    if not isinstance(pr, dict):
+        if absent:
+            _note_missing_branch_on_ticket(planner, agent_id, row, item_branch, url, "", logged)
+        return False
+    pr_branch = str(pr.get("headRefName") or "").strip()
+    pr_head = str(pr.get("headRefOid") or "").strip()
+    open_pr = _pr_is_open(pr)
+    if absent:
+        if (open_pr and pr_branch and pr_branch != item_branch
+                and _pr_made_by_drain(row, url, pr, propose_mod)):
+            why = (
+                f"names the worktree folder of `{folder_branch}`, not a branch"
+                if folder_named else "is not on the remote"
+            )
+            return _correct_review_branch(
+                planner, agent_id, row, item_branch, pr_branch, url, why, logged)
+        _note_missing_branch_on_ticket(
+            planner, agent_id, row, item_branch, url, pr_branch if open_pr else "", logged)
+        return False
+    if not pr_branch or pr_branch == item_branch:
+        return False
+    if not open_pr:
+        return False
+    item_head = _tip(repo, item_branch)
+    if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
+        return False
+    _note_branch_mismatch_on_ticket(
+        planner, agent_id, row, item_branch, item_head, pr_branch, pr_head, url, logged)
+    return False
+
+
 #: Tail of the blocker `block_unpushable` writes (GRPH-2824). The server reads it too
 #: (`delegation.PUSH_HOLD_MARK`): this block is about the drain's token, so it does not end
 #: the builder's attempt as a failure.
@@ -1313,8 +1586,9 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
     ready: list[dict] = []
     waiting: list[dict] = []
     for row in rows:
-        branch = str(row.get("branch") or "")
         item = str(row.get("id") or "")
+        reconcile_review_branch(repo, row, planner=planner, agent_id=agent_id, logged=logged)
+        branch = str(row.get("branch") or "")
         superseded = bool(branch and _linked_pr(row)
                           and _linked_pr_is_superseded(repo, row, branch))
         # The third clause is the reviewer shortcut. The proposal pass does not use it:
@@ -2240,6 +2514,15 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
     blocked: list[dict] = []
     for row in rows:
         item = str(row.get("id") or "")
+        reconcile_review_branch(repo, row, planner=planner, agent_id=agent_id, logged=logged)
+        stuck_note = branch_mismatch_note(row)
+        if stuck_note and (" is not on the remote" in stuck_note
+                           or "names the worktree folder" in stuck_note):
+            # The branch a reviewer would read does not exist. It waits (and the next
+            # listing counts it as stuck through `ci_unattestable`) rather than spawning
+            # a reviewer who can only report it unreadable.
+            waiting.append(row)
+            continue
         # GRPH-1770: CI for a recorded PR whose head is another branch is that head's,
         # not `item.branch`. A head that does not descend stays on `item.branch` and
         # is named; it is not skipped in silence.
