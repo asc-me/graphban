@@ -40,7 +40,7 @@ export function StoryCardView({ card, linked, hosted, wide }: {
       className={`flex min-w-0 overflow-hidden rounded-[12px] border border-line bg-surface ${
         wide ? "flex-col sm:flex-row sm:items-stretch" : "flex-col"}`}>
       {pictureUsable(card.picture) && card.picture ? (
-        <div className={`flex min-w-0 items-center justify-center bg-bg p-3 ${wide ? "sm:w-1/2" : "w-full"}`}>
+        <div className={`flex min-h-0 min-w-0 flex-1 items-stretch bg-bg p-3 ${wide ? "sm:w-1/2" : "w-full"}`}>
           <ReleaseStoryPicture picture={card.picture} />
         </div>
       ) : null}
@@ -68,11 +68,13 @@ export function ReleaseStoryPage({ tag, notesView }: { tag: string; notesView: R
   const notesBlock = notesView;
   if (!story || data?.state !== "present") return <div data-testid="story-none">{notesBlock}</div>;
   const linked = data.linked;
+  const tickets = story.cards.length;
   const sentBack = story.cards.filter((c) => c.send_backs > 0).length;
+  const notSentBack = tickets - sentBack;
   const sentence = sentBack
-    ? `${sentBack} of ${story.cards.length} sent back by review at least once.`
+    ? `${sentBack} of ${tickets} sent back by review at least once.`
     : "None sent back by review.";
-  const dotsText = `${story.cards.length} tickets, ${sentBack} sent back by review. ${sentence}`;
+  const dotsText = `${tickets} tickets, ${sentBack} sent back by review. ${sentence}`;
   const cards = story.cards.filter((c) => show === "All" || c.group === show);
   const large = cards.filter((c) => c.large && c.group !== "Under the hood");
   const small = cards.filter((c) => !c.large && c.group !== "Under the hood");
@@ -83,7 +85,7 @@ export function ReleaseStoryPage({ tag, notesView }: { tag: string; notesView: R
       <header className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 data-testid="story-headline" className="text-[56px] font-semibold leading-none tracking-tight">
-            {story.totals.tickets} {story.totals.tickets === 1 ? "ticket" : "tickets"}.
+            {tickets} {tickets === 1 ? "ticket" : "tickets"}.
           </h1>
           <p data-testid="story-totals" className="mt-2 text-body text-muted-2">
             {story.release}: {sentence}
@@ -92,9 +94,15 @@ export function ReleaseStoryPage({ tag, notesView }: { tag: string; notesView: R
             className="mt-3 flex max-w-[640px] flex-wrap gap-1">
             {story.cards.map((c) => (
               <span key={c.ticket} data-dot={c.send_backs > 0 ? "sent-back" : "clean"}
-                className={`h-2.5 w-2.5 rounded-full ${c.send_backs > 0 ? "bg-danger" : "bg-accent"}`} />
+                className={`h-2.5 w-2.5 rounded-full ${c.send_backs > 0
+                  ? "bg-accent"
+                  : "border-2 border-control bg-transparent"}`} />
             ))}
           </div>
+          <p data-testid="story-dots-caption" className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-small">
+            <span><b className="font-semibold text-accent">{sentBack}</b> sent back, then fixed</span>
+            <span className="text-muted-2"><b className="font-semibold text-fg">{notSentBack}</b> not sent back</span>
+          </p>
         </div>
         <button type="button" className="text-small text-accent underline" aria-expanded={plain}
           onClick={() => setPlain((v) => !v)}>

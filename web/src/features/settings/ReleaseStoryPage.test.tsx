@@ -94,19 +94,33 @@ it("hosted ticket links use /p/:tag/triage", async () => {
 
 it("opens with the ticket count, a sentence and one dot per ticket, marking sent-back ones", async () => {
   const cards = [card(1, { send_backs: 2 }), card(2, { send_backs: 0 }), card(3, { send_backs: 0 })];
-  show({ state: "present", tag: "v", linked: false, story: story(cards) });
+  const payload = story(cards);
+  payload.totals.tickets = 99;
+  show({ state: "present", tag: "v", linked: false, story: payload });
   expect(await screen.findByTestId("story-headline")).toHaveTextContent("3 tickets.");
+  expect(screen.getByTestId("story-headline")).not.toHaveTextContent("99");
   expect(screen.getByTestId("story-totals")).toHaveTextContent("1 of 3 sent back by review");
   const dots = screen.getByTestId("story-dots");
   expect(dots.querySelectorAll("[data-dot]")).toHaveLength(3);
+  const sent = dots.querySelector('[data-dot="sent-back"]');
+  const clean = dots.querySelector('[data-dot="clean"]');
   expect(dots.querySelectorAll('[data-dot="sent-back"]')).toHaveLength(1);
+  expect(sent?.className).toContain("bg-accent");
+  expect(sent?.className).not.toContain("bg-danger");
+  expect(clean?.className).toContain("border-control");
+  expect(clean?.className).not.toContain("bg-accent");
   expect(dots).toHaveAttribute("aria-label", expect.stringContaining("3 tickets, 1 sent back"));
+  const caption = screen.getByTestId("story-dots-caption");
+  expect(caption).toHaveTextContent("1 sent back, then fixed");
+  expect(caption).toHaveTextContent("2 not sent back");
 });
 
 it("says none were sent back when no ticket was", async () => {
   show({ state: "present", tag: "v", linked: false, story: story([card(1, { send_backs: 0 }), card(2, { send_backs: 0 })]) });
   expect(await screen.findByTestId("story-totals")).toHaveTextContent("None sent back by review.");
   expect(screen.getByTestId("story-dots").querySelectorAll('[data-dot="sent-back"]')).toHaveLength(0);
+  expect(screen.getByTestId("story-dots-caption")).toHaveTextContent("0 sent back, then fixed");
+  expect(screen.getByTestId("story-dots-caption")).toHaveTextContent("2 not sent back");
 });
 
 it("a card whose picture cannot be drawn shows without a picture", async () => {

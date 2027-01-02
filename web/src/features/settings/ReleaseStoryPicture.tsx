@@ -233,8 +233,8 @@ export function ReleaseStoryPicture({ picture }: { picture: Picture }) {
   if (!pictureUsable(picture)) return null;
   const text = describePicture(picture);
   return (
-    <figure data-testid="story-picture" data-template={picture.template} className="m-0 w-full">
-      <div aria-hidden className="flex min-h-[220px] w-full items-stretch rounded-[8px] bg-bg p-3">
+    <figure data-testid="story-picture" data-template={picture.template} className="m-0 flex h-full w-full min-w-0 flex-col">
+      <div aria-hidden className="flex h-full min-h-[220px] w-full flex-1 items-stretch rounded-[8px] bg-bg p-3">
         <Drawing picture={picture} />
       </div>
       <figcaption className="sr-only" data-testid="story-picture-text">{text}</figcaption>
