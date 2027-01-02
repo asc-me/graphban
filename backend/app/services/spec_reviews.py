@@ -178,8 +178,9 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         independent=bool(independent), not_true=_not_true(not_true),
         decisions=[str(d).strip() for d in (decisions or []) if str(d).strip()],
         section_hashes=_section_hashes(docs.body_text(rows[-1])))
-    db.add(row)
     parsed = _findings(findings)
+    row.submitted_fingerprints = [_fingerprint(f["severity"], f["summary"]) for f in parsed]
+    db.add(row)
     # Flush so the review row exists before findings reference it.
     db.flush()
     for f in parsed:
@@ -200,7 +201,49 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         if f["severity"] in AUTO_FILED:
             _file_fix(db, finding)
     db.commit()
-    return _view(row)
+    return {**_view(row), **_read_scope(db, row)}
+
+
+def _finding_scope_row(f: SpecFinding, *, version_read: str | None = None) -> dict:
+    row = {"id": f.id, "severity": f.severity, "summary": f.summary,
+           "state": effective_state(f)}
+    if version_read is not None:
+        row["version_read"] = version_read
+    return row
+
+
+def _read_scope(db: Session, r: SpecReview) -> dict:
+    """What a review read and carried (GRPH-3469). With no earlier review every section was
+    read. After one, it read the sections whose text changed since that review plus every
+    finding still open. Open findings go in `rechecked`; only closed ones are carried
+    forward, marked with the version last read. A finding this review recorded again
+    (same fingerprint) is not carried."""
+    prev = db.scalars(select(SpecReview).where(
+        SpecReview.project_id == r.project_id, SpecReview.slug == r.slug,
+        SpecReview.created_at < r.created_at, SpecReview.id != r.id
+    ).order_by(SpecReview.created_at.desc())).first()
+    now = r.section_hashes or {}
+    empty = {"sections_read": sorted(h or "(introduction)" for h in now),
+             "rechecked": [], "carried_forward": [], "previous_version": None}
+    if prev is None:
+        return empty
+    then = prev.section_hashes or {}
+    read = sorted(h or "(introduction)" for h in set(now) | set(then)
+                  if now.get(h) != then.get(h))
+    older = db.scalars(select(SpecFinding).where(
+        SpecFinding.project_id == r.project_id, SpecFinding.slug == r.slug,
+        SpecFinding.review_id != r.id, SpecFinding.created_at <= r.created_at
+    ).order_by(SpecFinding.created_at, SpecFinding.id)).all()
+    submitted = set(r.submitted_fingerprints or [])
+    rechecked, carried = [], []
+    for f in older:
+        again = f.fingerprint in submitted
+        if effective_state(f) == "open" or again:
+            rechecked.append(_finding_scope_row(f))
+        else:
+            carried.append(_finding_scope_row(f, version_read=prev.spec_version))
+    return {"sections_read": read, "rechecked": rechecked, "carried_forward": carried,
+            "previous_version": prev.spec_version}
 
 
 def _fingerprint(severity: str, summary: str) -> str:
@@ -367,7 +410,7 @@ def security_review(db: Session, *, project_id: str, slug: str,
     rows = docs._spec_rows(db, project_id, slug)
     changed = (_changed_sections(db, project_id, slug, row)
                if rows and docs.spec_label(rows[-1]) != row.spec_version else [])
-    return {"title": "Security review", "status": "Reviewed", **_view(row),
+    return {"title": "Security review", "status": "Reviewed", **_view(row), **_read_scope(db, row),
             "current_version": docs.spec_label(rows[-1]) if rows else row.spec_version,
             "changed_sections": changed,
             "findings": [finding_view(f, details=include_details) for f in found]}
