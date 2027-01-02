@@ -1767,6 +1767,20 @@ export const api = {
   specSecurityReview: (projectId: string, slug: string) =>
     request<SpecSecurityReview>(
       `/specs/${encodeURIComponent(slug)}/security-review?project_id=${encodeURIComponent(projectId)}`),
+  /** GRPH-3476/GRPH-3477: the security review level and how often findings were marked right. */
+  specReviewLevel: (projectId: string) =>
+    request<SpecReviewLevel>(`/specs/reviews/level?project_id=${encodeURIComponent(projectId)}`),
+  setSpecReviewLevel: (projectId: string, level: SpecReviewLevel["level"]) =>
+    request<SpecReviewLevel>("/specs/reviews/level", {
+      method: "PUT", body: JSON.stringify({ project_id: projectId, level }) }),
+  rateSpecFinding: (projectId: string, slug: string, findingId: string, rating: string) =>
+    request<SpecSecurityFinding>(
+      `/specs/${encodeURIComponent(slug)}/security-review/findings/${encodeURIComponent(findingId)}/rating`,
+      { method: "POST", body: JSON.stringify({ project_id: projectId, rating }) }),
+  acceptSpecVerdictRisk: (projectId: string, slug: string, rule: string, reason: string, until: string) =>
+    request<{ rule: string; until: string }>(
+      `/specs/${encodeURIComponent(slug)}/security-review/verdicts/accept`,
+      { method: "POST", body: JSON.stringify({ project_id: projectId, rule, reason, until }) }),
   /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
   specStackIds: (projectId: string) =>
     request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
@@ -3130,7 +3144,16 @@ export interface SpecSecurityFinding {
   accepted_by: string | null;
   accepted_reason: string | null;
   accepted_until: string | null;
+  rating?: "right" | "wrong" | "not useful" | null;
   details?: string;
+}
+
+export interface SpecReviewLevel {
+  level: "off" | "advise" | "enforce";
+  source: "person" | "default";
+  set_by: string | null;
+  set_at: string | null;
+  ratings: { right: number; wrong: number; "not useful": number; unrated: number };
 }
 
 export interface SpecStackId { id: string; label: string; kind: string | null; link: string }
