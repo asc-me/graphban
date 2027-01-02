@@ -702,21 +702,37 @@ def accept_verdict_risk(db: Session, *, project_id: str, slug: str, rule: str, r
             "reason": reason.strip(), "until": until.isoformat()}
 
 
-def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[str]:
-    """What holds signing off a change at `commit`: a stored verdict of `differs` with no
-    accepted risk. Empty unless the project is at enforce. `not verified` holds nothing here."""
-    if not commit or review_level(db, project_id) != "enforce":
-        return []
-    now = datetime.now(timezone.utc)
+def _differs_holds(db: Session, project_id: str, rows, now: datetime) -> list[str]:
     holds: list[str] = []
-    for row in db.scalars(select(SpecChangeVerdict).where(
-            SpecChangeVerdict.project_id == project_id, SpecChangeVerdict.commit == commit)):
+    for row in rows:
         for v in row.verdicts or []:
             if v.get("verdict") == "differs" and not _accepted(
                     db, project_id, row.slug, v.get("rule", ""), now):
                 holds.append(f"{row.slug}: rule {v.get('rule')!r} differs "
                              f"({v.get('wrong')} is wrong) at {v.get('code_location')}")
     return holds
+
+
+def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[str]:
+    """What holds signing off a change at `commit`: a stored verdict of `differs` with no
+    accepted risk. Empty unless the project is at enforce. `not verified` holds nothing here.
+
+    Commits are compared with `same_commit`, so a 12-character SHA matches a stored 40-character
+    one. A missing commit at enforce still holds when the project has an open `differs`:
+    omitting the revision must not read as a clean sign-off."""
+    if review_level(db, project_id) != "enforce":
+        return []
+    now = datetime.now(timezone.utc)
+    rows = list(db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id)))
+    named = (commit or "").strip()
+    if not named:
+        holds = _differs_holds(db, project_id, rows, now)
+        if holds:
+            return ["sign-off at enforce names the reviewed commit"] + holds
+        return []
+    matched = [row for row in rows if items_svc.same_commit(row.commit, named)]
+    return _differs_holds(db, project_id, matched, now)
 
 
 def require_signoff_clear(db: Session, *, project_id: str, item_key: str,

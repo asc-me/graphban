@@ -71,11 +71,35 @@ def test_enforce_holds_when_the_required_review_was_not_made(db, pid):  # noqa: 
     assert holds and "not reviewed" in holds[0]
 
 
+DIFFERS = {"rule": "r1", "verdict": "differs", "code_location": "a.py", "wrong": "code"}
+FULL = ACCEPT_COMMIT
+SHORT = FULL[:12]
+
+
+def _store_differs(db, pid, commit):
+    sc.store_change_verdicts(db, project_id=pid, slug="auth-flow", commit=commit, verdicts=[
+        DIFFERS, {"rule": "r2", "verdict": "not verified", "reason": "no test"}])
+
+
+def _in_review(db, pid, *, head=""):
+    from app.services import items as items_svc
+
+    it = items_svc.create_item(db, project_id=pid, title="a slice", effort=1)
+    items_svc.update_item(db, item_id=it.id, status="review")
+    if head:
+        it.head_commit = head
+        db.commit()
+        db.refresh(it)
+    return it
+
+
+def _held(exc):
+    return isinstance(exc, errors.Refused) and exc.rule_id == "spec_review.signoff_held"
+
+
 def test_signoff_is_held_by_differs_at_enforce_and_released_by_accepting(db, pid):  # noqa: F811
     _idea(db, pid, SPEC)
-    sc.store_change_verdicts(db, project_id=pid, slug="auth-flow", commit="c1", verdicts=[
-        {"rule": "r1", "verdict": "differs", "code_location": "a.py", "wrong": "code"},
-        {"rule": "r2", "verdict": "not verified", "reason": "no test"}])
+    _store_differs(db, pid, "c1")
     assert reviews.signoff_holds(db, project_id=pid, commit="c1") == []  # advise
     _level(db, pid, "enforce")
     assert len(reviews.signoff_holds(db, project_id=pid, commit="c1")) == 1
@@ -90,6 +114,46 @@ def test_signoff_is_held_by_differs_at_enforce_and_released_by_accepting(db, pid
                                 reason="spec is wrong", until=SOON, actor="user:u1",
                                 role="admin")
     assert reviews.signoff_holds(db, project_id=pid, commit="c1") == []
+
+
+def test_signoff_holds_match_an_abbreviated_commit(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _store_differs(db, pid, FULL)
+    _level(db, pid, "enforce")
+    assert len(reviews.signoff_holds(db, project_id=pid, commit=SHORT)) == 1
+    assert len(reviews.signoff_holds(db, project_id=pid, commit=FULL)) == 1
+    assert reviews.signoff_holds(db, project_id=pid, commit=None)
+
+
+def test_fleet_sign_off_is_held_by_differs_at_enforce(db, pid):  # noqa: F811
+    """The hold is on the call, not only on `signoff_holds`. Omitting `commit` or
+    naming a 12-character SHA still refuses; accepting the risk releases it."""
+    from app.services import fleet as fleet_svc
+
+    _idea(db, pid, SPEC)
+    _store_differs(db, pid, FULL)
+    _level(db, pid, "enforce")
+    it = _in_review(db, pid, head=FULL)
+
+    with pytest.raises(errors.Refused) as omitted:
+        fleet_svc.sign_off(db, item_id=it.id, agent_id="GRPH-REVIEWER")
+    assert omitted.value.rule_id == "spec_review.signoff_held"
+
+    with pytest.raises(errors.Refused) as abbreviated:
+        fleet_svc.sign_off(db, item_id=it.id, agent_id="GRPH-REVIEWER", commit=SHORT)
+    assert abbreviated.value.rule_id == "spec_review.signoff_held"
+
+    with pytest.raises(errors.Refused) as full:
+        fleet_svc.sign_off(db, item_id=it.id, agent_id="GRPH-REVIEWER", commit=FULL)
+    assert full.value.rule_id == "spec_review.signoff_held"
+
+    reviews.accept_verdict_risk(db, project_id=pid, slug="auth-flow", rule="r1",
+                                reason="spec is wrong", until=SOON, actor="user:u1",
+                                role="admin")
+    try:
+        fleet_svc.sign_off(db, item_id=it.id, agent_id="GRPH-REVIEWER", commit=FULL)
+    except Exception as exc:
+        assert not _held(exc), exc
 
 
 def test_ratings_are_counted_and_only_a_person_rates(db, pid):  # noqa: F811

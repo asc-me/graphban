@@ -5704,9 +5704,12 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
         )
     # GRPH-3476. At enforce, a stored verdict of `differs` at the reviewed commit holds the
     # sign-off until the owner or an admin accepts the risk. Advise and off refuse nothing.
+    # `commit` is optional on this call: when it is left out, the item's recorded head is
+    # the revision under review, so omitting it cannot skip the hold.
     from app.services import spec_reviews as _spec_reviews
+    held_at = (commit or "").strip() or (items_svc.review_commit(item) or "").strip() or None
     _spec_reviews.require_signoff_clear(db, project_id=item.project_id, item_key=item.key,
-                                        commit=commit)
+                                        commit=held_at)
     # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
     # is saved on the item, nothing is posted, and the item waits for a review of the new head.
     from app.services import pr_verdict
