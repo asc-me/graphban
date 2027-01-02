@@ -234,11 +234,14 @@ tickets is not compared, and a planner task claims no capability leaf. Four numb
 with no combined score:
 
 - **coverage**: the share of the PRD's buildable sections that some ticket names.
-- **files**: the share of the changed files that some ticket names, less the share of named files
-  that did not change, never below 0.
+- **files**: the share of the changed files that already existed (the paths in `graph.txt`) that
+  some ticket names, less the share of named existing files that did not change, never below 0. A
+  named path not in `graph.txt` neither helps nor hurts; new files may be named but are not scored.
 - **order**: the share of dependent pairs of work that are in one ticket or in order. Two pieces
   of work are dependent when the merges that did them changed the same function. A piece of work
-  is found by the tickets that name a file only its merge changed. A pair in the wrong order is a
+  is found by the tickets that name a file only its merge changed; when no ticket is labelled with
+  its section, by the tickets that name the most of its existing files (one ticket may hold two
+  sections; the missing section still lowers coverage). A pair in the wrong order is a
   miss for that pair only.
 - **size**: the share of tickets no larger than the large size (15 files).
 
