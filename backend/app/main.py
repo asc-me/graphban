@@ -203,6 +203,16 @@ async def lifespan(app: FastAPI):
         logger.warning("flow stage retention pass failed; expired rows stay until the next "
                        "boot", exc_info=True)
 
+    # GRPH-3731: the kept instruction text is deleted 180 days after its last use.
+    try:
+        from app.services import agent_instructions as instructions_svc
+
+        with SessionLocal() as _idb:
+            instructions_svc.purge_expired(_idb)
+    except Exception:  # noqa: BLE001
+        logger.warning("instruction text retention pass failed; expired text stays until the "
+                       "next boot", exc_info=True)
+
     # GRPH-3688: migration 0374 moved attempts between size bands; rebuild those weeks now.
     try:
         from app.services import harness as harness_svc

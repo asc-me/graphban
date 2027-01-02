@@ -474,6 +474,8 @@ class Child:
     #: GRPH-2981. Seconds spent preparing the worktree before launch; None when not measured
     #: (an adopted child). Not persisted.
     setup_seconds: float | None = None
+    #: GRPH-3731. The text the child was told, sent on the launch post. None reads as not recorded.
+    instructions: str | None = None
     #: Monotonic time this process last posted `kind=lease` (GRPH-1116). 0 means it
     #: has not, so the next watch tick posts immediately. Not persisted: an adopted
     #: child starts at 0 and posts on the first tick, which is the right gap to close
