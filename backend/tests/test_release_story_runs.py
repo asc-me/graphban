@@ -272,7 +272,7 @@ def test_a_stopped_replace_everything_redraft_keeps_unreached_edited_cards_and_m
     url, first = _first_draft(client, auth, proj, db, monkeypatch)
     early, late = first["cards"][2]["ticket"], first["cards"][20]["ticket"]
     for n, t in ((2, early), (20, late)):
-        mine = {"ticket": t, "group": rs.UNDER_THE_HOOD, "title": "By a person", "order": n}
+        mine = {"ticket": t, "group": "New", "title": "By a person", "order": n}
         assert client.put(f"{url}/card", json={"card": mine}, headers=auth).status_code == 200
     fake.word, fake.calls = "Again", 0
     monkeypatch.setattr(runs, "_stop_requested", lambda _id: fake.calls >= 1)
@@ -305,7 +305,7 @@ def test_a_failed_card_redraft_keeps_the_old_card_and_edited_mark(
     keys = _items(db, proj, 3, monkeypatch)
     _start(client, auth, proj)
     base = f"/api/projects/{proj}/releases/{VERSION}/draft"
-    mine = {"ticket": keys[1], "group": rs.UNDER_THE_HOOD, "title": "By a person",
+    mine = {"ticket": keys[1], "group": "New", "title": "By a person",
             "order": 1}
     assert client.put(f"{base}/card", json={"card": mine}, headers=auth).status_code == 200
 
@@ -455,7 +455,7 @@ def test_redrafting_one_card_and_the_whole_release_keeps_edited_cards(
     keys = _items(db, proj, 3, monkeypatch)
     _start(client, auth, proj)
     base = f"/api/projects/{proj}/releases/{VERSION}/draft"
-    mine = {"ticket": keys[0], "group": rs.UNDER_THE_HOOD, "title": "By a person", "order": 0}
+    mine = {"ticket": keys[0], "group": "New", "title": "By a person", "order": 0}
     assert client.put(f"{base}/card", json={"card": mine}, headers=auth).status_code == 200
     # the whole release again: the edited card is kept, the others are drafted again
     fake.calls = 0

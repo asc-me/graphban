@@ -6611,6 +6611,14 @@ class ReleaseStoryDraft(Base):
                                                  nullable=False)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Approval (GRPH-3762). `approved_cards` is the page as approved; an edit to the draft
+    # clears it until the page is out, and once `published_at` is set the approved page stays
+    # as it was until a new draft is approved.
+    approved_cards: Mapped[list | None] = mapped_column(JSON, nullable=True)
+    approved_by: Mapped[str] = mapped_column(String, nullable=False, default="",
+                                             server_default="")
+    approved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class InstallationCatalog(Base):
