@@ -19,7 +19,7 @@ import time
 from contextlib import contextmanager
 from functools import partial
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session, defer
 
 from app.models import FlowStage, Item, Request, User, utcnow
@@ -783,6 +783,15 @@ PROJECT_LINK_ALLOWS = (
 )
 
 
+def _pending_on(project_id: str):
+    """A link request whose owner of `project_id` has not yet agreed (GRPH-3740)."""
+    from app.models import ProjectLink
+
+    return or_(
+        and_(ProjectLink.to_project_id == project_id, ProjectLink.agreed_at.is_(None)),
+        and_(ProjectLink.from_project_id == project_id, ProjectLink.from_agreed_at.is_(None)))
+
+
 def _project_link_rows(db: Session, project_id: str, now, user: User | None = None) -> list[dict]:
     """Pending project-link requests addressed to this project (GRPH-3496).
 
@@ -796,7 +805,7 @@ def _project_link_rows(db: Session, project_id: str, now, user: User | None = No
     from app.security import authz
 
     links = db.scalars(select(ProjectLink).where(
-        ProjectLink.to_project_id == project_id,
+        _pending_on(project_id),
         ProjectLink.consent == "requested",
         ProjectLink.removed_at.is_(None),
     ).order_by(ProjectLink.created_at, ProjectLink.id)).all()
@@ -876,7 +885,7 @@ def _pending_project_link_count(db: Session, project_id: str) -> int:
     from app.models import ProjectLink
 
     return db.scalar(select(func.count()).select_from(ProjectLink).where(
-        ProjectLink.to_project_id == project_id,
+        _pending_on(project_id),
         ProjectLink.consent == "requested",
         ProjectLink.removed_at.is_(None))) or 0
 
@@ -1096,7 +1105,7 @@ def _waiting_fingerprint(db: Session, project_id: str) -> tuple:
         # Pending project-link requests on this project (GRPH-3496): a request, a
         # decision or a removal each move the fingerprint.
         select(func.count()).select_from(ProjectLink).where(
-            ProjectLink.to_project_id == project_id,
+            _pending_on(project_id),
             ProjectLink.consent == "requested",
             ProjectLink.removed_at.is_(None)).scalar_subquery(),
         # Contracts ready to sign and standing signatures (GRPH-3673): a change moves both.

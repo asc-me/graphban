@@ -122,9 +122,14 @@ def test_a_request_gives_no_reach_for_a_read_a_filing_or_a_dependency(client, au
     res = _mcp(client, key, "link_items", {"a": near.json()["id"], "b": far.json()["id"],
                                            "type": "dependency"})
     assert res.get("isError") is True, res
-    # once the owner accepts, the same read works
+    # once an owner of each project accepts (GRPH-3740), the same read works
     owner, _ = _person(target, "owner")
     assert client.post(f"/api/project-links/{link['id']}/accept", headers=owner).status_code == 200
+    res = _mcp(client, key, "search_items", {"project_id": target})
+    assert res.get("isError") is True, res  # the asking project's owner has not agreed
+    asker_owner, _ = _person(source, "owner")
+    assert client.post(f"/api/project-links/{link['id']}/accept",
+                       headers=asker_owner).status_code == 200
     res = _mcp(client, key, "search_items", {"project_id": target})
     assert res.get("isError") is not True, res
 
@@ -136,12 +141,16 @@ def test_only_a_signed_in_owner_of_the_linked_project_decides(client, auth):
     writer, _ = _person(target, "member", "write")
     asker_owner, _ = _person(source, "owner")
     stranger, _ = _person(_project(client, auth, "decide other"), "owner")
-    for who in (admin, writer, asker_owner):
+    for who in (admin, writer):
         assert client.post(path, headers=who).status_code == 403
     assert client.post(path, headers=stranger).status_code == 404
     # an API key made by the owner is not a signed-in person
     r = client.post(path, headers={"X-API-Key": key})
     assert r.status_code == 401
+    assert _row(link["id"]).consent == "requested"
+    # the owner of the asking project may answer too (GRPH-3740), and it stays a request
+    # until the owner of the linked project has agreed as well
+    assert client.post(path, headers=asker_owner).status_code == 200
     assert _row(link["id"]).consent == "requested"
     owner, owner_id = _person(target, "owner")
     ok = client.post(path, headers=owner)

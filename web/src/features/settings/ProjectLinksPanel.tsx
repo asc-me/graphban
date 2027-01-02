@@ -335,9 +335,11 @@ export function ProjectLinksPanel() {
         </div>
         {link.consent === "requested" && !link.removed_at && (
           <p className="mt-1 text-[12px]" data-testid="link-waiting">
-            {link.direction === "out"
-              ? "waiting for the owner"
-              : "waiting for the owner of this project to answer"}
+            {link.can_answer
+              ? "waiting for you, as an owner of this project, to answer"
+              : link.direction === "out"
+                ? "waiting for the owner"
+                : "waiting for the owner of this project to answer"}
             {" — "}{link.direction === "in" ? incomingGrant(other) : GRANT}
           </p>
         )}
