@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from . import planner as planner_mod
 from . import trust
 from . import validate as validate_mod
 from .score import TaskOutcome
@@ -168,6 +169,8 @@ class Result:
     leaves: dict | None = None
     #: Which run of the task this is, from 1 (`--repeats`).
     run: int = 1
+    #: planner only: the four numbers (`planner.SCORE_KEYS`), or None when no plan was scored.
+    planner: dict | None = None
 
 
 def child_tokens(child: object, adapter: str) -> int | None:
@@ -537,6 +540,58 @@ def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limit
                   leaves=leaf_verdicts(task, repo, tree.branch, outcome, handover=handover))
 
 
+def _run_planner(task: Task, code: str, *, repo: Path, scratch, start: Start, limits,
+                 clock: Callable[[], float], sleep: Callable[[float], None],
+                 cut: Callable[..., object], stop: Callable[..., object],
+                 reap: Callable[..., object]) -> Result:
+    """A planner task: the child reads the staged PRD and code graph, commits `plan.json`, and the
+    plan is scored against the real merges (`planner.score_plan`). The outcome says whether a
+    plan was scored (`check_green`), could not be read (`check_red`) or was never written
+    (`no_branch`); the four numbers ride along and are the score. The reference is never in the
+    child's tree."""
+    from ..spawn import LaunchFailed
+
+    started = clock()
+    try:
+        ref = planner_mod.reference(task.planner)
+    except planner_mod.PlanError as exc:
+        return Result(task.id, "harness_error", str(exc)[:200])
+    try:
+        tree = cut(task)
+        planner_mod.stage(tree.path, task.planner)
+    except Exception as exc:  # noqa: BLE001 - a plumbing failure is an outcome, not a crash
+        return Result(task.id, "harness_error", f"worktree: {str(exc)[:200]}")
+    try:
+        child = start(tree, code, task, scratch)
+    except LaunchFailed as exc:
+        reap(tree)
+        outcome, detail = _launch_outcome(exc)
+        return Result(task.id, outcome, detail, wall_seconds=clock() - started)
+    except Exception as exc:  # noqa: BLE001
+        reap(tree)
+        return Result(task.id, "harness_error", str(exc)[:200], wall_seconds=clock() - started)
+    timed_out = False
+    while child.running:
+        if clock() - started >= limits.child_wall_clock:
+            stop(child)
+            timed_out = True
+            break
+        sleep(1.0)
+    wall = clock() - started
+    reap(tree)
+    if timed_out:
+        return Result(task.id, "timed_out", "child ran past its wall clock", wall_seconds=wall)
+    shown = _git(repo, "show", f"{tree.branch}:{planner_mod.PLAN_FILE}")
+    if _commits_beyond(repo, tree.branch, task.base_sha) == 0 or shown.returncode != 0:
+        return Result(task.id, "no_branch", f"no committed {planner_mod.PLAN_FILE}",
+                      wall_seconds=wall)
+    try:
+        scores = planner_mod.score_text(shown.stdout, ref)
+    except planner_mod.PlanError as exc:
+        return Result(task.id, "check_red", str(exc)[:200], wall_seconds=wall)
+    return Result(task.id, "check_green", wall_seconds=wall, planner=scores)
+
+
 def _run_review(task: Task, code: str, *, repo: Path, scratch, start: Start, limits,
                 clock: Callable[[], float], sleep: Callable[[float], None], cut: Callable[..., object],
                 stop: Callable[..., object], reap: Callable[..., object],
@@ -712,7 +767,7 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
              "binary_version": fit_version(binary_version),
              "suite_id": plan.suite_id, "suite_version": plan.suite_version}
     task_rows = [{"id": p.task.id, "title": p.task.title,
-                  "description": (p.task.description if p.task.kind == "review" else
+                  "description": (p.task.description if p.task.kind in ("review", "planner") else
                                   f"{p.task.description.strip()}\n\n{trust.HANDOVER_BRIEF}"),
                   "touchpoints": list(p.task.touchpoints),
                   **({"kind": "review", "ref": p.task.ref, "expect": p.task.expect,
@@ -767,7 +822,11 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                 started.append(_start(*a, **kw))
                 return started[-1]
             task_start = remember
-            if p.task.kind == "review":
+            if p.task.kind == "planner":
+                res = _run_planner(p.task, code, repo=task_repo, scratch=scratch, start=task_start,
+                                   limits=limits, clock=clock, sleep=sleep, cut=cut, stop=stop,
+                                   reap=reap)
+            elif p.task.kind == "review":
                 res = _run_review(p.task, code, repo=task_repo, scratch=scratch, start=task_start,
                                   limits=limits, clock=clock, sleep=sleep, cut=cut, stop=stop,
                                   reap=reap, read_verdict=read_verdict,
@@ -793,6 +852,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
                           "tokens": rec.tokens, "wall_seconds": rec.wall_seconds,
                           **({"kind": "review", "expect": by_id[rec.task_id].expect}
                              if by_id[rec.task_id].kind == "review" else {}),
+                          **({"kind": "planner"} if by_id[rec.task_id].kind == "planner" else {}),
+                          **({"planner": rec.planner} if rec.planner is not None else {}),
                           **({"leaves": rec.leaves} if rec.leaves is not None else {})}
                          for rec in results]}
     if run_ids:
@@ -816,4 +877,5 @@ def to_outcomes(plan: Plan, results: list[Result]) -> list[TaskOutcome]:
                         expect=by_id[r.task_id].expect if by_id[r.task_id].kind == "review" else "",
                         tokens=r.tokens, wall_seconds=r.wall_seconds,
                         leaves=({k: (v["verdict"], v["reason"]) for k, v in r.leaves.items()}
-                                if r.leaves is not None else None), run=r.run) for r in results]
+                                if r.leaves is not None else None), run=r.run,
+                        planner=r.planner) for r in results]

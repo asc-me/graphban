@@ -326,13 +326,35 @@ def _review(repo: Path, task: Task) -> Verdict:
     return Verdict(task.id, "ok")
 
 
+def _planner(task: Task) -> Verdict:
+    """A planner task is valid when its PRD and code graph ship, it has at least one dependent
+    pair, and a plan built from the real merges scores full marks on all four numbers."""
+    from . import planner as pl
+
+    try:
+        ref = pl.reference(task.planner)
+    except pl.PlanError as exc:
+        return Verdict(task.id, "no_reference", str(exc))
+    for name in ("prd.md", "graph.txt"):
+        if not (pl.planner_dir() / task.planner / name).is_file():
+            return Verdict(task.id, "no_reference", f"{task.planner}/{name} is not shipped")
+    if not ref.dependent_pairs():
+        return Verdict(task.id, "no_order_pairs", "no two merges changed the same function")
+    got = pl.score_plan(pl.reference_plan(ref), ref)
+    short = {k: v for k, v in got.items() if v < 1.0}
+    if short:
+        return Verdict(task.id, "reference_below_full",
+                       ", ".join(f"{k} {v:.2f}" for k, v in short.items()))
+    return Verdict(task.id, "ok")
+
+
 def validate(suite: Suite, repo: Path, *, skip_base: bool = False,
              skip_literal: bool = False) -> list[Verdict]:
     """`skip_base` and `skip_literal` exist only so a test can sabotage the at-base run or the
     literal-brief run and watch it fail."""
     out = [
-        _build(repo, t, skip_base=skip_base, skip_literal=skip_literal)
-        if t.kind == "build" else _review(repo, t)
+        _build(repo, t, skip_base=skip_base, skip_literal=skip_literal) if t.kind == "build"
+        else _planner(t) if t.kind == "planner" else _review(repo, t)
         for t in suite.tasks
     ]
     # The quick list is part of the suite: a version whose quick sample drops a covered leaf

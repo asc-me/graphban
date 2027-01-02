@@ -655,3 +655,33 @@ def test_g2_scores_are_stored_and_rolled_up_as_average_worst_and_runs_that_lost_
     bad = _post(client, env, outcomes=[{"task_id": "g", "outcome": "check_green", "capabilities": ["G2"],
                                         "leaves": {"G2": {"verdict": "pass", "score": 11}}}])
     assert bad.status_code == 422
+
+
+def test_planner_numbers_are_stored_read_back_and_kept_out_of_every_other_score(client, env):
+    """GRPH-3706: a planner run posts four numbers; post_result drops fields it does not name, so
+    all four must come back from the server, averaged one by one and never into a build cell."""
+    def plan(tid, **nums):
+        return {"task_id": tid, "kind": "planner", "outcome": "check_green", "capabilities": [],
+                "planner": {"coverage": 1, "files": 0.5, "order": 1, "size": 1, **nums}}
+    body = [{"task_id": "b1", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+            plan("p1"), plan("p2", files=0.0, order=0.5),
+            {"task_id": "p3", "kind": "planner", "outcome": "no_branch", "capabilities": []},
+            {"task_id": "p4", "kind": "planner", "outcome": "harness_error", "capabilities": []}]
+    assert _post(client, env, model="planner", outcomes=body).status_code == 201
+    listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+    row = {r["model"]: r for r in listed["results"]}["planner"]
+    stored = {o["task_id"]: o for o in row["outcomes"]}
+    assert stored["p1"]["planner"] == {"coverage": 1.0, "files": 0.5, "order": 1.0, "size": 1.0}
+    assert stored["p2"]["kind"] == "planner" and stored["p2"]["planner"]["order"] == 0.5
+    cell = row["rollups"]["planner"]
+    # p3 has no plan and counts as zeros; p4 is plumbing and is left out.
+    assert (cell["n"], cell["runs"], cell["excluded"]) == (3, 3, 1)
+    assert cell["coverage"] == pytest.approx(2 / 3, abs=1e-3) and cell["files"] == pytest.approx(0.5 / 3, abs=1e-3)
+    assert cell["order"] == pytest.approx(0.5) and cell["size"] == pytest.approx(2 / 3, abs=1e-3)
+    assert row["rollups"]["A1"] == {"n": 1, "green": 1, "excluded": 0}
+    assert set(row["rollups"]) == {"A1", "planner"}
+    for bad in ({"coverage": 1, "files": 1, "order": 1}, {"coverage": 1.5, "files": 1, "order": 1, "size": 1},
+                {"coverage": 1, "files": 1, "order": 1, "size": "x"},
+                {"coverage": 1, "files": 1, "order": 1, "size": 1, "total": 1}):
+        res = _post(client, env, model="bad", outcomes=[{**plan("px"), "planner": bad}])
+        assert res.status_code == 422, bad

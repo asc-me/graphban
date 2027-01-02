@@ -246,6 +246,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "the box admin is refused.",
          "enforced", _src("app/routers/settings.py", "_operator"), "code",
          scope="org", risk="standard"),
+    Rule("release_story.needs_owner_or_admin", "build", "A release story draft is the owner's or an admin's",
+         "Starting, stopping, reading and editing the draft of a release story needs the "
+         "project's owner or an admin, or the release script's key for that project. A member "
+         "who is neither is refused.",
+         "enforced", _src("app/routers/releases.py", "_draft_check"), "code",
+         scope="org", risk="standard"),
+    Rule("release_story.replace_needs_yes", "build", "Replacing an edited card needs an explicit yes",
+         "Drafting one card again replaces it. A card a person edited is replaced only when the "
+         "request says so (`replace_edited`); without it the request is refused.",
+         "enforced", _src("app/routers/releases.py", "draft_start"), "code",
+         scope="org", risk="standard"),
     Rule("github_app.hosted_operator", "build", "A hosted box's GitHub App is the operator's",
          "The App belongs to the box's org and its private key is a box secret. On a hosted "
          "box the operator connects it; the callback that receives the App's id and key is "
