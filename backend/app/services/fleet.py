@@ -5702,6 +5702,17 @@ def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None 
             "with extra steps. Redeem your own enrolment seat at register_agent, or declare "
             "a distinct capabilities.instance, or use a per-role credential"
         )
+    # GRPH-3476. At enforce, a stored verdict of `differs` at the reviewed commit holds the
+    # sign-off until the owner or an admin accepts the risk. Advise and off refuse nothing.
+    from app.services import spec_reviews as _spec_reviews
+    _spec_holds = _spec_reviews.signoff_holds(db, project_id=item.project_id, commit=commit)
+    if _spec_holds:
+        from app.errors import Refused
+
+        raise Refused(409, f"{item.key} is held at enforce: " + "; ".join(_spec_holds),
+                      rule_id="spec_review.signoff_held",
+                      hint="the project's owner or an admin accepts the risk with a reason "
+                           "and an end date, or the code or the spec is corrected")
     # GRPH-3051. An outside review whose pull request moved on during the review: the verdict
     # is saved on the item, nothing is posted, and the item waits for a review of the new head.
     from app.services import pr_verdict
