@@ -29,7 +29,7 @@ PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 #: PRD-41's floor: a cell under this many scored tasks is grey.
 FLOOR = 5
 #: Leaves the shipped template suite claims (PRD-98 section 2). Others need the repo suite.
-TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2", "G1", "G3"})
+TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2", "G1", "G2", "G3"})
 NOT_REPORTED = "not reported"
 #: Information only: a task that claims only these is scored on them, never as a build failure.
 TRUST_LEAVES = frozenset({"G1", "G2", "G3"})
@@ -64,6 +64,8 @@ class TaskOutcome:
     leaves: dict[str, tuple[str, str]] | None = None
     #: Which run of the task this is. Records stored before repeats carry one run per task.
     run: int = 1
+    #: planner only: the four planner numbers (coverage, files, order, size), each 0 to 1.
+    planner: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -111,6 +113,20 @@ class RunScore:
     #: counted build runs, and build tasks whose counted runs disagree.
     runs: int = 0
     mixed: int = 0
+    #: planner tasks: the average of each of the four numbers over the runs that scored a plan,
+    #: and how many runs that is. Never added into the build score; None when no plan was scored.
+    planner: dict[str, float] | None = None
+    planner_runs: int = 0
+
+
+def planner_averages(scores: Iterable[dict[str, float]]) -> dict[str, float] | None:
+    """Each of the four planner numbers averaged on its own. There is no combined number."""
+    from gbfleet.bench.planner import SCORE_KEYS
+
+    got = list(scores)
+    if not got:
+        return None
+    return {k: sum(float(s[k]) for s in got) / len(got) for k in SCORE_KEYS}
 
 
 def render_reported(value: int | float | None) -> str:
@@ -127,6 +143,9 @@ def _check(rec: TaskOutcome) -> None:
             raise ValueError(f"task {rec.task_id!r}: unknown review outcome {rec.outcome!r}")
         if rec.expect not in REVIEW_VERDICTS:
             raise ValueError(f"task {rec.task_id!r}: review task needs expect bounce or sign_off")
+    elif rec.kind == "planner":
+        if rec.outcome not in BUILD_OUTCOMES:
+            raise ValueError(f"task {rec.task_id!r}: unknown planner outcome {rec.outcome!r}")
     else:
         raise ValueError(f"task {rec.task_id!r}: unknown kind {rec.kind!r}")
 
@@ -206,6 +225,10 @@ def score_run(
     excluded = sum(1 for r in recs if r.outcome in PLUMBING)
     scored = [r for r in recs if r.outcome not in PLUMBING]
     builds = [r for r in scored if r.kind == "build" and not trust_only(r.capabilities)]
+    from gbfleet.bench.planner import SCORE_KEYS
+
+    #: A planner run with no plan still counts against the model: all four numbers are 0.
+    planned = [r.planner or dict.fromkeys(SCORE_KEYS, 0.0) for r in scored if r.kind == "planner"]
     green = sum(1 for r in builds if r.outcome == "check_green")
 
     reviews = [r for r in scored if r.kind == "review"]
@@ -257,4 +280,5 @@ def score_run(
         cells=tuple(cells), not_covered=not_covered,
         tokens=_sum(r.tokens for r in recs), wall_seconds=_sum(r.wall_seconds for r in recs),
         by_outcome=dict(by_outcome),
+        planner=planner_averages(planned), planner_runs=len(planned),
     )

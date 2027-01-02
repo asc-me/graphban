@@ -5,6 +5,7 @@ import { api, type GitLabConsentBody, type LinkAnswerBody, type OAuthAccess, typ
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
+
 import type { TriageFeed } from "./types";
 
 export const keys = {
@@ -91,6 +92,7 @@ export const keys = {
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
   contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
   contributionReady: (projectId: string) => ["contribution-ready", projectId] as const,
+  contributionRequests: (projectId: string) => ["contribution-requests", projectId] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -730,6 +732,68 @@ export function useSpecSecurityReview(projectId: string, slug: string) {
   });
 }
 
+/** The security review level and the counts of marks on findings (GRPH-3477). */
+export function useSpecReviewLevel(projectId: string) {
+  return useQuery({
+    queryKey: ["spec-review-level", projectId] as const,
+    queryFn: () => api.specReviewLevel(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** What enforce would hold now, for every live spec (GRPH-3795). */
+export function useSpecEnforceHolds(projectId: string) {
+  return useQuery({
+    queryKey: ["spec-enforce-holds", projectId] as const,
+    queryFn: () => api.specEnforceHolds(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** Evidence, the Specs summary and what enforce would hold all change with the level. */
+function refreshSpecReviewReads(qc: ReturnType<typeof useQueryClient>, projectId: string) {
+  qc.invalidateQueries({ queryKey: ["spec-design-evidence", projectId] });
+  qc.invalidateQueries({ queryKey: ["spec-design-summary", projectId] });
+  qc.invalidateQueries({ queryKey: ["spec-enforce-holds", projectId] });
+}
+
+export function useSetSpecReviewLevel(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (level: "off" | "advise" | "enforce") => api.setSpecReviewLevel(projectId, level),
+    onSuccess: (saved) => {
+      qc.setQueryData(["spec-review-level", projectId], saved);
+      refreshSpecReviewReads(qc, projectId);
+    },
+  });
+}
+
+export function useRateSpecFinding(projectId: string, slug: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { findingId: string; rating: string }) =>
+      api.rateSpecFinding(projectId, slug, v.findingId, v.rating),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) });
+      qc.invalidateQueries({ queryKey: ["spec-review-level", projectId] });
+    },
+  });
+}
+
+export function useAcceptSpecVerdictRisk(projectId: string, slug: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (v: { rule: string; reason: string; until: string }) =>
+      api.acceptSpecVerdictRisk(projectId, slug, v.rule, v.reason, v.until),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) });
+      refreshSpecReviewReads(qc, projectId);
+    },
+  });
+}
+
 /** One reference document (GRPH-2998). A 404 is "not found", which the reader says. */
 export function useSpecDocument(projectId: string, docId: string) {
   return useQuery({
@@ -828,6 +892,7 @@ export function useSpecCauseActions(projectId: string) {
   return {
     decide: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; decision: "confirmed" | "rejected" }) => api.specCauseDecide(projectId, gapOf(v.gap), v.decision), onSuccess: done }),
     file: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; local?: boolean }) => api.specCauseFile(projectId, gapOf(v.gap), v.local), onSuccess: done }),
+    filePrd: useMutation({ mutationFn: (v: { gap: { kind: string; key: string } }) => api.specCauseFilePrd(projectId, gapOf(v.gap)), onSuccess: done }),
     report: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; title: string; detail: string }) => api.specCauseReport(projectId, gapOf(v.gap), v.title, v.detail), onSuccess: done }),
   };
 }
@@ -1899,6 +1964,28 @@ export function useContributionReady(projectId: string) {
     queryKey: keys.contributionReady(projectId),
     queryFn: () => api.contributionReady(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** Contribution requests and their prepared previews (GRPH-3566, P170). */
+export function useContributionRequests(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributionRequests(projectId),
+    queryFn: () => api.contributionRequests(projectId),
+    enabled: !!projectId,
+  });
+}
+
+/** Pick finished tickets to prepare for the target (GRPH-3566). */
+export function useCreateContributionRequest(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: { repo: string; items: string[] }) =>
+      api.createContributionRequest(projectId, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["contribution-requests", projectId] });
+      qc.invalidateQueries({ queryKey: ["contribution-ready", projectId] });
+    },
   });
 }
 

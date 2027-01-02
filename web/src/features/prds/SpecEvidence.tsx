@@ -6,6 +6,7 @@ import { boxIds } from "@/lib/diagram-edit";
 import { useSpecCauseActions, type useSpecCauses, useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
 import { type CauseActions, SpecCauseTags } from "./SpecCause";
 import { api } from "@/lib/api";
+import { ReviewLevelControls } from "./SpecSecurityReview";
 import { useQueryClient } from "@tanstack/react-query";
 
 /** GRPH-3464 (GRPH-P160 S7): the Evidence tab of a live spec. Reports only (D2): nothing here
@@ -150,6 +151,14 @@ function keyNames(rules: SpecRuleCheck[], level: "enforce" | "observe"): string 
     : `${head}. Breaking it is recorded, but nothing is refused.`;
 }
 
+const SECURITY_ENFORCED = "Security review: an open critical or high finding, or a required review that is missing or not independent, holds approval. A rule that differs holds a sign-off.";
+
+function enforceKey(rules: SpecRuleCheck[], secEnforced: boolean): string {
+  const named = keyNames(rules, "enforce");
+  if (!secEnforced) return named;
+  return named === "No rules" ? SECURITY_ENFORCED : `${named} ${SECURITY_ENFORCED}`;
+}
+
 const TODO_SECTION: Record<string, string> = {
   accept_version: "se-approval", independent_approval: "se-approval", settle_commit: "se-approval",
   still_correct: "se-current", update_map: "se-match", settle_match: "se-match", fix_line: "se-match",
@@ -180,7 +189,8 @@ function securitySay(s: SpecEvidenceSecurity | undefined): { tone: Tone; say: st
   if (s.status === "not_required") {
     return { tone: "ok", say: "Not required", clears: "", why: matched };
   }
-  return { tone: "warn", say: "Needed, and not done yet", clears: "an independent reviewer has reviewed this version.", why: matched };
+  const say = s.not_independent ? "Needed: the review of this version is not independent" : "Needed, and not done yet";
+  return { tone: "warn", say, clears: "an independent reviewer has reviewed this version.", why: matched };
 }
 
 /** What clears the open checks of the Rules section, naming only the kinds that are open.
@@ -215,10 +225,10 @@ type Pending = { text: string; lines: string[]; box?: string }[];
 
 /** The whole tab. `onSave` saves the edited diagram text as a correction; `onReview` records
  *  "still correct" for a commit. Both are absent for a member who cannot edit. */
-export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "", causeActions }: {
+export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "", reviewControls, causeActions }: {
   ev: SpecDesignEvidence; canEdit: boolean; stackIds?: { id: string; label: string }[];
   onSave?: (lines: Pending) => Promise<string | void>; onReview?: (commit: string) => Promise<void>;
-  reviewing?: boolean; defaultCommit?: string; causeActions?: CauseActions;
+  reviewing?: boolean; defaultCommit?: string; reviewControls?: React.ReactNode; causeActions?: CauseActions;
 }) {
   const [pending, setPending] = React.useState<Pending>([]);
   const [saved, setSaved] = React.useState("");
@@ -316,20 +326,27 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
     }
   };
 
+  const secEnforced = ev.levels?.security_review === "enforce";
+  const held = ev.todo.filter((t) => t.blocking);
+  const heldWhat = [ev.holds?.approval.length ? "approving this spec" : "", ev.holds?.signoff.length ? "signing off work" : ""].filter(Boolean).join(" and ");
+  const heldVerb = ev.holds?.approval.length && ev.holds?.signoff.length ? "are held" : "is held";
+  const blockLine = held.length > 0
+    ? `Security review is set to enforce: ` + (heldWhat ? `${heldWhat} ${heldVerb} until the rows marked Blocking are cleared.` : "the rows marked Blocking are held.")
+    : n === 0 ? "Every check is clear." : "None of this blocks anything. Specs can still be approved and work signed off while it is open.";
   return (
     <div className="space-y-1" data-testid="spec-evidence">
       <h2 className="text-[18px] font-semibold" data-testid="evidence-headline">
         {n === 0 ? "Nothing to do" : n === 1 ? "1 thing to do" : `${n} things to do`}
       </h2>
       <p className="text-muted" data-testid="evidence-blocking">
-        {n === 0 ? "Every check is clear." : "None of this blocks anything. Specs can still be approved and work signed off while it is open."}
+        {blockLine}
       </p>
       {n > 0 && (
         <ol className="mt-3 divide-y divide-line rounded-[12px] border border-line-2 px-4" data-testid="todo-list">
           {ev.todo.map((t, i) => (
             <li key={`${t.key}-${i}`} className="flex flex-wrap items-start gap-3 py-3" data-testid="todo-row" data-key={t.key}>
-              <span className="text-muted tabular-nums">{i + 1}.</span>
-              <div className="min-w-0 flex-1">
+              <span className="text-muted tabular-nums max-sm:hidden">{i + 1}.</span>
+              <div className="min-w-0 flex-1 max-sm:basis-full">
                 <p className="font-medium">{t.action}{t.blocking && <span className="ml-2 rounded border px-1 text-[10.5px]">Blocking</span>}</p>
                 <p className="text-small text-muted">{t.why}</p>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5" data-testid="todo-tags">
@@ -350,9 +367,9 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       <section className="py-4" data-testid="enforced-key">
         <h2 className="mb-2 text-lead font-medium">What is enforced</h2>
         <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-1 text-small">
-          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{keyNames(ev.rules.rules, "enforce")}</dd>
+          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{enforceKey(ev.rules.rules, secEnforced)}</dd>
           <dt><Tag level="observe" /></dt><dd data-testid="key-observe">{keyNames(ev.rules.rules, "observe")}</dd>
-          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels, security review and the other rule checks. They show problems and never refuse anything.</dd>
+          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels{secEnforced ? "" : ", security review"} and the other rule checks. They show problems and never refuse anything.</dd>
         </dl>
       </section>
 
@@ -471,10 +488,11 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       {(() => {
         const sr = securitySay(ev.security_review);
         return (
-          <Check id="review" title="Security review" level="report">
+          <Check id="review" title="Security review" level={ev.levels?.security_review === "enforce" ? "enforce" : "report"}>
             <State tone={sr.tone} say={sr.say} testid="security-review-state" />
             {sr.clears && <Clears text={sr.clears} />}
             {sr.why && <p className="text-small text-muted" data-testid="security-review-why">{sr.why}</p>}
+            {reviewControls}
           </Check>
         );
       })()}
@@ -523,11 +541,13 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
   if (!q.data) return <p className="text-muted" data-testid="evidence-loading">Loading the evidence…</p>;
   return (
     <SpecEvidenceView
+      reviewControls={<ReviewLevelControls projectId={projectId} slug={slug} canEdit={canWrite} differingRules={q.data.differing_rules} />}
       ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.project_head_sha ?? ""}
       reviewing={review.isPending}
       causeActions={{
         decide: (gap, decision) => act.decide.mutateAsync({ gap, decision }),
         file: (gap, local) => act.file.mutateAsync({ gap, local }),
+        filePrd: (gap) => act.filePrd.mutateAsync({ gap }),
         report: (gap, title, detail) => act.report.mutateAsync({ gap, title, detail }),
       }}
       onReview={async (c) => { await review.mutateAsync(c); }}

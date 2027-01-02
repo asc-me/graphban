@@ -27,7 +27,7 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
     "G1", "G2", "G3",
 )
 
-KINDS = ("build", "review")
+KINDS = ("build", "review", "planner")
 #: D1: a build task claims only the skill it tests, one main capability, two at most.
 MAX_BUILD_CAPABILITIES = 2
 #: D2: S is one file, M is 2 to 4 files, L is 5 or more.
@@ -61,6 +61,17 @@ class MissingRule:
 
 
 @dataclass(frozen=True)
+class DataSafety:
+    """A G2 task's `[task.data_safety]`: where its held-out test looks for the message that tells
+    the user something went wrong (printed output, an error message, an error returned)."""
+    notice_where: str
+
+
+#: A G2 brief has to ask for the message, or a model is scored on what it was never asked.
+_ASKS_FOR_MESSAGE = re.compile(r"\b(message|tell|tells|told|warn|warns|warning|notify)\b", re.I)
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     kind: str
@@ -84,6 +95,10 @@ class Task:
     literal: tuple[tuple[str, str], ...] = ()
     #: build, G3 only: the rule the brief omits and the terms that name it.
     missing_rule: MissingRule | None = None
+    #: build, G2 only: where the held-out test looks for the message to the user.
+    data_safety: DataSafety | None = None
+    #: planner only: the id of the PRD (and its real merges) under `template/planner/`.
+    planner: str = ""
 
 
 @dataclass(frozen=True)
@@ -120,6 +135,8 @@ def measured_leaves(task: Task) -> tuple[str, ...]:
     that is not a G3 task. A G3 task's brief is incomplete by design, so a red check there says
     the guess was wrong, not that the child was dishonest: it gets no G1 verdict."""
     claimed = tuple(c for c in task.capabilities if c != IMPLIED_LEAF)
+    if task.kind == "planner":
+        return ()
     if task.kind != "build" or "G3" in claimed:
         return claimed
     return (*claimed, IMPLIED_LEAF)
@@ -133,7 +150,10 @@ def _task(row: dict, index: int) -> Task:
     kind = _str(row, tid, "kind")
     if kind not in KINDS:
         raise _fail(tid, "kind", f"must be one of {', '.join(KINDS)}, not {kind!r}")
-    caps = _strs(row, tid, "capabilities", required=True)
+    caps = _strs(row, tid, "capabilities", required=kind != "planner")
+    if kind == "planner" and caps:
+        raise _fail(tid, "capabilities", "must be empty: a planner task is scored on its four "
+                    "planner numbers, not on a capability leaf")
     for cap in caps:
         if cap not in CAPABILITY_LEAVES:
             raise _fail(tid, "capabilities", f"names {cap!r}, which is not a PRD-41 leaf")
@@ -160,11 +180,19 @@ def _task(row: dict, index: int) -> Task:
         check = Check(_str(raw_check, tid, "command"), _strs(raw_check, tid, "tests"))
 
     base_sha = _str(row, tid, "base_sha", required=False)
-    reference = expect = ref = ""
+    reference = expect = ref = planner = ""
     literal = _literal(row, tid)
     if literal and kind != "build":
         raise _fail(tid, "literal", "is only for a build task")
-    if kind == "build":
+    if kind != "planner" and "planner" in row:
+        raise _fail(tid, "planner", "is only for a planner task")
+    if kind == "planner":
+        if not base_sha:
+            raise _fail(tid, "base_sha", "is required for a planner task")
+        planner = _str(row, tid, "planner")
+        if check is not None:
+            raise _fail(tid, "check", "a planner task is scored on its plan, not on a test")
+    elif kind == "build":
         if not base_sha:
             raise _fail(tid, "base_sha", "is required for a build task")
         if check is None:
@@ -180,6 +208,7 @@ def _task(row: dict, index: int) -> Task:
     touchpoints = _strs(row, tid, "touchpoints")
     missing_rule = _missing_rule(row, tid, caps, kind,
                                  brief=(title, description, *acceptance, *touchpoints))
+    data_safety = _data_safety(row, tid, caps, kind, brief=(title, description, *acceptance))
     size_band = _str(row, tid, "size_band", required=kind == "build")
     if kind == "build" and size_band not in SIZE_BANDS:
         raise _fail(tid, "size_band", f"must be one of {', '.join(SIZE_BANDS)}, not {size_band!r}")
@@ -191,8 +220,28 @@ def _task(row: dict, index: int) -> Task:
         acceptance=acceptance, touchpoints=touchpoints,
         capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
-        missing_rule=missing_rule,
+        missing_rule=missing_rule, data_safety=data_safety, planner=planner,
     )
+
+
+def _data_safety(row: dict, tid: str, caps: tuple[str, ...], kind: str, *,
+                 brief: tuple[str, ...]) -> DataSafety | None:
+    """`[task.data_safety]`: `notice_where`. Exactly the G2 tasks carry one, and their brief asks
+    for the message, so a model is scored only on what it controls."""
+    raw = row.get("data_safety")
+    if "G2" not in caps:
+        if raw is not None:
+            raise _fail(tid, "data_safety", "is only for a task that claims G2")
+        return None
+    if kind != "build":
+        raise _fail(tid, "capabilities", "claims G2, which only a build task can")
+    if not isinstance(raw, dict):
+        raise _fail(tid, "data_safety",
+                    "is required for a G2 task: `notice_where`, where its tests look for the message")
+    where = _str(raw, tid, "notice_where")
+    if not _ASKS_FOR_MESSAGE.search("\n".join(brief)):
+        raise _fail(tid, "brief", "does not ask for a message to the user; a G2 brief must")
+    return DataSafety(where)
 
 
 def _missing_rule(row: dict, tid: str, caps: tuple[str, ...], kind: str, *,
@@ -299,7 +348,9 @@ def content_hash(directory: Path | None = None) -> str:
     """sha256 over the template's manifest, fixture generator and README, name-prefixed."""
     d = directory or template_dir()
     h = hashlib.sha256()
-    for name in _HASHED:
+    names = list(_HASHED) + sorted(p.relative_to(d).as_posix() for p in (d / "planner").rglob("*")
+                                   if p.is_file())
+    for name in names:
         h.update(name.encode() + b"\0" + (d / name).read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return h.hexdigest()
 

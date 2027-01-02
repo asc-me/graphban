@@ -23,6 +23,7 @@ const actions = (): CauseActions => ({
   decide: vi.fn().mockResolvedValue({}),
   file: vi.fn().mockResolvedValue({ filed: true, item_id: "GRPH-9" }),
   report: vi.fn().mockResolvedValue({}),
+  filePrd: vi.fn().mockResolvedValue({}),
 });
 
 describe("SpecCauseTag", () => {
@@ -164,5 +165,49 @@ describe("SpecCauseTag", () => {
     await waitFor(() => expect(a.file).toHaveBeenCalledWith({ kind: "part", key: "app:web" }, true));
     await waitFor(() => expect(screen.queryByTestId("cause-report")).toBeNull());
     expect(screen.queryByTestId("cause-send-report")).toBeNull();
+  });
+});
+
+describe("GRPH-3735", () => {
+  const prdGap = () => cause({ cause: "prd_gap_left_out", tag: "Possible PRD gap",
+    decision: { decision: "confirmed", current: true, by: "user:1", at: null, filed_item_id: null, reported_request_id: null } });
+
+  it("File as a PRD gap is offered for a confirmed PRD gap and files it", async () => {
+    const a = { ...actions(), filePrd: vi.fn().mockResolvedValue({ filed: true }) };
+    render(<SpecCauseTag cause={prdGap()} actions={a} />);
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    expect(screen.queryByTestId("cause-file")).toBeNull();
+    fireEvent.click(screen.getByTestId("cause-file-prd"));
+    await waitFor(() => expect(a.filePrd).toHaveBeenCalledWith({ kind: "part", key: "app:web" }));
+  });
+
+  it("the open trail and its File as a PRD gap / That's not the cause buttons take the full row on a phone", () => {
+    render(<SpecCauseTag cause={prdGap()} actions={actions()} />);
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    const panel = screen.getByTestId("cause-panel");
+    expect(panel.className).toMatch(/w-full/);
+    expect(panel.className).toMatch(/basis-full/);
+    expect(screen.getByTestId("cause-actions").className).toMatch(/max-sm:\[&>button\]:w-full/);
+    expect(screen.getByTestId("cause-file-prd").textContent).toBe("File as a PRD gap");
+    expect(screen.getByTestId("cause-reject").textContent).toBe("That's not the cause");
+  });
+
+  it("names the gap in the tag when a row has more than one cause", () => {
+    render(<SpecCauseTag cause={cause()} named />);
+    expect(screen.getByTestId("cause-tag").textContent).toBe("Possible prompt issue: app:web");
+  });
+
+  it("shows and links the PRD by the id people see, hosted and self-hosted", () => {
+    const c = cause();
+    c.trail.prd_section = { recorded: true, prd_id: "PRD-176", prd_key: "GRPH-P176", section: "The web", version: "1.0" };
+    const { unmount } = render(<SpecCauseTag cause={c} hosted={false} />);
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    expect(screen.getByTestId("trail-prd").textContent).toBe("GRPH-P176");
+    expect(screen.getByTestId("trail-prd").getAttribute("href")).toBe("/prds/GRPH-P176#the-web");
+    unmount();
+    render(<SpecCauseTag cause={c} hosted />);
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    expect(screen.getByTestId("trail-prd").textContent).toBe("GRPH-P176");
+    expect(screen.getByTestId("trail-prd").getAttribute("href")).toBe("/p/GRPH/prds/GRPH-P176#the-web");
   });
 });

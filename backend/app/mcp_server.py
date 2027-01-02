@@ -2711,6 +2711,10 @@ _FLEET_ONLY_ARGS = {
         # GRPH-2639. Same gate as prd_id: a --line wave filters before the partition.
         # The base manifest has no room for another property on every agent.
         "line_id": {"type": "string", "description": "Only this line's work."},
+        # GRPH-3798. A multi-scope drain asks for its union once; ready work outside the
+        # scopes does not join its own tickets, while a review hold outside them still
+        # holds its files. Bare for the planner manifest floor.
+        "scopes": {"type": "array"},
         # GRPH-833. A fleet-only ARGUMENT rather than a new tool, and not for tidiness: the
         # footprint ceiling has twelve tokens of headroom, so a new name is not available at
         # any price. Riding on this tool is also the right home — the operator asking why a
@@ -4190,20 +4194,28 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
-    if key.negotiation_id and name in authz.NEGOTIATION_KEY_READS and name != "get_negotiation":
-        # GRPH-3670. Text from the other project comes back as material.
-        return _as_other_project_material(handler(call), key.project_id)
-    if key.arbiter_seat_id:
-        # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
-        narrowed = _arbiter_answer(call, handler)
-        if narrowed is not None:
-            return narrowed
-    if key.review_seat_id:
-        # GRPH-3087. The start-up reads answer from this key's own seat only.
-        narrowed = _review_seat_answer(call, handler)
-        if narrowed is not None:
-            return narrowed
-    return handler(call)
+    # DECISION (GRPH-3792): the request's model-call budget is opened HERE, once per MCP
+    # tool call, so a tool that makes several model calls in a row (a grill answer's grader
+    # and classifier, a retried grill) cannot sum past the web proxy's wait. A service that
+    # opens a budget itself (`prds.approval_judge`, for the REST pre-approval judge that is
+    # not a tool call) reuses this deadline when nested instead of extending it.
+    from app.providers.base import request_budget
+
+    with request_budget():
+        if key.negotiation_id and name in authz.NEGOTIATION_KEY_READS and name != "get_negotiation":
+            # GRPH-3670. Text from the other project comes back as material.
+            return _as_other_project_material(handler(call), key.project_id)
+        if key.arbiter_seat_id:
+            # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
+            narrowed = _arbiter_answer(call, handler)
+            if narrowed is not None:
+                return narrowed
+        if key.review_seat_id:
+            # GRPH-3087. The start-up reads answer from this key's own seat only.
+            narrowed = _review_seat_answer(call, handler)
+            if narrowed is not None:
+                return narrowed
+        return handler(call)
 
 
 #: What `get_context` tells a review-seat key: what `gbfleet up` needs to start a child.
@@ -5788,10 +5800,13 @@ def tool_collision_clusters(call: ToolCall) -> Any:
     db, args, pid = call.db, call.args, call.pid
     from app.services import collision as collision_svc
 
+    # GRPH-3798. A drain's scope union is parsed the same way `search_items` parses it:
+    # when present, `prd_id` and `line_id` are not a second filter.
+    scope = _search_scope(db, pid, args)
     # GRPH-2639. `line_id` is resolved the way `search_items` resolves it: a blank
     # or unknown line is a validation error, not the whole project.
     stored_line = None
-    if args.get("line_id") is not None:
+    if scope is None and args.get("line_id") is not None:
         stored_line = _backlog_line(db, pid, args.get("line_id"))
     try:
         # GRPH-2690. Blank is "no filter"; a malformed remote is a validation error,
@@ -5799,10 +5814,11 @@ def tool_collision_clusters(call: ToolCall) -> Any:
         want_repo = items_svc.normalize_item_repo(args.get("repo"))
     except ValueError as exc:
         raise errors.Validation(str(exc)) from exc
+    stored_prd = _prd_ref(db, pid, args.get("prd_id")) if scope is None else None
     clusters, framing = collision_svc.project_divvy(
         db, pid, args.get("status"),
-        prd_id=_prd_ref(db, pid, args.get("prd_id")),
-        line_id=stored_line, repo=want_repo)
+        prd_id=stored_prd,
+        line_id=stored_line, repo=want_repo, scopes=scope)
     # Rendered keys, not stored ids — an agent quotes these back and `services/keys`
     # resolves them (PRD-13). The service layer works in stored ids because that is what
     # is frozen; the boundary is where they become the tag-rendered form.

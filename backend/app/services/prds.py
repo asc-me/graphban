@@ -30,8 +30,10 @@ from app import errors
 from app.config import settings
 from app import providers
 from app.providers import llm_meter
+from app.providers.base import request_budget, request_has_room
 from app.services import keys
 from app.services import events as events_svc
+from app.services import failover
 from app.services import platform as platform_svc
 
 logger = logging.getLogger("graphban.prds")
@@ -615,26 +617,40 @@ def _is_timeout(exc: BaseException) -> bool:
 def chat_with_retry(chat, *, provider: str, model: str, **kwargs) -> tuple[str, bool]:
     """Ask the model, retrying ONCE on a timeout. Returns (answer, retried).
 
-    Raises `errors.ModelTimedOut` when both attempts time out, naming the provider, the model
+    Raises `errors.ModelTimedOut` when the attempts time out, naming the provider, the model
     and the budget — enough for a caller to tell "try again" from "your provider is wrong",
     which is the whole defect. Anything that is not a timeout is re-raised untouched: a refused
     key does not become true by waiting.
+
+    The attempts share ONE wall-clock budget of `CHAT_ATTEMPTS` full-length waits
+    (GRPH-3791). A credential chain multiplies the wait inside each attempt, and the proxy in
+    front waits `CHAT_ATTEMPTS x LLM_TIMEOUT_SECONDS + 30s`; past that the caller got the
+    proxy's 504 while this loop was still running. So the retry is skipped when the first
+    attempt has already used the time for it, and the chain stops at the same point.
     """
     budget = settings.llm_timeout_seconds
     last: BaseException | None = None
-    for attempt in range(1, CHAT_ATTEMPTS + 1):
-        try:
-            return chat.chat(**kwargs), attempt > 1
-        except Exception as exc:  # noqa: BLE001 — re-raised below unless it is a timeout
-            if not _is_timeout(exc):
-                raise
-            last = exc
-            logger.warning(
-                "chat timed out on attempt %d/%d (provider=%s model=%s budget=%ss): %s",
-                attempt, CHAT_ATTEMPTS, provider, model, budget, exc,
-            )
+    attempts = 0
+    with failover.call_budget(CHAT_ATTEMPTS):
+        for attempt in range(1, CHAT_ATTEMPTS + 1):
+            attempts = attempt
+            try:
+                return chat.chat(**kwargs), attempt > 1
+            except Exception as exc:  # noqa: BLE001 — re-raised below unless it is a timeout
+                if not _is_timeout(exc):
+                    raise
+                last = exc
+                logger.warning(
+                    "chat timed out on attempt %d/%d (provider=%s model=%s budget=%ss): %s",
+                    attempt, CHAT_ATTEMPTS, provider, model, budget, exc,
+                )
+                if not failover.room_for_another_call():
+                    break
+    how = ("twice" if attempts == CHAT_ATTEMPTS else
+           "and was not asked again: the time one request may wait for a model "
+           f"({CHAT_ATTEMPTS} x LLM_TIMEOUT_SECONDS) was used up")
     raise errors.ModelTimedOut(
-        f"the chat model did not answer within {budget}s, twice "
+        f"the chat model did not answer within {budget}s, {how} "
         f"(provider={provider!r}, model={model!r}). This is often transient — the host may "
         "have been loading or evicting a model — so trying again may simply work. If it "
         "keeps happening, check that the provider and model are reachable.",
@@ -6312,8 +6328,18 @@ def approval_judge(db: Session, prd: Prd, *, completeness: list[dict],
         "MECHANICAL — coverage gaps (no items): " + (", ".join(gaps) or "none"),
     ])
     verdicts: list[dict] = []
-    with llm_meter.llm_context(feature="prd.approval_eval", project_id=prd.project_id or ""):
-        for _ in range(_EVAL_SAMPLES):
+    # DECISION (GRPH-3792): this REST pre-approval judge is not an MCP tool call, so the
+    # dispatcher's budget does not wrap it. Open the request's model-call budget here, around
+    # every sample in the loop; nested inside a tool call it reuses the outer deadline.
+    with request_budget(), llm_meter.llm_context(
+            feature="prd.approval_eval", project_id=prd.project_id or ""):
+        for sample in range(1, _EVAL_SAMPLES + 1):
+            if not request_has_room():
+                logger.warning(
+                    "approval judge: request model-call budget used up before sample "
+                    "%d/%d; returning ungraded instead of waiting past the proxy",
+                    sample, _EVAL_SAMPLES)
+                return None, "error"
             try:
                 raw = model.chat(system=_EVAL_SYSTEM, context=context,
                                  question=_EVAL_QUESTION, temperature=0)

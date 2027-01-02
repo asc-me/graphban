@@ -121,7 +121,7 @@ REVIEW_WINDOW_DAYS = 14
 WITHDRAWAL_DAYS = 90
 
 SAMPLED = ("first_choice", "fallback", "explicit", "unknown", "probe")
-REVIEW_KINDS = ("miss", "false_bounce", "confirmed", "withdrawn")
+REVIEW_KINDS = ("miss", "false_bounce", "confirmed", "withdrawn", "not_known")
 PROBE_TRIGGERS = ("new_row", "version_change")
 #: D11's contribution field set. Criterion 31 adds `probe` (the sampling count) and
 #: nothing else — no path, item, reviewer or repository name.
@@ -2909,9 +2909,66 @@ def _is_not_a_bug(item) -> bool:
 
 
 def _touch_overlap(a, b) -> bool:
-    left = {_norm_path(p) for p in (a or []) if isinstance(p, str) and p.strip()}
-    right = {_norm_path(p) for p in (b or []) if isinstance(p, str) and p.strip()}
+    # `file::symbol` touchpoints overlap on the file; whether the function matches is
+    # `_bug_tied`'s question (GRPH-3705).
+    left = {_norm_path(p).partition("::")[0] for p in (a or []) if isinstance(p, str) and p.strip()}
+    right = {_norm_path(p).partition("::")[0] for p in (b or []) if isinstance(p, str) and p.strip()}
     return bool(left & right)
+
+
+def _symbols(touchpoints) -> set[tuple[str, str]]:
+    """`file::symbol` touchpoints (the code graph's node paths) as (file, symbol) pairs."""
+    out = set()
+    for p in touchpoints or []:
+        if isinstance(p, str) and "::" in p:
+            f, _, sym = _norm_path(p).partition("::")
+            if f and sym.strip():
+                out.add((f, sym.strip()))
+    return out
+
+
+_BLAME_BEFORE = (r"(?:caused|broken|regressed|introduced)\s+by|introduced\s+in|regression\s+(?:from|in|of)"
+                 r"|regressed\s+in")
+_BLAME_AFTER = r"(?:broke|breaks|regressed|caused)"
+
+
+def _names_item(bug, item_id: str) -> bool:
+    """The bug's text blames the ticket ("caused by GRPH-1", "GRPH-1 broke"): a plain
+    mention (a table row, "GRPH-1 depends on GRPH-2") is not blame (GRPH-3705)."""
+    text = f"{getattr(bug, 'title', '') or ''}\n{getattr(bug, 'description', '') or ''}"
+    ident = rf"(?<![\w-]){re.escape(item_id)}(?![\w])"
+    return (re.search(rf"(?:{_BLAME_BEFORE})[\s:,(]*{ident}", text, re.IGNORECASE) is not None
+            or re.search(rf"{ident}[\s)]*(?:{_BLAME_AFTER})\b", text, re.IGNORECASE) is not None)
+
+
+def _bug_links(db: Session, project_id: str, bug_ids=None) -> dict[str, set[str]]:
+    """item id -> ids joined to it by a found_during / fixes link. One query."""
+    from app.models import Link
+
+    stmt = select(Link.a, Link.b).where(
+        Link.project_id == project_id, Link.type.in_(("found_during", "fixes")))
+    if bug_ids is not None:
+        stmt = stmt.where(Link.a.in_(bug_ids) | Link.b.in_(bug_ids))
+    out: dict[str, set[str]] = {}
+    for x, y in db.execute(stmt).all():
+        out.setdefault(x, set()).add(y)
+        out.setdefault(y, set()).add(x)
+    return out
+
+
+def _bug_tied(item, bug, linked: set[str] | None = None) -> bool:
+    """GRPH-3705: a later bug counts against a sign-off only when it is tied to that work.
+
+    Tied = the bug names the ticket as its cause (a found_during / fixes link, or text
+    like "caused by GRPH-1"), or its fix changes the same function (a shared
+    `file::symbol` touchpoint). Sharing a file is not enough: that is "not known".
+    `linked` is the bug's link neighbours, read once by the caller.
+    """
+    if linked and item.id in linked:
+        return True
+    if _names_item(bug, item.id):
+        return True
+    return bool(_symbols(item.touchpoints) & _symbols(bug.touchpoints))
 
 
 def _red_sabotage(item) -> bool:
@@ -3674,12 +3731,55 @@ def check_reviews(db: Session, project_id: str | None = None) -> int:
     """Nightly pass over the 14-day window. Recomputes every check; returns rows written."""
     from app.models import HarnessReviewCheck
 
-    stmt = select(HarnessReviewCheck)
-    if project_id:
-        stmt = stmt.where(HarnessReviewCheck.project_id == project_id)
-    rows = list(db.scalars(stmt).all())
+    if project_id is not None:
+        return _check_project_reviews(db, project_id)
+    rows = list(db.scalars(select(HarnessReviewCheck)).all())
+    by_project: dict[str, list] = {}
     for row in rows:
-        _recompute_check(db, row)
+        by_project.setdefault(row.project_id, []).append(row)
+    total = 0
+    for pid, checks in by_project.items():
+        total += _check_project_reviews(db, pid, checks)
+    return total
+
+
+def check_reviews_all(db: Session) -> int:
+    """Daily pass over every project; one project failing is logged, not fatal (GRPH-3799)."""
+    from app.models import Project
+
+    project_ids = list(db.scalars(select(Project.id)).all())
+    total = 0
+    for pid in project_ids:
+        try:
+            total += _check_project_reviews(db, pid)
+            db.commit()
+        except Exception:  # noqa: BLE001 — one project must not stop the others
+            db.rollback()
+            logger.exception("harness: review checks failed for project %s", pid)
+    return total
+
+
+def _check_project_reviews(db: Session, project_id: str, rows=None) -> int:
+    """Recompute one project's checks; reads its items, links and classifications once."""
+    from app.models import HarnessReviewCheck, WorkClassification
+
+    if rows is None:
+        rows = list(db.scalars(select(HarnessReviewCheck).where(
+            HarnessReviewCheck.project_id == project_id)).all())
+    if not rows:
+        return 0
+    items = list(db.scalars(select(Item).where(Item.project_id == project_id)).all())
+    by_id = {item.id: item for item in items}
+    bugs = [item for item in items if _is_bug_item(item)]
+    links = _bug_links(db, project_id)
+    classifications = {
+        c.item_id: c for c in db.scalars(
+            select(WorkClassification).join(Item, Item.id == WorkClassification.item_id)
+            .where(Item.project_id == project_id)).all()
+    }
+    preloaded = {"items": by_id, "bugs": bugs, "classifications": classifications}
+    for row in rows:
+        _recompute_check(db, row, links, preloaded=preloaded)
     db.flush()
     return len(rows)
 
@@ -3723,11 +3823,21 @@ def _on_bug_event(db: Session, bug) -> None:
             Item.id != bug.id)).all()
     if not rows:
         return
+    items = {i.id: i for i in db.scalars(select(Item).where(
+        Item.id.in_({c.item_id for c, _ in rows})))}
     classification = db.scalar(select(WorkClassification).where(
         WorkClassification.item_id == bug.id))
     unrelated = classification is not None and classification.outcome == "unrelated"
+    linked = _bug_links(db, bug.project_id, [bug.id]).get(bug.id, set())
     for check, touchpoints in rows:
-        if not _touch_overlap(touchpoints, bug.touchpoints):
+        tied = check.item_id in items and _bug_tied(items[check.item_id], bug, linked)
+        if not tied:
+            if not _touch_overlap(touchpoints, bug.touchpoints):
+                continue
+            # Only the file is shared: the reviewer is not known to have missed this.
+            if check.kind == "confirmed":
+                check.kind = "not_known"
+                check.checked_at = _now()
             continue
         # Withdrawal recomputes within 90 days of the verdict (criterion 30).
         verdict_at = _aware(check.verdict_at)
@@ -3747,11 +3857,19 @@ def _on_bug_event(db: Session, bug) -> None:
     db.flush()
 
 
-def _recompute_check(db: Session, check) -> None:
-    """Confirm, miss, false-bounce or withdraw from later events. Idempotent."""
+def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = None,
+                     preloaded: dict | None = None) -> None:
+    """Confirm, miss, false-bounce or withdraw from later events. Idempotent.
+
+    `links` is the project's found_during / fixes links (`_bug_links`); a pass over many
+    checks reads them once, along with the project's items and classifications, and hands
+    them in through `preloaded`."""
     from app.models import Item, WorkClassification
 
-    item = db.get(Item, check.item_id) if check.item_id else None
+    if preloaded is not None:
+        item = preloaded["items"].get(check.item_id) if check.item_id else None
+    else:
+        item = db.get(Item, check.item_id) if check.item_id else None
     if item is None:
         return
     verdict_at = _aware(check.verdict_at) or _aware(check.checked_at) or _now()
@@ -3773,23 +3891,49 @@ def _recompute_check(db: Session, check) -> None:
         return
 
     # signed_off: look for a later bug on overlapping touchpoints.
-    bugs = [b for b in db.scalars(select(Item).where(
-        Item.project_id == check.project_id, Item.id != item.id)).all() if _is_bug_item(b)]
+    if preloaded is not None:
+        bugs = [b for b in preloaded["bugs"] if b.id != item.id]
+        classifications = preloaded["classifications"]
+    else:
+        bugs = [b for b in db.scalars(select(Item).where(
+            Item.project_id == check.project_id, Item.id != item.id)).all()
+                if _is_bug_item(b)]
+        classifications = None
+    if links is None:
+        links = _bug_links(db, check.project_id)
     matched = None
+    shared_file = False
     for bug in bugs:
-        if not _touch_overlap(item.touchpoints, bug.touchpoints):
-            continue
+        # Skip outside the 14-day window BEFORE matching the bug's text (GRPH-3799):
+        # most stored bugs cannot match most checks, and the regex over every bug was the
+        # slow part of the pass.
         filed_at = _aware(bug.created_at)
         if filed_at is None:
             continue
         delta = filed_at - verdict_at
         if delta < timedelta(0) or delta > timedelta(days=REVIEW_WINDOW_DAYS):
             continue
+        tied = _bug_tied(item, bug, links.get(bug.id))
+        if not tied and not _touch_overlap(item.touchpoints, bug.touchpoints):
+            continue
+        if not tied:
+            shared_file = True
+            continue
         matched = bug
         break
     if matched is None:
-        if now - verdict_at > timedelta(days=REVIEW_WINDOW_DAYS) and check.kind not in (
-                "miss", "withdrawn"):
+        # A stored miss that rested on a shared file alone is worked out again (GRPH-3705);
+        # a withdrawn one stays withdrawn. Running this twice lands on the same kind.
+        if check.kind == "miss" and check.contradicted_by and (now - verdict_at) <= timedelta(
+                days=WITHDRAWAL_DAYS):
+            check.kind = "not_known" if shared_file else "confirmed"
+            check.unconfirmed = False
+            check.contradicted_by = None
+        elif shared_file and check.kind in ("confirmed", "not_known"):
+            check.kind = "not_known"
+            check.unconfirmed = False
+        elif now - verdict_at > timedelta(days=REVIEW_WINDOW_DAYS) and check.kind not in (
+                "miss", "withdrawn", "not_known"):
             check.kind = "confirmed"
             check.unconfirmed = False
         check.checked_at = now
@@ -3797,8 +3941,9 @@ def _recompute_check(db: Session, check) -> None:
     if (now - verdict_at) > timedelta(days=WITHDRAWAL_DAYS) and check.kind == "miss":
         check.checked_at = now
         return
-    classification = db.scalar(select(WorkClassification).where(
-        WorkClassification.item_id == matched.id))
+    classification = (classifications.get(matched.id) if classifications is not None else
+                      db.scalar(select(WorkClassification).where(
+                          WorkClassification.item_id == matched.id)))
     unrelated = classification is not None and classification.outcome == "unrelated"
     check.contradicted_by = matched.id
     if _is_not_a_bug(matched) or unrelated:
@@ -3841,7 +3986,7 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
                 "checked": 0, "bounced": 0, "signed_off": 0,
                 "false_bounce": 0, "bounce_confirmed": 0, "unclassified": 0,
                 "miss": 0, "miss_unconfirmed": 0, "signoff_confirmed": 0,
-                "members": [],
+                "not_known": 0, "members": [],
             })
             if raw not in cell["members"]:
                 cell["members"].append(raw)
@@ -3862,6 +4007,8 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
                     cell["miss"] += 1
                 elif check.kind == "confirmed":
                     cell["signoff_confirmed"] += 1
+                elif check.kind == "not_known":
+                    cell["not_known"] += 1
 
     out = []
     for (vendor, model, cap, band), cell in sorted(buckets.items()):
@@ -3891,6 +4038,8 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
             "f2": {"rate": miss_rate, "n": recall_den,
                    "miss": cell["miss"], "miss_unconfirmed": cell["miss_unconfirmed"],
                    "confirmed": cell["signoff_confirmed"],
+                   # Left out of the rate and of n: a shared file alone is not a miss.
+                   "not_known": cell["not_known"],
                    "label": "by touchpoint overlap"},
             "f3": {"unclassified": unclassified, "n": bounced,
                    "other": cell["unclassified"]},

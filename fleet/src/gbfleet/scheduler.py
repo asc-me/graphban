@@ -36,6 +36,7 @@ outlives one: an item that changed PRD, or a scope added to the record, is seen 
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -108,7 +109,7 @@ def owners(planner, scopes: Iterable[Scope],
     lines = {s.key for s in scopes if s.kind == "line"}
     out: dict[str, list[str]] = {}
     if ready is not None:
-        ready.update({key: set() for key in lines})
+        ready.update({s.key: set() for s in scopes})
     if not prds and not lines:
         return out
     for status in CLUSTER_STATUSES:
@@ -121,8 +122,12 @@ def owners(planner, scopes: Iterable[Scope],
                 mine.append(str(row["prd_id"]))
             if row.get("line_id") in lines:
                 mine.append(str(row["line_id"]))
-                if ready is not None and _ready_row(row):
-                    ready[str(row["line_id"])].add(str(row["id"]))
+            if mine and ready is not None and _ready_row(row):
+                # GRPH-3798. Every scope's ready items are noted, not only a line's: the
+                # cycle ledger can then name a ready ticket in scope that was not started
+                # and the ticket or seat holding it.
+                for key in mine:
+                    ready[key].add(str(row["id"]))
             if mine:
                 out[str(row["id"])] = mine
     return out
@@ -495,12 +500,46 @@ class Verification:
         return result
 
 
+def scope_union(scopes: Iterable[Scope]) -> list[dict]:
+    """The drain's scopes as the server's `collision_clusters.scopes` argument."""
+    return [{"kind": s.kind, "scope": s.key} for s in scopes]
+
+
+def scope_union_supported(planner) -> bool:
+    """Whether this server's `collision_clusters` takes a `scopes` union (GRPH-3798).
+
+    Read from the tool manifest rather than probed by calling it: an older server refuses
+    an unknown argument by name on this filter read, so a fleet sending `scopes` to one
+    would fail every cycle. Absent from the manifest is the older server's answer, and the
+    fleet keeps its old unscoped call with its client-side scope restriction.
+    """
+    cached = getattr(planner, "_gb_scope_union", None)
+    if isinstance(cached, bool):
+        return cached
+    lister = getattr(planner, "list_tools", None)
+    if not callable(lister):
+        return False
+    try:
+        tools = lister()
+    except Exception:  # noqa: BLE001 — an unreadable manifest is not a capability
+        return False
+    supported = any(
+        isinstance(t, dict) and t.get("name") == "collision_clusters"
+        and "scopes" in (((t.get("inputSchema") or {}).get("properties") or {}))
+        for t in (tools or ()))
+    with contextlib.suppress(Exception):  # a planner that refuses attributes still answers
+        setattr(planner, "_gb_scope_union", supported)
+    return supported
+
+
 def cycle(planner, scopes: list[Scope], *, ours: set[str] | None = None,
           leased: dict[str, dict] | None = None,
           verification: Verification | None = None, **kw) -> dict:
     """Plan seats normally or replay scoped verification without reading the ledger again."""
     if verification is not None:
         return {"verification": verification.decisions(scopes, time.time())}
+    if scopes and scope_union_supported(planner):
+        kw = {**kw, "scopes": scope_union(scopes)}
     return arrange(planner, planner.call("collision_clusters", **kw) or {}, scopes, ours=ours,
                    leased=leased)
 

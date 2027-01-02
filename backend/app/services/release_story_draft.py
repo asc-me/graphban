@@ -11,11 +11,13 @@ import json
 import threading
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
-from app.models import Item, Release
+from app.models import Item, Prd, PrdVersion, Release, SpecFinding
 from app.services import fleet
+from app.services import prds as prds_svc
 from app.services import release_story as story_svc
+from app.services import release_story_rules as rules
 from app.services.scrub import scrub
 
 INSTRUCTIONS = (
@@ -69,10 +71,41 @@ def _notes(evidence) -> list[str]:
     return out
 
 
-def ticket_entry(item: Item) -> dict:
+def prd_section_text(db: Session, item: Item) -> str:
+    """The PRD section body at the version the ticket was built from, or the heading."""
+    heading = item.prd_section or ""
+    if not item.prd_id or not heading:
+        return heading
+    body = None
+    version = item.baseline_at_claim
+    if version:
+        row = db.scalars(select(PrdVersion).where(
+            PrdVersion.prd_id == item.prd_id, PrdVersion.version == version,
+            PrdVersion.project_id == item.project_id)).first()
+        if row is not None:
+            body = row.body
+    if body is None:
+        prd = db.get(Prd, (item.project_id, item.prd_id))
+        body = prd.body if prd is not None else None
+    if not body:
+        return heading
+    text = prds_svc.section_bodies(body).get(heading)
+    return text if text is not None else heading
+
+
+def finding_item_keys(db: Session, project_id: str) -> set[str]:
+    """Ticket keys filed from a security finding of a spec review."""
+    return {k for k in db.scalars(select(SpecFinding.item_id).where(
+        SpecFinding.project_id == project_id, SpecFinding.item_id.is_not(None))) if k}
+
+
+def ticket_entry(item: Item, db: Session | None = None) -> dict:
     """One ticket as the model sees it. Built field by field, so nothing else can leak in."""
     description = item.description or ""
     clauses, _ = fleet.parse_acceptance(description)
+    section = prd_section_text(db, item) if db is not None else (item.prd_section or "")
+    sess = db if db is not None else object_session(item)
+    keys = finding_item_keys(sess, item.project_id) if sess is not None else None
     return {
         "ticket": item.key,
         "title": _clean(item.title),
@@ -80,9 +113,10 @@ def ticket_entry(item: Item) -> dict:
         "acceptance": [_clean(c) for c in clauses],
         "type": item.kind or "",
         "areas": [_clean(t) for t in (item.touchpoints or []) if isinstance(t, str)],
-        "prd_section": _clean(item.prd_section or ""),
+        "prd_section": _clean(section),
         "measurements": _measurements(item.evidence),
         "notes": _notes(item.evidence),
+        "security": rules.ticket_marked_security(item, keys),
     }
 
 
@@ -96,7 +130,41 @@ def model_input(db: Session, release: Release) -> dict:
     facts = story_svc.ticket_facts(db, release)
     return {"instructions": INSTRUCTIONS, "max_large_cards": MAX_LARGE,
             "release": release.version,
-            "tickets": [ticket_entry(i) for i in release_items(db, release, facts)]}
+            "tickets": [ticket_entry(i, db) for i in release_items(db, release, facts)]}
+
+
+def release_source_texts(db: Session, release: Release,
+                         facts: dict[str, dict] | None = None) -> dict[str, dict]:
+    """What each ticket in the release says, for the source and number checks."""
+    facts = facts if facts is not None else story_svc.ticket_facts(db, release)
+    items = release_items(db, release, facts)
+    sections = {i.key: prd_section_text(db, i) for i in items}
+    return rules.source_texts(items, sections, finding_item_keys(db, release.project_id))
+
+
+def source_texts_for_tag(db: Session, tag: str) -> dict[str, dict] | None:
+    """Source texts for the release with this tag, or None when this server has no such release."""
+    rel = db.scalar(select(Release).where(Release.tag == tag).limit(1))
+    if rel is None:
+        return None
+    return release_source_texts(db, rel)
+
+
+def texts_from_entries(entries: list[dict]) -> dict[str, dict]:
+    """Source texts built from `ticket_entry` dicts, when the ticket rows are not at hand."""
+    out: dict[str, dict] = {}
+    for e in entries:
+        ev = []
+        for m in e.get("measurements") or []:
+            if isinstance(m, dict):
+                ev.append(" ".join(str(v) for v in m.values() if v is not None))
+        for n in e.get("notes") or []:
+            ev.append(str(n))
+        out[e["ticket"]] = {"ticket": f"{e.get('title') or ''}\n{e.get('description') or ''}",
+                            "evidence": "\n".join(ev),
+                            "prd_section": e.get("prd_section") or "",
+                            "security": bool(e.get("security"))}
+    return out
 
 
 def model_prompt(payload: dict) -> str:
@@ -123,18 +191,29 @@ def plain_card(entry: dict, order: int, facts: dict) -> dict:
             "picture": None, "try_it": None, "sources": []}
 
 
-def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict) -> list[dict]:
-    """The model's answer for one batch, each card checked by the story file's own rules."""
+def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict,
+                 texts: dict, records: set[float] | frozenset = frozenset()) -> list[dict]:
+    """The model's answer for one batch, each card checked by the story file and the source rules."""
     if not isinstance(raw, dict) or not isinstance(raw.get("cards"), list):
         raise story_svc.StoryInvalid("the model did not return a list of cards")
     wanted = {e["ticket"] for e in batch}
     out, seen = [], set()
     for c in raw["cards"]:
         if isinstance(c, dict):
-            c = {**c, "order": orders.get(c.get("ticket"), 0)}
-        card = story_svc._card(c, facts)
+            # Drop person-only security fields before parse: the model cannot confirm a
+            # card or write a removal record (GRPH-3759).
+            c = {k: v for k, v in c.items()
+                 if k not in ("security_confirmed", "security_removed_by")}
+            c["order"] = orders.get(c.get("ticket"), 0)
+        card = story_svc._card(c, facts, from_model=True)
+        card.pop("security_confirmed", None)
+        card.pop("security_removed_by", None)
         if card["ticket"] not in wanted or card["ticket"] in seen:
             raise story_svc.StoryInvalid(f"unexpected card for {card['ticket']}")
+        rules.flag_security([card], texts)
+        problems = rules.check_card(card, texts, records)
+        if problems:
+            card["reasons"] = problems
         seen.add(card["ticket"])
         out.append(card)
     if seen != wanted:
@@ -166,18 +245,24 @@ def _ask_bounded(ask, prompt: str, seconds: float):
 
 
 def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | None = None,
-                should_stop=lambda: False, on_progress=lambda done, total: None) -> dict:
+                should_stop=lambda: False, on_progress=lambda done, total: None,
+                on_batch=lambda cards: None, source_texts: dict | None = None) -> dict:
     """Draft cards for `entries` (ticket_entry dicts, in release order) 10 tickets at a time.
 
     `ask(prompt, timeout=seconds)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that
-    raises, is invalid or takes over 3 minutes is retried once; then its tickets become plain
-    cards. After 30 minutes, or when `should_stop()` is true, every unfinished ticket becomes
-    a plain card and what is done is kept. `kept` holds cards a person edited: they are left
-    exactly as they are and never sent to the model. Returns `{"cards", "state"}` with state
-    `ready` (all drafted), `partial` (some plain after a failure) or `stopped`/`timed_out`."""
+    raises, is invalid, or takes over 3 minutes is retried once; then its tickets become
+    plain cards. A card that fails a source or number rule is kept and marked with the
+    reasons; the batch is not retried for that. After 30 minutes, or when `should_stop()` is
+    true, every unfinished ticket becomes a plain card and what is done is kept. `kept` holds
+    cards a person edited: they are left exactly as they are and never sent to the model.
+    `source_texts` is what each ticket's sources say; when omitted it is built from `entries`.
+    Returns `{"cards", "state"}` with state `ready` (all drafted), `partial` (some plain after
+    a failure) or `stopped`/`timed_out`."""
     kept = kept or {}
     started = clock()
     orders = {e["ticket"]: i for i, e in enumerate(entries)}
+    texts = source_texts if source_texts is not None else texts_from_entries(entries)
+    records = rules.record_numbers(facts)
     cards: dict[str, dict] = {}
     for e in entries:
         if e["ticket"] in kept:
@@ -201,7 +286,7 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
                     BATCH_SECONDS)
                 if clock() - begun > BATCH_SECONDS:
                     raise TimeoutError("batch ran out of time")
-                got = _batch_cards(raw, batch, orders, facts)
+                got = _batch_cards(raw, batch, orders, facts, texts, records)
                 break
             except Exception:  # noqa: BLE001 - any failure of a batch is one retry, then plain
                 if should_stop() or clock() - started >= TOTAL_SECONDS:
@@ -213,6 +298,7 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
         for c in got:
             cards[c["ticket"]] = c
         on_progress(len(cards), len(entries))
+        on_batch(dict(cards))
     for e in entries:
         if e["ticket"] not in cards:
             cards[e["ticket"]] = plain_card(e, orders[e["ticket"]], facts)

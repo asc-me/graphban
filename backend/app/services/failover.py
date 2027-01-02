@@ -21,10 +21,14 @@ are set on every call so the caller can report it.
 # area: fleet
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import logging
+import time
 from dataclasses import dataclass, field
 from typing import Callable, Generic, TypeVar
 
+from app.config import settings
 from app.providers.base import ChatModel, Extractor
 
 logger = logging.getLogger("graphban.failover")
@@ -32,6 +36,68 @@ logger = logging.getLogger("graphban.failover")
 #: The adapter type a chain walks — a ChatModel or an Extractor. The walk itself is
 #: identical for both; only the method it invokes differs (GRPH-3337).
 M = TypeVar("M")
+
+
+#: How many full-length waits for a model one call may spend: the first, and one more go.
+#: `prds.CHAT_ATTEMPTS` and the proxy's `LLM_ATTEMPTS` (`web/docker-entrypoint.sh`) are the
+#: same number, and a test holds the three equal: the proxy's wait is sized for it.
+MODEL_WAITS = 2
+
+#: How long after the last moment a budget allows a call to start one may still begin. A
+#: call that times out at the AI limit ends a little after it (a 5s connect, then the read),
+#: and it must still get the one retry it is owed (GRPH-3791).
+BUDGET_GRACE_SECONDS = 10.0
+
+#: The longest a provider call waits to connect. Every adapter passes `connect=5.0`.
+CONNECT_SECONDS = 5.0
+
+#: The last moment a model call may START under the budget in force. None: no budget.
+_last_start: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "ai_call_last_start", default=None)
+
+
+def _now() -> float:
+    return time.monotonic()
+
+
+def budget_seconds(waits: int = MODEL_WAITS, limit: float | None = None) -> float:
+    """The longest a request under `call_budget(waits)` waits for models that send nothing.
+
+    The last call starts no later than `(waits - 1) * limit + BUDGET_GRACE_SECONDS`, and then
+    waits to connect and for one read. The web proxy's wait is derived from the same numbers
+    (`web/docker-entrypoint.sh`), and a test holds the two together.
+    """
+    limit = float(settings.llm_timeout_seconds if limit is None else limit)
+    return (waits - 1) * limit + BUDGET_GRACE_SECONDS + CONNECT_SECONDS + limit
+
+
+@contextlib.contextmanager
+def call_budget(waits: int = MODEL_WAITS):
+    """One wall-clock budget for every model call made inside it (GRPH-3791).
+
+    A retry and a credential chain each multiply the wait: two attempts down a chain of
+    three is six waits, and the proxy in front had answered 504 long before the last one
+    ended. Inside this block a new call starts only while `waits` full-length waits still
+    fit, so the caller gets the API's own error inside `budget_seconds(waits)`.
+
+    It gates the START of a call and interrupts nothing. A call already running ends on
+    its own timeout. A budget opened inside another changes nothing: the outer one governs.
+    """
+    if _last_start.get() is not None:
+        yield
+        return
+    token = _last_start.set(
+        _now() + (waits - 1) * float(settings.llm_timeout_seconds) + BUDGET_GRACE_SECONDS)
+    try:
+        yield
+    finally:
+        _last_start.reset(token)
+
+
+def room_for_another_call() -> bool:
+    """Whether the budget in force still lets a model call start. True when there is none."""
+    last_start = _last_start.get()
+    return last_start is None or _now() <= last_start
 
 
 def is_retryable(exc: BaseException) -> bool:
@@ -147,6 +213,12 @@ class _CredentialChain(Generic[M]):
         return chain
 
     def _run(self, call: Callable[[M], object]):
+        # A chain called on its own has a budget too (GRPH-3791): three credentials that
+        # send nothing were three full waits, and the proxy in front holds for two.
+        with call_budget():
+            return self._walk(call)
+
+    def _walk(self, call: Callable[[M], object]):
         self.failed_over = False
         chain = self._chain()
         failed: list[tuple[str, str, BaseException]] = []
@@ -158,7 +230,14 @@ class _CredentialChain(Generic[M]):
                 failed.append((cid, provider, exc))
                 terminal = not is_retryable(exc)
                 last = position == len(chain) - 1
-                if terminal or last:
+                # The caller's budget is spent: the next credential is not asked, and the
+                # failures in hand are reported now rather than after the proxy gave up.
+                out_of_time = not terminal and not last and not room_for_another_call()
+                if out_of_time:
+                    logger.warning(
+                        "credential %s failed retryably (%s); %s is not tried: the request's "
+                        "time for model calls is used up", cid, exc, chain[position + 1][0])
+                if terminal or last or out_of_time:
                     self.answered_by = ""
                     if len(failed) == 1:
                         raise
@@ -188,10 +267,12 @@ class FailoverChat(_CredentialChain[ChatModel]):
     """
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
+             temperature: float | None = None, timeout: float | None = None) -> str:
         kwargs = {"system": system, "context": context, "question": question}
         if temperature is not None:
             kwargs["temperature"] = temperature
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         return self._run(lambda model: model.chat(**kwargs))
 
 

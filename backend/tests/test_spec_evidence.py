@@ -161,3 +161,82 @@ def test_approving_with_no_person_to_name_records_none_and_reports_unknown(db, p
     assert row.status == docs.LOCKED  # approval still lands (D2)
     assert row.approved_by == ""
     assert ev.evidence(db, row)["status"] == ev.UNKNOWN
+
+
+# GRPH-3478: the security-review result the console is sent.
+
+
+def test_no_security_review_is_sent_as_not_reviewed_with_no_counts(db, pid):
+    _idea(db, pid, BODY, by="user:u1")
+    _accept(db, pid, by="user:u1")
+    got = ev.design_sent(db, pid, ["security_review"])
+    assert got == {"security_review": {"status": "not reviewed"}}
+    assert "counts" not in got["security_review"]
+
+
+def test_security_review_counts_carry_no_finding_text_spec_name_rule_or_person(db, pid):
+    from app.services import spec_checks as checks
+    from app.services import spec_reviews as reviews
+
+    _idea(db, pid, BODY, by="user:u1")
+    _accept(db, pid, by="user:u1")
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                reason="", actor="user:u1")
+    reviews.record_review(
+        db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+        sound=["roles"], not_checked=["rates"], reviewer="SECRET-person", independent=True,
+        findings=[{"severity": "high", "summary": "SECRET-finding-text",
+                   "details": "SECRET-exploit-detail"}])
+    checks.store_change_verdicts(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                 verdicts=[
+                                     {"rule": "SECRET-rule", "verdict": "matches",
+                                      "code_location": "a.py", "test": "test_a"},
+                                     {"rule": "other", "verdict": "differs",
+                                      "code_location": "b.py", "wrong": "code"},
+                                     {"rule": "third", "verdict": "not verified",
+                                      "reason": "no test"}])
+    got = ev.design_sent(db, pid, ["security_review"])["security_review"]
+    assert got["status"] == "measured"
+    assert set(got) == {"status", "counts"}
+    assert set(got["counts"]) == set(ev.SECURITY_REVIEW_SENT_COUNTS)
+    assert got["counts"]["required"] == 1
+    assert got["counts"]["current"] == 1
+    assert got["counts"]["open_high"] == 1
+    assert got["counts"]["matches"] == 1
+    assert got["counts"]["differs"] == 1
+    assert got["counts"]["not_verified"] == 1
+    blob = str(got)
+    for leak in ("SECRET-finding-text", "SECRET-exploit-detail", "SECRET-person",
+                 "SECRET-rule", "auth-flow"):
+        assert leak not in blob
+
+
+def test_uncomputable_security_review_is_never_sent_as_zeros(db, pid, monkeypatch):
+    def boom(_db, _pid):
+        raise RuntimeError("cannot count")
+
+    monkeypatch.setattr(ev, "_security_review_counts", boom)
+    got = ev.design_sent(db, pid, ["security_review"])
+    assert got == {"security_review": {"status": "not_computable"}}
+    assert "counts" not in got["security_review"]
+    assert "0" not in str(got["security_review"])
+
+
+def test_current_counts_only_a_review_that_counts(db, pid):
+    """GRPH-3796: the console is not told a spec has a current review when the only review of
+    its version is not independent. An independent one makes it current."""
+    from app.services import spec_reviews as reviews
+
+    _idea(db, pid, BODY, by="user:u1")
+    _accept(db, pid, by="user:u1")
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                reason="", actor="user:u1")
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"], reviewer="user:u1")
+    counts = ev.design_sent(db, pid, ["security_review"])["security_review"]["counts"]
+    assert (counts["required"], counts["current"]) == (1, 0)
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"], reviewer="user:u2",
+                          independent=True)
+    counts = ev.design_sent(db, pid, ["security_review"])["security_review"]["counts"]
+    assert (counts["required"], counts["current"]) == (1, 1)

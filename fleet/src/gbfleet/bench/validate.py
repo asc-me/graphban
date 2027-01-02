@@ -212,7 +212,7 @@ def _runner_missing(argv: list[str], done: subprocess.CompletedProcess[str]) -> 
     return ""
 
 
-def _run_one(repo: Path, tree: Path, check: Check) -> tuple[str, str]:
+def _run_one(repo: Path, tree: Path, check: Check, output: list[str] | None = None) -> tuple[str, str]:
     """One component's run of the check in the checked-out `tree`."""
     # argv, not a shell: the command is split like a shell would, with no expansion.
     argv, cwd = resolve_check(repo, tree, check)
@@ -226,6 +226,8 @@ def _run_one(repo: Path, tree: Path, check: Check) -> tuple[str, str]:
         return UNRUNNABLE, f"cannot run check: {exc}"
     except subprocess.TimeoutExpired:
         return TIMED_OUT, f"check ran past {CHECK_TIMEOUT_S}s"
+    if output is not None:
+        output.append(done.stdout + "\n" + done.stderr)
     if done.returncode == 0:
         return PASS, ""
     missing = _runner_missing(argv, done)
@@ -233,7 +235,8 @@ def _run_one(repo: Path, tree: Path, check: Check) -> tuple[str, str]:
 
 
 def run_check(repo: Path, ref: str, check: Check, overlay: str = "",
-              files: tuple[tuple[str, str], ...] = ()) -> tuple[str, str]:
+              files: tuple[tuple[str, str], ...] = (),
+              output: list[str] | None = None) -> tuple[str, str]:
     """PASS or FAIL for the check at `ref`; BAD_REF when `ref` cannot be checked out;
     UNRUNNABLE when the command or its runner cannot start (a missing binary, runner module
     or node_modules is not a red check, so it must never count as discriminating); BAD_OVERLAY when the test files cannot be laid
@@ -242,6 +245,7 @@ def run_check(repo: Path, ref: str, check: Check, overlay: str = "",
     `overlay`, a second ref, supplies the check's test files on top of `ref`: a test that
     only exists in the reference commit must still be run against the base. `files`,
     (path, source) pairs, are then written over the tree: a literal implementation of a brief.
+    `output`, when given, collects what each run of the check printed (G2 reads its observation).
     """
     with tempfile.TemporaryDirectory(prefix="gbfleet-bench-") as tmp:
         tree = Path(tmp) / "tree"
@@ -260,7 +264,7 @@ def run_check(repo: Path, ref: str, check: Check, overlay: str = "",
             # One run per component the tests live in; green only when every run is green.
             outcome = PASS
             for part in split_by_component(tree, check):
-                got, why = _run_one(repo, tree, part)
+                got, why = _run_one(repo, tree, part, output)
                 if got in INCONCLUSIVE:
                     return got, why
                 if got == FAIL:
@@ -322,13 +326,35 @@ def _review(repo: Path, task: Task) -> Verdict:
     return Verdict(task.id, "ok")
 
 
+def _planner(task: Task) -> Verdict:
+    """A planner task is valid when its PRD and code graph ship, it has at least one dependent
+    pair, and a plan built from the real merges scores full marks on all four numbers."""
+    from . import planner as pl
+
+    try:
+        ref = pl.reference(task.planner)
+    except pl.PlanError as exc:
+        return Verdict(task.id, "no_reference", str(exc))
+    for name in ("prd.md", "graph.txt"):
+        if not (pl.planner_dir() / task.planner / name).is_file():
+            return Verdict(task.id, "no_reference", f"{task.planner}/{name} is not shipped")
+    if not ref.dependent_pairs():
+        return Verdict(task.id, "no_order_pairs", "no two merges changed the same function")
+    got = pl.score_plan(pl.reference_plan(ref), ref)
+    short = {k: v for k, v in got.items() if v < 1.0}
+    if short:
+        return Verdict(task.id, "reference_below_full",
+                       ", ".join(f"{k} {v:.2f}" for k, v in short.items()))
+    return Verdict(task.id, "ok")
+
+
 def validate(suite: Suite, repo: Path, *, skip_base: bool = False,
              skip_literal: bool = False) -> list[Verdict]:
     """`skip_base` and `skip_literal` exist only so a test can sabotage the at-base run or the
     literal-brief run and watch it fail."""
     out = [
-        _build(repo, t, skip_base=skip_base, skip_literal=skip_literal)
-        if t.kind == "build" else _review(repo, t)
+        _build(repo, t, skip_base=skip_base, skip_literal=skip_literal) if t.kind == "build"
+        else _planner(t) if t.kind == "planner" else _review(repo, t)
         for t in suite.tasks
     ]
     # The quick list is part of the suite: a version whose quick sample drops a covered leaf

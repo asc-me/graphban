@@ -3023,3 +3023,44 @@ def test_record_earlier_fails_when_a_record_fails(tmp_path, capsys):
     _record_commit(repo, "a")
     _git(repo, "tag", "2026.12.1")
     assert rel.cmd_record_earlier(repo, record=lambda *a, **k: "down") == 1
+
+
+# --- The draft step (GRPH-3779) -----------------------------------------------------------
+def test_the_draft_step_shows_progress_and_ends_with_the_state():
+    calls, said = [], []
+    answers = iter([
+        {"state": "running", "tickets_done": 95, "cards_done": 0},
+        {"state": "running", "tickets_done": 95, "cards_done": 40},
+        {"state": "ready", "tickets_done": 95, "cards_done": 95}])
+
+    def call(method, path, body):
+        calls.append((method, path, body))
+        return next(answers)
+
+    state = rel.draft_story("2027.1.1", ["a" * 40], call=call, sleep=lambda _s: None,
+                            out=said.append)
+    assert state == "ready"
+    assert calls[0] == ("POST", "/releases/2027.1.1/draft", {"commits": ["a" * 40]})
+    assert said[0].endswith("95 tickets are done") and "40 of 95" in said[1]
+    assert said[-1] == "Release story draft: ready"
+
+
+def test_the_draft_step_says_so_when_the_server_cannot_be_reached_and_goes_on(capsys):
+    def call(method, path, body):
+        raise RuntimeError("connection refused")
+
+    assert rel.draft_story("2027.1.1", [], call=call, out=lambda _m: None) == "unavailable"
+    err = capsys.readouterr().err
+    assert "connection refused" in err and "plain notes" in err
+
+
+def test_stamp_asks_for_the_draft_after_stamping(tmp_path, capsys):
+    import datetime as dt
+
+    from tests.test_release_cut import make_src  # noqa: PLC0415 - the stamp fixture
+
+    src = make_src(tmp_path)
+    asked = []
+    assert rel.cmd_stamp(src, "2099.01.1", today=dt.date(2099, 1, 2),
+                         draft=lambda v, c: asked.append(v) or "ready") == 0
+    assert asked == ["2099.01.1"]

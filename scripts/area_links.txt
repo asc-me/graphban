@@ -14,6 +14,10 @@ agent_chat -> items | existing
 agent_instructions -> playbooks | skill versions come from the playbook pack, read-only (GRPH-3731)
 spec_causes -> upstream | a confirmed prompt issue is reported to Graphban only as the person read it (GRPH-3736)
 release_story_draft -> fleet | acceptance clauses are read with the one parser (GRPH-3755)
+release_story_draft -> prds | the PRD section text a ticket was built from is read with section_bodies (GRPH-3758)
+release_story_draft -> release_story_rules | each drafted card is checked for sources and numbers (GRPH-3758)
+release_story -> release_story_rules | sources and numbers are checked by the rules module, called from make_story (GRPH-3758)
+release_story_rules -> release_story | the rules raise the story file's own StoryInvalid (GRPH-3758)
 agent_chat -> memory | existing
 agent_chat -> platform | existing
 alerts -> delegation | existing
@@ -376,6 +380,7 @@ spec_publish -> spec_ids | existing
 spec_pull -> code_sync | existing
 spec_pull -> prds | existing
 spec_pull -> spec_ids | existing
+spec_reviews -> stack | the enforce preview reads sign-off holds at the project's head commit (GRPH-3795)
 specs -> spec_pull | existing
 specs -> sync_storage | existing
 stack -> spec_causes | a replaced map keeps the range each new part first appeared in (GRPH-3732)

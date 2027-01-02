@@ -59,6 +59,10 @@ os.environ["CI_PULL_SECONDS"] = "0"
 # `repo_visibility.refresh` / `refresh_due` directly. A timer that reached api.github.com
 # mid-test would be a flake.
 os.environ["REPO_VISIBILITY_SECONDS"] = "0"
+# The harness review-check refresh is OFF for the suite (GRPH-3799). Its tests drive the
+# loop and `check_reviews_all` directly; an immediate startup pass would rewrite fixture
+# checks mid-test.
+os.environ["REVIEW_CHECKS_SECONDS"] = "0"
 # The registration sender is OFF for the suite (GRPH-2108). Its tests drive
 # `registration.send_due` with a fake intake. A live tick would post every fixture account
 # to feedback.asc-me.dev.

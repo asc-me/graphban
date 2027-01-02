@@ -48,7 +48,8 @@ def test_ticket_entry_fields_and_data_framing(db, proj, monkeypatch):
     item = db.get(Item, "in-1")
     e = rsd.ticket_entry(item)
     assert set(e) == {"ticket", "title", "description", "acceptance", "type", "areas",
-                      "prd_section", "measurements", "notes"}
+                      "prd_section", "measurements", "notes", "security"}
+    assert e["security"] is False
     assert e["acceptance"] == ["totals show"] and e["type"] == "feature"
     assert e["areas"] == ["web/src/a.tsx"] and e["prd_section"] == "Goals"
     assert e["measurements"] == [{"kind": "test", "detail": "ok", "passed": 12, "failed": 0}]
@@ -103,7 +104,8 @@ def _entries(n):
 def _good(batch_prompt_tickets):
     return {"cards": [{"ticket": t, "group": "New", "title": f"AI {t}", "what_changed": "x",
                        "how_it_helps": "y", "large": False,
-                       "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": t}]}
+                       "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": t},
+                                   {"claim": "what_changed", "kind": "ticket", "ref": t}]}
                       for t in batch_prompt_tickets]}
 
 
@@ -265,3 +267,139 @@ def test_batch_gets_three_minutes_and_a_hung_call_is_ended(monkeypatch):
     assert rsd.BATCH_SECONDS != 180
     monkeypatch.undo()
     assert rsd.BATCH_SECONDS == 180
+
+
+def test_draft_cards_marks_an_unsourced_number_and_keeps_the_card(db, proj):
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+    entries = [rsd.ticket_entry(item)]
+    texts = rsd.release_source_texts(db, rel, facts)
+    calls = []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        t = item.key
+        return {"cards": [{"ticket": t, "group": "New", "title": "Totals",
+                           "what_changed": "Now 42 pages", "how_it_helps": "totals show",
+                           "sources": [{"claim": "what_changed", "kind": "ticket", "ref": t},
+                                       {"claim": "how_it_helps", "kind": "ticket", "ref": t}]}]}
+
+    out = rsd.draft_cards(entries, facts, ask, clock=Clock(), source_texts=texts)
+    assert len(calls) == 1
+    assert out["cards"][0]["what_changed"] == "Now 42 pages"
+    assert any("42" in r for r in out["cards"][0]["reasons"])
+
+
+def test_one_bad_card_of_ten_is_marked_and_the_other_nine_stay_drafted():
+    es, calls = _entries(10), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _good(_tickets_in(prompt))
+        r["cards"][0]["what_changed"] = "Now 42 pages"
+        return r
+
+    out = rsd.draft_cards(es, _facts(es), ask, clock=Clock())
+    assert len(calls) == 1
+    cards = {c["ticket"]: c for c in out["cards"]}
+    assert cards["T-0"]["what_changed"] == "Now 42 pages"
+    assert any("42" in r for r in cards["T-0"]["reasons"])
+    for i in range(1, 10):
+        assert cards[f"T-{i}"]["title"] == f"AI T-{i}"
+        assert not cards[f"T-{i}"].get("reasons")
+        assert cards[f"T-{i}"]["group"] == "New"
+
+
+def test_draft_cards_marks_a_source_outside_the_release():
+    es, calls = _entries(1), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _good(_tickets_in(prompt))
+        r["cards"][0]["sources"] = [{"claim": "how_it_helps", "kind": "ticket", "ref": "T-99"},
+                                    {"claim": "what_changed", "kind": "ticket", "ref": "T-0"}]
+        return r
+
+    out = rsd.draft_cards(es, _facts(es), ask, clock=Clock())
+    assert len(calls) == 1
+    assert out["cards"][0]["title"] == "AI T-0"
+    assert any("T-99" in r for r in out["cards"][0]["reasons"])
+
+
+def test_a_number_only_in_the_prd_section_text_passes(db, proj):
+    from app.models import Prd, PrdVersion
+
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.prd_id, item.prd_section, item.baseline_at_claim = "GRPH-P9", "Speed", "1.0"
+    item.description = "Search is quicker"
+    db.add(Prd(id="GRPH-P9", project_id=proj, number=9, title="Speed",
+               body="## Speed\n\nSearch now takes 40 ms.\n"))
+    db.add(PrdVersion(prd_id="GRPH-P9", project_id=proj, version="1.0",
+                      body="## Speed\n\nSearch now takes 40 ms.\n"))
+    db.commit()
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+    texts = rsd.release_source_texts(db, rel, facts)
+    assert "40" in texts[item.key]["prd_section"]
+    assert rsd.ticket_entry(item, db)["prd_section"] != "Speed"
+    assert "40" in rsd.ticket_entry(item, db)["prd_section"]
+    from app.services import release_story_rules as rules
+
+    card = {"ticket": item.key, "group": "Better", "title": "Faster",
+            "what_changed": "Takes 40 ms, measured by CI on the test runner",
+            "how_it_helps": "", "sources": [{"claim": "what_changed", "kind": "prd_section",
+                                             "ref": item.key}]}
+    assert rules.check_card(card, texts) == []
+
+
+def test_marked_ticket_row_is_flagged_through_draft_cards_and_removal_survives_redraft(db, proj):
+    from app.models import SpecFinding, SpecReview
+    from app.services import release_story_rules as rules
+
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.tags = ["Security"]
+    item.description = "Show totals\nAnyone could read another project's data by guessing the key.\n\n## Acceptance\n- totals show\n"
+    db.commit()
+    entries = [rsd.ticket_entry(item, db)]
+    assert entries[0]["security"] is True
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+
+    def ask(prompt, timeout=None):
+        t = item.key
+        return {"cards": [{"ticket": t, "group": "Fixed", "title": "Projects are private",
+                           "what_changed": "Project data is now checked.",
+                           "how_it_helps": "Only members see a project.",
+                           "sources": [{"claim": "what_changed", "kind": "ticket", "ref": t},
+                                       {"claim": "how_it_helps", "kind": "ticket", "ref": t}]}]}
+
+    out = rsd.draft_cards(entries, facts, ask, clock=Clock())
+    card = out["cards"][0]
+    assert card.get("security") is True
+    texts = rsd.texts_from_entries(entries)
+    assert rules.approval_blockers([card], texts)
+    rules.set_security(card, False, by="user:1", role="owner")
+    assert rules.is_security(card, texts) is False
+    saved = rs.save_story({"release": rel.version, "cards": [card]}, facts, texts)
+    kept = saved["cards"][0]
+    assert "security" not in kept and kept["security_removed_by"] == "user:1"
+    redraft = rsd.draft_cards(entries, facts, ask, clock=Clock(),
+                              kept={item.key: kept})
+    again = redraft["cards"][0]
+    assert "security" not in again and again["security_removed_by"] == "user:1"
+    rules.flag_security([again], texts)
+    assert "security" not in again
+    rules.set_security(again, True, by="amy", role="owner")
+    assert again["security"] is True and "security_removed_by" not in again
+
+    item.tags = []
+    db.add(SpecReview(id="rv-sec", project_id=proj, slug="story", spec_version="1",
+                      commit="b" * 40, sound=["ok"], not_checked=["later"]))
+    db.flush()
+    db.add(SpecFinding(id="f-sec", project_id=proj, slug="story", review_id="rv-sec",
+                       severity="high", summary="keys leak", fingerprint="high:keys leak",
+                       item_id=item.key))
+    db.commit()
+    assert rsd.ticket_entry(item, db)["security"] is True
+    assert rsd.release_source_texts(db, rel, facts)[item.key]["security"] is True

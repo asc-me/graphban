@@ -1,0 +1,246 @@
+{
+ "prd": "GRPH-P127",
+ "sections": [
+  "Directory-resolved agent config",
+  "First run for several repositories",
+  "Several repositories per project",
+  "Connected repositories view"
+ ],
+ "pieces": [
+  {
+   "id": "GRPH-2687",
+   "section": "Directory-resolved agent config",
+   "files": [
+    "cli/src/gban/cli.py",
+    "cli/tests/test_doctor.py",
+    "cli/tests/test_fleet_until.py",
+    "cli/tests/test_session.py"
+   ],
+   "functions": [
+    "cli/src/gban/cli.py::def _cwd_project(args, configured: str) -> str:",
+    "cli/src/gban/cli.py::def _named_project(args, rest: list[str]) -> str:",
+    "cli/src/gban/cli.py::def cmd_doctor(args) -> int:",
+    "cli/src/gban/cli.py::def cmd_fleet(args) -> int:",
+    "cli/src/gban/cli.py::def cmd_whoami(args) -> int:",
+    "cli/tests/test_doctor.py::def test_doctor_says_when_the_repositorys_project_has_no_stored_key(home, monkey",
+    "cli/tests/test_fleet_until.py::def test_until_prefers_the_cwd_project_over_the_login_default(seen, monkeypatch,",
+    "cli/tests/test_fleet_until.py::def test_until_with_a_named_project_skips_the_cwd(seen, monkeypatch):",
+    "cli/tests/test_session.py::class _WhoamiClient:",
+    "cli/tests/test_session.py::def test_a_refusal_is_printed_in_the_servers_own_words_with_its_hint(home, monke",
+    "cli/tests/test_session.py::def test_whoami_is_silent_when_cwd_does_not_match_any_project(",
+    "cli/tests/test_session.py::def test_whoami_is_silent_when_cwd_matches_configured_project(",
+    "cli/tests/test_session.py::def test_whoami_json_includes_cwd_project_on_mismatch(",
+    "cli/tests/test_session.py::def test_whoami_warns_when_cwd_resolves_to_a_different_project("
+   ]
+  },
+  {
+   "id": "GRPH-2691",
+   "section": "First run for several repositories",
+   "files": [
+    "cli/src/gban/cli.py",
+    "cli/src/gban/server.py",
+    "cli/tests/test_server_install.py",
+    "web/src/features/onboarding/ConnectStep.test.tsx",
+    "web/src/features/onboarding/ConnectStep.tsx"
+   ],
+   "functions": [
+    "cli/src/gban/cli.py::def _adopt_siblings_hint(repo: Path) -> str:",
+    "cli/src/gban/cli.py::def cmd_server(args) -> int:",
+    "cli/src/gban/server.py::def install(opts: Options, say=lambda text: None, hand_off: bool = True) -> Resu",
+    "cli/src/gban/server.py::def summary(res: Result, opts: Options, next_step: bool = True) -> str:",
+    "cli/tests/test_server_install.py::def test_several_projects_outside_a_checkout_point_at_gban_adopt_not_setup(tmp_p",
+    "web/src/features/onboarding/ConnectStep.tsx::export function ConnectStep({"
+   ]
+  },
+  {
+   "id": "GRPH-2686",
+   "section": "Directory-resolved agent config",
+   "files": [
+    "cli/src/gban/cli.py",
+    "cli/src/gban/config.py",
+    "cli/src/gban/mcp.py",
+    "cli/src/gban/setup.py",
+    "cli/tests/test_acts.py",
+    "cli/tests/test_adopt.py",
+    "cli/tests/test_mcp.py",
+    "cli/tests/test_setup.py"
+   ],
+   "functions": [
+    "cli/src/gban/cli.py::def _parser() -> argparse.ArgumentParser:",
+    "cli/src/gban/cli.py::def _poll(args) -> None:",
+    "cli/src/gban/config.py::def _agent_key(value: str) -> str:",
+    "cli/src/gban/config.py::def save_supervisor_key(project: str, key: str) -> Path | None:",
+    "cli/src/gban/setup.py::def destinations(repo: Path, scope: str, home: Path, grok: Path,",
+    "cli/src/gban/setup.py::def run(client: Client, url: str, project: str, repo: Path, *, scope: str = \"use",
+    "cli/tests/test_adopt.py::def test_undo_order_never_matters_a_shared_entry_another_adopt_changed_is_left(",
+    "cli/tests/test_setup.py::def test_a_working_claude_key_is_copied_onto_a_grok_key_that_cannot_delegate(",
+    "cli/tests/test_setup.py::def test_an_unscoped_key_that_can_write_is_minted_over_every_harness(",
+    "cli/tests/test_setup.py::def test_args_arrays_are_not_mistaken_for_table_headers(tmp_path, wired, no_grok",
+    "cli/tests/test_setup.py::def test_reuse_repairs_a_gbfleet_entry_missing_workspace(tmp_path, wired, no_gro",
+    "cli/tests/test_setup.py::def test_setup_writes_codex_http_headers_when_codex_and_its_file_exist(",
+    "cli/tests/test_setup.py::def test_setup_writes_grok_toml_mcp_servers_when_the_file_exists(",
+    "cli/tests/test_setup.py::def test_user_scope_backs_up_an_entry_pointing_elsewhere_and_names_both(",
+    "cli/tests/test_setup.py::def test_user_scope_backs_up_an_entry_whose_repo_path_has_a_backslash(",
+    "cli/tests/test_setup.py::def test_user_scope_rewriting_the_same_target_makes_no_backup("
+   ]
+  },
+  {
+   "id": "GRPH-2690",
+   "section": "Several repositories per project",
+   "files": [
+    ".claude/agents/README.md",
+    ".codex/agents/README.md",
+    ".cursor/agents/README.md",
+    "AGENTS.md",
+    "backend/alembic/versions/0294_item_repo.py",
+    "backend/app/mcp_server.py",
+    "backend/app/models/__init__.py",
+    "backend/app/services/collision.py",
+    "backend/app/services/drains.py",
+    "backend/app/services/items.py",
+    "backend/scripts/gban_playbooks.json",
+    "backend/tests/test_item_repo.py",
+    "backend/tests/test_project_sync_outbox.py",
+    "backend/tests/test_stack_app_record.py",
+    "fleet/src/gbfleet/until.py",
+    "fleet/src/gbfleet/until_delegate.py",
+    "fleet/src/gbfleet/until_record.py",
+    "fleet/tests/test_until_item_repo.py"
+   ],
+   "functions": [
+    "backend/app/mcp_server.py::def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,",
+    "backend/app/mcp_server.py::def _with_finding_grain() -> dict:",
+    "backend/app/models/__init__.py::class Item(Base):",
+    "backend/app/services/collision.py::def clusters_for_project(db: Session, project_id: str | None, status: str | None",
+    "backend/app/services/drains.py::def _pin_repo(db: Session, drain: Drain) -> None:",
+    "backend/app/services/items.py::def create_item(",
+    "backend/app/services/items.py::def default_maintenance_line(db: Session, *, kind: str | None, explicit_kind: bo",
+    "backend/app/services/items.py::def item_dict(item: Item) -> dict:",
+    "backend/app/services/items.py::def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None",
+    "backend/tests/test_project_sync_outbox.py::def test_alembic_head_is_the_proposal_migration():",
+    "backend/tests/test_stack_app_record.py::def test_alembic_stays_single_head_with_0140_in_the_chain():",
+    "fleet/src/gbfleet/until.py::def run(",
+    "fleet/src/gbfleet/until_delegate.py::def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,",
+    "fleet/src/gbfleet/until_delegate.py::def _scope(prd: str | None, line: str | None = None) -> dict:",
+    "fleet/src/gbfleet/until_record.py::class DrainView:",
+    "fleet/src/gbfleet/until_record.py::def foreign_record(planner: Graphban, *, scope: str, own: str = \"\") -> str | Non"
+   ]
+  },
+  {
+   "id": "GRPH-2688",
+   "section": "Directory-resolved agent config",
+   "files": [
+    "docs/delegation.md",
+    "fleet/README.md",
+    "fleet/src/gbfleet/cli.py",
+    "fleet/src/gbfleet/mcp.py",
+    "fleet/tests/test_adopt.py",
+    "fleet/tests/test_lock.py",
+    "fleet/tests/test_mcp.py",
+    "fleet/tests/test_mcp_resolve.py"
+   ],
+   "functions": [
+    "fleet/src/gbfleet/cli.py::def _serve_stdio(args) -> int:",
+    "fleet/src/gbfleet/cli.py::def build_parser() -> argparse.ArgumentParser:",
+    "fleet/src/gbfleet/mcp.py::def _write(sink: TextIO, message: dict) -> None:",
+    "fleet/tests/test_adopt.py::def test_mcp_sweeps_the_repositories_it_does_not_own(",
+    "fleet/tests/test_adopt.py::def test_mcp_ticks_the_leftover_pid(",
+    "fleet/tests/test_mcp.py::def _run_mcp(git_repo: Path, workspace: Path, monkeypatch) -> Fleet:"
+   ]
+  },
+  {
+   "id": "GRPH-2689",
+   "section": "Several repositories per project",
+   "files": [
+    ".claude/agents/README.md",
+    ".codex/agents/README.md",
+    ".cursor/agents/README.md",
+    "AGENTS.md",
+    "backend/alembic/versions/0295_project_repos.py",
+    "backend/app/models/__init__.py",
+    "backend/app/routers/projects.py",
+    "backend/app/schemas/__init__.py",
+    "backend/app/services/projects.py",
+    "backend/scripts/gban_playbooks.json",
+    "backend/tests/test_project_repos.py",
+    "backend/tests/test_project_sync_outbox.py",
+    "backend/tests/test_stack_app_record.py",
+    "cli/src/gban/adopt.py",
+    "cli/src/gban/cli.py",
+    "cli/src/gban/setup.py",
+    "cli/tests/test_adopt.py",
+    "cli/tests/test_project_repos.py",
+    "docs/data-model.md",
+    "web/src/__tests__/org-gitops.test.tsx",
+    "web/src/features/settings/ProjectReposPanel.test.tsx",
+    "web/src/features/settings/ProjectReposPanel.tsx",
+    "web/src/features/settings/SettingsView.tsx",
+    "web/src/lib/types.ts"
+   ],
+   "functions": [
+    "backend/app/models/__init__.py::class Project(Base):",
+    "backend/app/routers/projects.py::def update_project(",
+    "backend/app/schemas/__init__.py::class ProjectOut(ORMModel):",
+    "backend/app/schemas/__init__.py::class ProjectUpdate(BaseModel):",
+    "backend/app/services/projects.py::def normalize_repo_url(raw: str | None) -> str | None:",
+    "backend/tests/test_project_sync_outbox.py::def test_alembic_head_is_the_proposal_migration():",
+    "backend/tests/test_stack_app_record.py::def test_alembic_stays_single_head_with_0140_in_the_chain():",
+    "cli/src/gban/adopt.py::class Manifest:",
+    "cli/src/gban/adopt.py::def note_project(project: str, name: str, repo_url: str | None) -> None:",
+    "cli/src/gban/adopt.py::def plan(repo: Path, scope: str = \"user\", home: Path | None = None,",
+    "cli/src/gban/adopt.py::def undo(m: Manifest, *, revoke=None, uninstall=_uninstall_service, export=None,",
+    "cli/src/gban/cli.py::def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre",
+    "cli/src/gban/cli.py::def _adopt_plan_lines(repo: Path, project: str, url: str, planned: dict,",
+    "cli/src/gban/cli.py::def _adopt_resolve(client, repo: Path, asked: str = \"\", stored: str = \"\"):",
+    "cli/src/gban/cli.py::def cmd_adopt_undo(args, repo: Path) -> int:",
+    "cli/src/gban/setup.py::def archived_match(client, here: Path) -> tuple[str, str] | None:",
+    "cli/src/gban/setup.py::def is_repo(path: Path) -> bool:",
+    "cli/src/gban/setup.py::def match(projects: list[dict], here: Path) -> tuple[dict, list[dict]]:",
+    "cli/src/gban/setup.py::def resolve_project(client, here: Path, asked: str = \"\", stored: str = \"\") -> tu",
+    "cli/tests/test_adopt.py::def test_a_single_adopt_says_nothing_of_adopt_all_without_a_sibling(world, capsy",
+    "web/src/__tests__/org-gitops.test.tsx::function renderNav(ui: ReactNode, path = \"/p/APP/tracker\") {",
+    "web/src/features/settings/SettingsView.tsx::function ProjectPanel() {"
+   ]
+  },
+  {
+   "id": "GRPH-2692",
+   "section": "Connected repositories view",
+   "files": [
+    "backend/app/routers/machines.py",
+    "backend/app/services/machines.py",
+    "backend/tests/shard_weights.json",
+    "backend/tests/sharding.py",
+    "backend/tests/test_machine_repos.py",
+    "cli/src/gban/cli.py",
+    "cli/src/gban/machine.py",
+    "cli/tests/test_machine_report.py",
+    "cli/tests/test_server_harness_step.py",
+    "docs/api-reference.md",
+    "docs/data-model.md",
+    "web/src/features/projecthome/ProjectHome.tsx",
+    "web/src/features/settings/ConnectedReposCard.test.tsx",
+    "web/src/features/settings/ConnectedReposCard.tsx",
+    "web/src/lib/api.ts",
+    "web/src/lib/queries.ts",
+    "web/src/lib/types.ts"
+   ],
+   "functions": [
+    "backend/app/routers/machines.py::class HarnessIn(BaseModel):",
+    "backend/app/routers/machines.py::class ReportIn(BaseModel):",
+    "backend/app/routers/machines.py::def list_machines(db: Session = Depends(get_db), user: User = Depends(get_curren",
+    "backend/app/services/machines.py::def report(db: Session, user, *, machine_id: str, label: str = \"\", os: str = \"\",",
+    "cli/src/gban/cli.py::def _adopt_apply(args, repo: Path, client, url: str, project: str, how: str, cre",
+    "cli/src/gban/cli.py::def _setup_auto(args, url: str, client) -> int:",
+    "cli/src/gban/cli.py::def cmd_setup(args) -> int:",
+    "cli/src/gban/machine.py::def _harnesses() -> list[dict]:",
+    "cli/src/gban/machine.py::def payload(project: str, lines: list[dict]) -> dict:",
+    "cli/src/gban/machine.py::def send(url: str, project: str, lines: list[dict]) -> list[dict]:",
+    "cli/tests/test_machine_report.py::def test_an_older_server_that_refuses_the_field_still_gets_the_report(home, monk",
+    "cli/tests/test_server_harness_step.py::def test_setup_runs_the_step_before_it_reports(tmp_path, monkeypatch):",
+    "web/src/features/projecthome/ProjectHome.tsx::export function ProjectHome() {",
+    "web/src/lib/api.ts::export const api = {",
+    "web/src/lib/queries.ts::export function useMachines() {"
+   ]
+  }
+ ]
+}

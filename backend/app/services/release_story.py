@@ -94,9 +94,10 @@ def _band(card: dict) -> int:
     return 0 if card["large"] else 1
 
 
-def _try_it(raw, ticket: str, reading: bool) -> str | None:
+def _try_it(raw, ticket: str, reading: bool, *, from_model: bool = False) -> str | None:
     """A page of the app, or `command: ...`. Making a story refuses a page the app does not
-    list; reading keeps the card and drops the place."""
+    list; reading keeps the card and drops the place. A model card keeps the text so the
+    draft rules can mark it instead of failing the batch."""
     text = _text(raw, f"{ticket}: place to try it") or None
     if text is None:
         return None
@@ -106,11 +107,13 @@ def _try_it(raw, ticket: str, reading: bool) -> str | None:
     if why:
         if reading:
             return None
+        if from_model:
+            return text
         raise StoryInvalid(f"{ticket}: {why}")
     return text
 
 
-def _card(raw, facts: dict, reading: bool = False) -> dict:
+def _card(raw, facts: dict, reading: bool = False, *, from_model: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise StoryInvalid("each card is an object")
     ticket = _text(raw.get("ticket"), "a card's ticket", required=True)
@@ -124,7 +127,9 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         raise StoryInvalid(f"{ticket}: order must be a whole number")
     sources = _sources(raw.get("sources"), ticket)
     helps = _text(raw.get("how_it_helps"), f"{ticket}: how it helps")
-    if helps and not any(s["claim"] == "how_it_helps" for s in sources):
+    # Making a story still refuses an unsourced "how it helps". A model card keeps the
+    # claim so `check_card` can mark it the same way as an unsourced "what changed".
+    if helps and not any(s["claim"] == "how_it_helps" for s in sources) and not from_model:
         raise StoryInvalid(f"{ticket}: how it helps needs a source "
                            "(a ticket in the release, its evidence, or its PRD section)")
     rec = facts[ticket]
@@ -141,13 +146,33 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         "large": bool(raw.get("large")) and group != UNDER_THE_HOOD,
         "order": order,
         "picture": _picture(raw.get("picture"), ticket, group, reading),
-        "try_it": _try_it(raw.get("try_it"), ticket, reading),
+        "try_it": _try_it(raw.get("try_it"), ticket, reading, from_model=from_model),
         "sources": sources,
     }
+    # Security flag, its confirmation and who removed it (GRPH-3759). Kept only when set, so a
+    # card with none round-trips unchanged. The model may add the flag; confirmation and the
+    # removal record are a person's act, so a model-written card cannot carry them.
+    if raw.get("security") is True:
+        card["security"] = True
+    if not from_model:
+        confirmed = raw.get("security_confirmed")
+        if isinstance(confirmed, str) and confirmed.strip():
+            card["security_confirmed"] = confirmed.strip()
+        removed = raw.get("security_removed_by")
+        if isinstance(removed, str) and removed.strip():
+            card["security_removed_by"] = removed.strip()
+    reasons = raw.get("reasons")
+    if reasons is not None:
+        if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+            raise StoryInvalid(f"{ticket}: reasons must be a list of text")
+        kept = [r.strip() for r in reasons if r.strip()]
+        if kept:
+            card["reasons"] = kept
     return card
 
 
-def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False) -> dict:
+def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False,
+               source_texts: dict | None = None) -> dict:
     """A valid story for release `version`, from `draft` and the records in `facts`.
 
     `facts` maps each ticket in the release to `{"model", "send_backs", "prd"}`. Raises
@@ -180,20 +205,34 @@ def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bo
     large = sum(1 for c in cards if c["large"])
     if large > MAX_LARGE:
         raise StoryInvalid(f"{large} large cards; at most {MAX_LARGE} can be large")
+    if source_texts is not None:
+        from app.services import release_story_rules as rules
+
+        rules.mark_cards(cards, source_texts, rules.record_numbers(facts))
     cards.sort(key=lambda c: (_band(c), c["order"]))
     by_group = {g: sum(1 for c in cards if c["group"] == g) for g in GROUPS}
     return {"format_version": FORMAT_VERSION, "release": version,
             "totals": {"tickets": len(cards), "by_group": by_group}, "cards": cards}
 
 
-def validate_story(story: dict, facts: dict[str, dict]) -> dict:
+def validate_story(story: dict, facts: dict[str, dict], *,
+                   source_texts: dict | None = None) -> dict:
     """Check a finished story file; returns it as the records say it should read.
 
-    A valid file round-trips: `validate_story(s, facts) == s`."""
+    A valid file round-trips: `validate_story(s, facts) == s`. Saving a draft passes
+    `source_texts` so a card that fails a source or number rule is marked with the reason."""
     if not isinstance(story, dict):
         raise StoryInvalid("a story is an object")
     version = _text(story.get("release"), "the release version", required=True)
-    return make_story(version, facts, story)
+    return make_story(version, facts, story, source_texts=source_texts)
+
+
+def save_story(story: dict, facts: dict[str, dict], source_texts: dict) -> dict:
+    """A draft stored for approval: shape is checked, and a card that fails a source or
+    number rule is kept with the reasons on it. Approving needs a clean result (GRPH-3760)."""
+    if source_texts is None:
+        raise StoryInvalid("source texts are required to save a story")
+    return validate_story(story, facts, source_texts=source_texts)
 
 
 def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
@@ -222,7 +261,9 @@ def read_story(raw, facts: dict[str, dict] | None = None) -> dict | None:
 
     Reading is kinder than making: a card whose picture template is unknown is kept without
     its picture. An unknown format version, or a file that fails validation for any other
-    reason, is no story; the caller shows today's grouped notes."""
+    reason, is no story; the caller shows today's grouped notes. Reading an approved page
+    checks the file's shape only: the approver decided, and a ticket edited later must not
+    hide a page that is out."""
     if not isinstance(raw, dict):
         return None
     if facts is None:

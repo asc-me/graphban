@@ -71,6 +71,8 @@ from .spawn import (
     spawn, stop,
 )
 from .spawn import _resolved
+from .spawn import clear_child_data as spawn_clear_child_data
+from .spawn import clear_child_tmp as spawn_clear_child_tmp
 from .worktree import Reaped, Worktree
 
 #: Defaults chosen to be boring. PRD-22's own risk table keeps `max_workers` at 4 on
@@ -3827,6 +3829,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        spawn_clear_child_tmp(child)
         # GRPH-2795. Its last calls moved its items after any list this pass read.
         item_cache.distrust(client)
         try:
@@ -8583,6 +8586,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        spawn_clear_child_tmp(child)
         item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(
             path=child.worktree, branch=child.branch, repo=_repo_of(child), base=child.base
@@ -8867,6 +8871,10 @@ def _record_reaped(wave: Wave, child: Child, reaped: Reaped) -> None:
             "worktree salvaged"
         )
 
+    # GRPH-3801. The private data directory lives as long as the worktree, and is removed
+    # only after the reap that removed the worktree and never while the child is running.
+    if reaped.removed and not child.running:
+        spawn_clear_child_data(child)
     observe.child(ChildRecord(
         adapter=child.adapter,
         binary_version=child.binary_version,

@@ -18,9 +18,12 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import signal
 import subprocess
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -331,6 +334,10 @@ class Launch:
     #: silently got nothing from half the fleet has been misled about how much they can
     #: see (GRPH-579).
     debug_path: Path | None = None
+    #: A private directory one adapter keeps per-child state in (OpenCode's session
+    #: database and logs, GRPH-3801). Removed with the worktree, never while the child is
+    #: running. None for adapters whose state lives inside the worktree or their home.
+    data_dir: Path | None = None
 
 
 #: Variables no child inherits, whatever its launch says (GRPH-2334). A supervisor run by
@@ -418,6 +425,12 @@ class Child:
     #: roster so a takeover keeps the proof. "" for a child that predates the marker or
     #: was assembled by hand — its tree is then not swept. Not a credential.
     marker: str = ""
+    #: GRPH-3781. This child's own TMPDIR, made by `spawn` and removed by the drain after
+    #: the child has exited. None for a Child built without one (adopt, tests).
+    tmpdir: Path | None = None
+    #: GRPH-3801. The child's private data directory from its Launch, removed once its
+    #: worktree is reaped and never while the child is running. None for most adapters.
+    data_dir: Path | None = None
     #: Last non-empty holdings the roster reported for this agent (P30 D9 bounce).
     #: `_roster` is overwritten after `release_item`, so reap must not read live
     #: holdings — those are empty and the salvage subject would have no item keys.
@@ -526,6 +539,229 @@ class Child:
         return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
 
+#: GRPH-3781. Share of the temp folder's space, or of its file limit, above which the drain
+#: says so. One event per kind until the share falls back under it.
+TMP_PRESSURE_SHARE = 0.80
+CHILD_TMP_PREFIX = "child-tmp-"
+_pressure_reported: set[str] = set()
+
+
+def tmp_pressure(path: Path, share: float = TMP_PRESSURE_SHARE) -> list[dict]:
+    """Which of space or file limit is above `share` on the folder's filesystem, with numbers.
+
+    Each kind is reported once; it is reported again only after it has dropped below `share`.
+    Where the filesystem has no statvfs, or reports no inode limit, nothing is said.
+    """
+    try:
+        st = os.statvfs(path)
+    except (AttributeError, OSError):
+        return []
+    found = []
+    for kind, total, free in (("space", st.f_blocks, st.f_bavail),
+                              ("files", st.f_files, st.f_ffree)):
+        if not total:
+            _pressure_reported.discard(kind)
+            continue
+        used = total - free
+        if used / total >= share:
+            if kind not in _pressure_reported:
+                _pressure_reported.add(kind)
+                unit = st.f_frsize or 1
+                found.append({
+                    "kind": kind, "path": str(path), "share": round(used / total, 3),
+                    "used": used * unit if kind == "space" else used,
+                    "total": total * unit if kind == "space" else total,
+                })
+        else:
+            _pressure_reported.discard(kind)
+    return found
+
+
+def report_tmp_pressure(path: Path, share: float = TMP_PRESSURE_SHARE) -> None:
+    for f in tmp_pressure(path, share):
+        observe.emit(
+            "tmp_pressure", limit=f["kind"], path=f["path"], share=f["share"],
+            used=f["used"], total=f["total"],
+            detail=(f"the temp folder's {'space' if f['kind'] == 'space' else 'file limit'} is "
+                    f"{f['share']:.0%} used ({f['used']} of {f['total']})"),
+        )
+
+
+def _git(args: list[str], cwd: Path) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return r.returncode, r.stdout
+
+
+def _within(path: str | Path, root: Path) -> bool:
+    """Whether `path` resolves to `root` or to somewhere under it."""
+    top = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([os.path.normcase(os.path.realpath(path)), top]) == top
+    except ValueError:  # another drive
+        return False
+
+
+def _path_of_remote(url: str) -> str | None:
+    """The path a remote URL names on this machine; None when it names another host.
+
+    Git's own rule: `file://` and a bare path are local, any other scheme is a host, and
+    `host:path` is ssh unless a slash comes before the colon (or it is a Windows drive).
+    """
+    if url.startswith("file://"):
+        path = url[len("file://"):]
+        return path[1:] if WINDOWS and path[2:3] == ":" else path
+    if "://" in url:
+        return None
+    head, colon, _rest = url.partition(":")
+    if colon and "/" not in head and "\\" not in head and not (WINDOWS and len(head) == 1):
+        return None
+    return url
+
+
+def _remotes_elsewhere(here: Path, root: Path) -> list[str] | None:
+    """`rev-list` arguments naming the remotes whose refs show a commit is held elsewhere.
+
+    A remote kept under `root` is removed with it, so a push to it is not held anywhere else.
+    None when the remotes cannot be read.
+    """
+    rc, listed = _git(["remote", "-v"], here)
+    if rc:
+        return None
+    local: dict[str, bool] = {}
+    for line in listed.splitlines():
+        name, _tab, url = line.partition("\t")
+        url = url.rsplit(" (", 1)[0].strip()  # drop "(fetch)" or "(push)"
+        path = _path_of_remote(url)
+        inside = not url or (path is not None and _within(os.path.join(here, path), root))
+        local[name] = local.get(name, False) or inside
+    # A name `rev-list` would read as a pattern cannot be named to it, so it shows nothing.
+    return [f"--remotes={name}" for name, inside in local.items()
+            if not inside and not set(name) & set("*?[\\")]
+
+
+#: More reflog entries than this in a linked worktree are not judged: the checkout is kept.
+_REFLOG_TIPS = 400
+_UNREAD = "its state could not be read"
+_UNSAVED = "it has uncommitted or untracked files"
+_UNPUSHED = "it has a commit, a stash or a reflog entry that is on no remote outside this directory"
+
+
+def _why_kept(here: Path, root: Path, bare: bool = False) -> str:
+    """Why the repository at `here` must outlive `root`; "" when removing it loses nothing.
+
+    What is judged is what goes when `root` goes. A repository stored under `root` loses
+    every commit it can reach, so all of them are checked: each ref (branches, tags, the
+    stash, notes), each HEAD (a detached one is listed by no branch) and each reflog (older
+    stashes, a commit left behind by `reset --hard` or a checkout). A worktree whose
+    repository is stored outside `root` loses only its own files, its HEAD and its HEAD
+    reflog; the outer repository's branches and stash stay where they are. Anything that
+    cannot be read is a reason to keep.
+    """
+    rc, common = _git(["rev-parse", "--git-common-dir"], here)
+    elsewhere = _remotes_elsewhere(here, root)
+    if rc or not common.strip() or elsewhere is None:
+        return _UNREAD
+    if not bare:
+        rc, dirty = _git(["status", "--porcelain"], here)
+        if rc:
+            return _UNREAD
+        if dirty.strip():
+            return _UNSAVED
+    if _within(os.path.join(here, common.strip()), root):
+        tips = ["--all", "--reflog"]
+    else:
+        rc, walked = _git(["rev-list", "-g", "HEAD"], here)
+        tips = sorted(set(walked.split()))
+        if rc or len(tips) > _REFLOG_TIPS:
+            return _UNREAD
+        tips.append("HEAD")
+    rc, ahead = _git(["rev-list", "-n", "1", *tips, "--not", *elsewhere], here)
+    if rc:
+        return _UNREAD
+    return _UNPUSHED if ahead.strip() else ""
+
+
+def _kept_checkouts(root: Path) -> list[tuple[Path, str]]:
+    """Each git repository under `root` that must not be removed, with the reason."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
+        if ".git" in dirnames or ".git" in filenames:
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            why = _why_kept(here, root)
+        elif "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+            dirnames[:] = []  # a bare repository: it has no files of its own to judge
+            why = _why_kept(here, root, bare=True)
+        else:
+            continue
+        if why:
+            found.append((here, why))
+    return found
+
+
+def _unpushed_checkouts(root: Path) -> list[Path]:
+    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged)."""
+    return [here for here, _why in _kept_checkouts(root)]
+
+
+def _writable(func, path, _exc):
+    # Git marks object files read-only; Windows refuses to delete those.
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
+def clear_child_tmp(child: Child) -> bool:
+    """Remove the child's own temp directory once it has exited. True when it is gone.
+
+    A directory holding a git checkout with work on no remote is kept and reported. Only the
+    directory `spawn` made for this child is ever touched.
+    """
+    tmp = getattr(child, "tmpdir", None)
+    if tmp is None or child.running or not tmp.is_dir() or tmp.is_symlink():
+        return True
+    kept = _kept_checkouts(tmp)
+    if kept:
+        observe.emit("child_tmp_kept", path=str(tmp), branch=child.branch,
+                     checkouts=[str(here) for here, _why in kept],
+                     reasons=[why for _here, why in kept],
+                     detail="a checkout in the child's temp directory has work on no remote")
+        return False
+    shutil.rmtree(tmp, onerror=_writable)
+    return not tmp.exists()
+
+
+def clear_child_data(child: Child) -> bool:
+    """Remove the child's private data directory once its worktree is gone (GRPH-3801).
+
+    True when it is gone. A running child's directory is never touched. The directory is
+    the one the adapter made for this launch, so only that path is removed.
+    """
+    path = getattr(child, "data_dir", None)
+    if path is None:
+        return True
+    path = Path(path)
+    if getattr(child, "running", False):
+        return False
+    if path.is_symlink() or path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            return False
+        return not path.exists()
+    if not path.exists():
+        return True
+    shutil.rmtree(path, onerror=_writable)
+    return not path.exists()
+
+
 def spawn(
     launch: Launch, worktree: Path, branch: str, log_dir: Path, base: str = "",
     shim_dir: Path | None = None
@@ -579,7 +815,14 @@ def spawn(
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:
         stdin = open(launch.stdin_file, "rb")
+    tmpdir = None
     try:
+        # GRPH-3781: slots reuse their log directory. A previous child may have left a
+        # checkout there, so only a directory created exclusively for this launch is ours.
+        tmpdir = Path(tempfile.mkdtemp(prefix=CHILD_TMP_PREFIX, dir=log_dir))
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            env[name] = str(tmpdir)
+        report_tmp_pressure(tmpdir)
         process = subprocess.Popen(
             launch.argv,
             cwd=str(worktree),
@@ -590,6 +833,11 @@ def spawn(
             **spawn_kwargs(),
         )
     except OSError as exc:
+        if tmpdir is not None:
+            with suppress(OSError):
+                tmpdir.rmdir()  # No child to reap. Only discard an empty directory.
+        if launch.data_dir is not None and Path(launch.data_dir).exists():
+            shutil.rmtree(launch.data_dir, onerror=_writable)
         raise LaunchFailed(
             f"adapter {launch.adapter!r}: could not start {launch.argv[0]!r}: {exc}"
         ) from exc
@@ -616,6 +864,8 @@ def spawn(
         debug_path=launch.debug_path,
         binary_version=launch.binary_version,
         marker=marker,
+        tmpdir=tmpdir,
+        data_dir=Path(launch.data_dir) if launch.data_dir is not None else None,
     )
 
 

@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionRequest, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1242,6 +1242,17 @@ export const api = {
     request<{ groups: ContributionReadyGroup[] }>(
       `/projects/${encodeURIComponent(projectId)}/contributions/ready`,
     ),
+  /** GRPH-3566, P170: contribution requests and their prepared previews. */
+  contributionRequests: (projectId: string) =>
+    request<{ requests: ContributionRequest[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+    ),
+  /** GRPH-3566, P170: pick finished tickets to prepare for the target. A signed-in person. */
+  createContributionRequest: (projectId: string, body: { repo: string; items: string[] }) =>
+    request<ContributionRequest>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>
     request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),
@@ -1767,6 +1778,23 @@ export const api = {
   specSecurityReview: (projectId: string, slug: string) =>
     request<SpecSecurityReview>(
       `/specs/${encodeURIComponent(slug)}/security-review?project_id=${encodeURIComponent(projectId)}`),
+  /** GRPH-3476/GRPH-3477: the security review level and how often findings were marked right. */
+  specReviewLevel: (projectId: string) =>
+    request<SpecReviewLevel>(`/specs/reviews/level?project_id=${encodeURIComponent(projectId)}`),
+  /** What enforce would hold now, for every live spec (GRPH-3795). */
+  specEnforceHolds: (projectId: string) =>
+    request<{ holds: string[] }>(`/specs/reviews/enforce-holds?project_id=${encodeURIComponent(projectId)}`),
+  setSpecReviewLevel: (projectId: string, level: SpecReviewLevel["level"]) =>
+    request<SpecReviewLevel>("/specs/reviews/level", {
+      method: "PUT", body: JSON.stringify({ project_id: projectId, level }) }),
+  rateSpecFinding: (projectId: string, slug: string, findingId: string, rating: string) =>
+    request<SpecSecurityFinding>(
+      `/specs/${encodeURIComponent(slug)}/security-review/findings/${encodeURIComponent(findingId)}/rating`,
+      { method: "POST", body: JSON.stringify({ project_id: projectId, rating }) }),
+  acceptSpecVerdictRisk: (projectId: string, slug: string, rule: string, reason: string, until: string) =>
+    request<{ rule: string; until: string }>(
+      `/specs/${encodeURIComponent(slug)}/security-review/verdicts/accept`,
+      { method: "POST", body: JSON.stringify({ project_id: projectId, rule, reason, until }) }),
   /** The Stack ids a box can be linked to with `%% stack <box>: <id>` (GRPH-3460). */
   specStackIds: (projectId: string) =>
     request<{ ids: SpecStackId[] }>(`/specs/stack-ids?project_id=${encodeURIComponent(projectId)}`),
@@ -1782,6 +1810,9 @@ export const api = {
   /** File a confirmed prompt issue; with a report offered it returns `{filed:false, report_offer}` unless `local`. */
   specCauseFile: (projectId: string, gap: { kind: string; key: string }, local = false) =>
     request<{ filed: boolean; item_id?: string; report_offer?: SpecCauseReportOffer }>(`/specs/causes/file`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, local }) }),
+  /** File a confirmed PRD gap: a ticket on the section, or a fix on the line when the PRD is closed. */
+  specCauseFilePrd: (projectId: string, gap: { kind: string; key: string }) =>
+    request<{ filed: boolean; item_id?: string }>(`/specs/causes/file-prd`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap }) }),
   /** Send the report the person read to Graphban, with exactly the text given. */
   specCauseReport: (projectId: string, gap: { kind: string; key: string }, title: string, detail: string) =>
     request<{ sent: boolean; request_id?: string }>(`/specs/causes/report`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, title, detail }) }),
@@ -3132,7 +3163,16 @@ export interface SpecSecurityFinding {
   accepted_by: string | null;
   accepted_reason: string | null;
   accepted_until: string | null;
+  rating?: "right" | "wrong" | "not useful" | null;
   details?: string;
+}
+
+export interface SpecReviewLevel {
+  level: "off" | "advise" | "enforce";
+  source: "person" | "default";
+  set_by: string | null;
+  set_at: string | null;
+  ratings: { right: number; wrong: number; "not useful": number; unrated: number };
 }
 
 export interface SpecStackId { id: string; label: string; kind: string | null; link: string }
@@ -3211,6 +3251,11 @@ export interface SpecDesignEvidence {
   todo: SpecTodo[];
   todo_count: number;
   blocking: boolean;
+  /** What the server would refuse now, read from the same functions that refuse (GRPH-3795). */
+  review_level?: "off" | "advise" | "enforce";
+  holds?: { approval: string[]; signoff: string[] };
+  differing_rules?: string[];
+  levels?: Record<string, "report" | "observe" | "enforce">;
   /** Possible causes of the gaps, with their trails (GRPH-3736). Absent on an older server. */
   causes?: SpecCause[];
 }
@@ -3241,7 +3286,7 @@ export interface SpecCause {
     status: string;
     range: { from: string; to: string } | null;
     tickets: { id: string; title: string }[];
-    prd_section: { recorded: boolean; prd_id?: string; section?: string; version?: string; reason?: string } | null;
+    prd_section: { recorded: boolean; prd_id?: string; prd_key?: string; section?: string; version?: string; reason?: string } | null;
     instructions: { recorded: boolean; delegation_id?: string; hash?: string; reason?: string; skills?: Record<string, string | null> } | null;
     missing: string[];
   };
@@ -3258,6 +3303,8 @@ export interface SpecEvidenceSecurity {
   status: "needed" | "reviewed" | "turned_off" | "not_required";
   required: boolean;
   needed: boolean;
+  /** Needed although this version has a review: none of its reviews is independent (GRPH-3796). */
+  not_independent?: boolean;
   matched: string[];
   reason: string;
   set_by: string | null;

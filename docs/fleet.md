@@ -337,15 +337,19 @@ removed scope is seated no more, with no restart, no reinstall and no new key. A
 building a removed scope's item runs to its own end. The one process holds one planner and
 one supervisor client, and every scope's seats are minted and recorded through them.
 
-Each cycle the scopes go to the parallel scheduler (GRPH-2396): one unscoped
-`collision_clusters` read partitions the whole project, the clusters are restricted to the
-record's scopes and ordered (a blocking line fix, then scope `priority`, then the oldest ready
-item), and seats = min(free clusters, host capacity, `--max-workers` minus live seats,
-per-scope `max_seats`). A PRD scope's seat is scoped to that PRD; a line scope's seat is
-bound to its item (`bound_only`). A review row of a scope in the record gets a review-only
-seat scoped to that row's PRD or line, and a row of any other scope is reported in
-`review_outside_prd`. With `--merge`, only items of the record's scopes are merged, and an
-empty record merges nothing.
+Each cycle the scopes go to the parallel scheduler (GRPH-2396): one `collision_clusters`
+read asks for the record's scope union (GRPH-3798), so its ready tickets are partitioned
+together while ready tickets outside the scopes do not chain them; a ticket someone holds or
+that is in review still holds its files whether or not it is in the scopes. Against an older
+server the fleet sends the unscoped read as before and restricts the returned clusters to the
+record's scopes itself. Clusters are ordered (a blocking line fix, then scope `priority`, then
+the oldest ready item), and seats = min(free clusters, host capacity, `--max-workers` minus
+live seats, per-scope `max_seats`). A PRD scope's seat is scoped to that PRD; a line scope's
+seat is bound to its item (`bound_only`). A review row of a scope in the record gets a
+review-only seat scoped to that row's PRD or line, and a row of any other scope is reported
+in `review_outside_prd`. A ready ticket in scope that a pass does not start is named in the
+drain log with the ticket or seat holding it. With `--merge`, only items of the record's
+scopes are merged, and an empty record merges nothing.
 
 A read of the record that fails mid-run keeps the last scopes it read: with work in flight
 the loop waits and reads again, seating nothing new; with none it exits
@@ -680,8 +684,10 @@ The watcher uses a merge commit only after this repository's CI has passed on th
 ### The spec reviewer (`--on spec-review`, GRPH-P165)
 
 `gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec
-waiting for its security review: the spec's `security review` setting is required and no review
-is recorded on its newest version (`GET /api/specs/reviews/waiting?project_id=`). Each child
+waiting for its security review: the spec's `security review` setting is required and its
+newest version has no review that counts (`GET /api/specs/reviews/waiting?project_id=`). A
+review that is not independent by agent or access key does not count (GRPH-3796), so its spec
+stays waiting and the 30-minute wait below applies to it as it does to no review at all. Each child
 runs on a review-only seat and a key limited to that one spec (GRPH-3467), so it can read and
 record that one review and do nothing else. A spec whose reviewer is still running is not
 started again. A reviewer that ends without recording a review leaves its spec waiting, and the

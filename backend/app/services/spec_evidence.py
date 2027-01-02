@@ -26,7 +26,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Agent, ApiKey, Document, GrillTurn, Prd
+from app.models import (Agent, ApiKey, Document, GrillTurn, Prd, SpecFinding, SpecReview,
+                        SpecVerdictAcceptance)
 from app.services import diagrams as diagrams_svc
 from app.services import documents as documents_svc
 
@@ -741,6 +742,7 @@ def rule_checks(db: Session, project_id: str) -> dict:
 DESIGN_CAPABILITIES = {
     "approval": "design_approval", "currency": "design_currency", "match": "design_match",
     "labels": "design_labels", "rules": "design_rules",
+    "security_review": "design_security_review",
 }
 APPROVAL_SENT_COUNTS = ("specs", *STATUSES)
 CURRENCY_SENT_COUNTS = ("specs", *CURRENCY_STATUSES)
@@ -750,13 +752,108 @@ MATCH_SENT_COUNTS = (
     "connections_recorded_not_drawn", "connections_drawn_not_recorded", "exceptions",
 )
 RULES_SENT_COUNTS = ("rules", *RULE_CHECK_STATUSES)
+# GRPH-3478 (GRPH-P165): counts-only security-review result. No finding text, spec name,
+# rule or person is copied. `not reviewed` and `not_computable` carry status and no counts.
+NOT_REVIEWED = "not reviewed"
+NOT_COMPUTABLE = "not_computable"
+SECURITY_REVIEW_SENT_COUNTS = (
+    "required", "current",
+    "open_critical", "open_high", "open_medium", "open_low",
+    "accepted",
+    "matches", "differs", "not_verified",
+)
+
+
+def _live_spec_docs(db: Session, project_id: str) -> list:
+    return list(db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == documents_svc.SYSTEM_SPEC,
+        Document.status == documents_svc.LOCKED, Document.governing.is_(True),
+        Document.slug != documents_svc.STACK_SLUG).order_by(Document.slug)).all())
+
+
+def security_review_sent(db: Session, project_id: str) -> dict:
+    """Counts-only security-review result for `health.design` (GRPH-3478).
+
+    A project with no recorded review is `not reviewed` with no counts. A result that
+    could not be worked out is `not_computable` with no counts, never zeros."""
+    try:
+        return _security_review_counts(db, project_id)
+    except Exception:  # noqa: BLE001 — a failed count is a status, never zeros
+        return {"status": NOT_COMPUTABLE}
+
+
+def _security_review_counts(db: Session, project_id: str) -> dict:
+    from app.services import spec_checks as checks
+    from app.services import spec_reviews as reviews
+
+    reviewed = db.scalars(select(SpecReview.id).where(
+        SpecReview.project_id == project_id).limit(1)).first()
+    if reviewed is None:
+        return {"status": NOT_REVIEWED}
+
+    docs = _live_spec_docs(db, project_id)
+    slugs = [d.slug for d in docs if d.slug]
+    required = current = 0
+    for doc in docs:
+        setting = reviews.review_setting(db, project_id=project_id, slug=doc.slug)
+        if not setting.get("required"):
+            continue
+        required += 1
+        # GRPH-3796: `current` is a review that counts, the answer approval and the watcher read.
+        if reviews.review_standing(db, project_id=project_id, slug=doc.slug,
+                                   version=documents_svc.spec_label(doc)) == reviews.COUNTS:
+            current += 1
+
+    open_by = {s: 0 for s in reviews.SEVERITIES}
+    accepted = 0
+    findings = []
+    if slugs:
+        findings = db.scalars(select(SpecFinding).where(
+            SpecFinding.project_id == project_id, SpecFinding.slug.in_(slugs))).all()
+    for finding in findings:
+        state = reviews.effective_state(finding)
+        if state == "accepted":
+            accepted += 1
+        elif state == "open" and finding.severity in open_by:
+            open_by[finding.severity] += 1
+
+    now = datetime.now(timezone.utc)
+    if slugs:
+        for row in db.scalars(select(SpecVerdictAcceptance).where(
+                SpecVerdictAcceptance.project_id == project_id,
+                SpecVerdictAcceptance.slug.in_(slugs))).all():
+            until = row.until
+            if until is not None and until.tzinfo is None:
+                until = until.replace(tzinfo=timezone.utc)
+            if until is not None and until > now:
+                accepted += 1
+
+    matches = differs = not_verified = 0
+    for slug in slugs:
+        for verdict in checks._prior_for_rule(db, project_id, slug).values():
+            kind = verdict.get("verdict")
+            if kind == "matches":
+                matches += 1
+            elif kind == "differs":
+                differs += 1
+            elif kind == "not verified":
+                not_verified += 1
+
+    return {"status": MEASURED, "counts": {
+        "required": required, "current": current,
+        "open_critical": open_by["critical"], "open_high": open_by["high"],
+        "open_medium": open_by["medium"], "open_low": open_by["low"],
+        "accepted": accepted,
+        "matches": matches, "differs": differs, "not_verified": not_verified,
+    }}
 
 
 def design_sent(db: Session, project_id: str, wanted) -> dict:
     """`{result: {status, counts?}}` for each wanted result. Built from fixed lists of
-    counts: no slug, title, box, Stack id, difference, reason or person is copied. With no
-    live architecture spec each result is `no_design`; a result whose check could not run
-    carries its status and no counts."""
+    counts: no slug, title, box, Stack id, difference, reason, finding text, rule or
+    person is copied. With no live architecture spec a P160 result is `no_design`; a
+    result whose check could not run carries its status and no counts. The security
+    review result is independent of the architecture spec: no review is `not reviewed`."""
     wanted = [k for k in DESIGN_CAPABILITIES if k in set(wanted)]
     if not wanted:
         return {}
@@ -768,6 +865,13 @@ def design_sent(db: Session, project_id: str, wanted) -> dict:
             out[key] = {"status": got["status"]}
             if got["status"] == MEASURED:
                 out[key].update({k: got[k] for k in LABELS_SENT_COUNTS})
+        elif key == "security_review":
+            got = security_review_sent(db, project_id)
+            row: dict = {"status": got["status"]}
+            if got["status"] == MEASURED:
+                counts = got.get("counts") or {}
+                row["counts"] = {k: int(counts[k]) for k in SECURITY_REVIEW_SENT_COUNTS}
+            out[key] = row
         elif not diagrams:
             out[key] = {"status": NO_DESIGN}
         elif key == "approval":
@@ -816,9 +920,13 @@ def _security_review_state(db: Session, project_id: str, slug: str) -> dict:
     matched = list((setting.get("proposal") or {}).get("matched") or [])
     required = bool(setting.get("required"))
     turned_off = (not required) and setting.get("source") == "person"
-    reviewed = review.get("status") == "Reviewed"
-    stale = reviewed and review.get("spec_version") != review.get("current_version")
-    done = reviewed and not stale
+    # GRPH-3796: done is a review of the newest version that counts, the answer approval and
+    # the watcher read. One that is there and is not independent leaves the review needed.
+    rows = documents_svc._spec_rows(db, project_id, slug)
+    standing = reviews.review_standing(
+        db, project_id=project_id, slug=slug,
+        version=documents_svc.spec_label(rows[-1])) if rows else reviews.NOT_REVIEWED
+    done = standing == reviews.COUNTS
     if turned_off:
         status = "turned_off"
     elif not required:
@@ -829,6 +937,7 @@ def _security_review_state(db: Session, project_id: str, slug: str) -> dict:
         status = "needed"
     return {
         "status": status, "required": required, "needed": status == "needed",
+        "not_independent": status == "needed" and standing == reviews.NOT_INDEPENDENT,
         "matched": matched, "reason": setting.get("reason") or "",
         "set_by": setting.get("set_by"), "set_at": setting.get("set_at"),
         "source": setting.get("source"), "review": review,
@@ -839,6 +948,10 @@ def _rules_for(rul: dict, slug: str) -> dict:
     rules = [r for r in rul["rules"] if r["spec"] == slug]
     return {"rules": rules, "counts": {"rules": len(rules),
             **{k: sum(r["status"] == k for r in rules) for k in RULE_CHECK_STATUSES}}}
+
+
+def _hold(key: str, action: str, why: str) -> dict:
+    return {"key": key, "action": action, "why": why, "who": "person", "blocking": True}
 
 
 # GRPH-3464 (GRPH-P160 S7): everything the Evidence tab shows for one live spec.
@@ -910,6 +1023,9 @@ def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict,
     if sec and sec.get("needed"):
         why = ("Needed because " + ", ".join(sec.get("matched") or []) + "."
                if sec.get("matched") else "This spec needs a security review.")
+        if sec.get("not_independent"):
+            why += (" The review of this version is not independent, so it does not count: "
+                    "another agent reviews it.")
         add("security_review", "Get the security review done", why)
     return out
 
@@ -936,13 +1052,43 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
     sec = _security_review_state(db, project_id, slug)
     todo = _todo(ap, ap["currency"], mat, lab, rul, sec)
     head = stack_svc.project_head_sha(db, project_id)
+    # GRPH-3795: what the server would refuse, read from the functions that refuse it.
+    from app.services import spec_reviews as reviews
+
+    level = reviews.review_level(db, project_id)
+    a_holds = reviews.approval_holds(db, project_id=project_id, slug=slug)
+    s_holds = reviews.signoff_holds(db, project_id=project_id, commit=head) if head else []
+    # A required review that does not count (missing, or not independent) is one Blocking
+    # row: the hold, with the agent's action and button, not a hold row plus a later
+    # "Get the security review done" (GRPH-3795, GRPH-3796).
+    review_hold = next((h for h in a_holds if h in reviews.REVIEW_HOLDS), None)
+    finding_holds = [h for h in a_holds if h not in reviews.REVIEW_HOLDS]
+    review_row = None
+    rest = []
+    for t in todo:
+        if review_hold and t["key"] == "security_review":
+            review_row = {**t, "blocking": True, "who": "agent", "why": review_hold}
+        else:
+            rest.append(t)
+    if review_hold and review_row is None:
+        review_row = {"key": "security_review", "action": "Get the security review done",
+                      "why": review_hold, "who": "agent", "blocking": True}
+    todo = ([_hold("approval_held", "Approving this spec is held", h) for h in finding_holds]
+            + ([review_row] if review_row else [])
+            + [_hold("signoff_held", "Signing off work is held", h) for h in s_holds]
+            + rest)
     return {"slug": slug, "spec_version": ap["spec_version"], "approval": ap,
             "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
             "security_review": sec, "project_head_sha": head or "",
-            "todo": todo, "todo_count": len(todo), "blocking": False,
+            "todo": todo, "todo_count": len(todo), "blocking": bool(a_holds or s_holds),
+            "review_level": level,
+            "holds": {"approval": a_holds, "signoff": s_holds},
+            "differing_rules": reviews.differing_rules(
+                db, project_id=project_id, slug=slug, commit=head),
             "causes": spec_causes.visible_causes(db, project_id) if causes is None else causes,
             "levels": {"approval": "report", "currency": "report", "match": "report",
-                       "labels": "report", "security_review": "report"}}
+                       "labels": "report",
+                       "security_review": "enforce" if level == "enforce" else "report"}}
 
 
 def design_summary(db: Session, project_id: str) -> dict:
@@ -954,7 +1100,7 @@ def design_summary(db: Session, project_id: str) -> dict:
     for s in live_specs(db, project_id):
         ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul, causes=[])
         specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
-                      "blocking": False})
+                      "blocking": bool(ev and ev["blocking"])})
     from app.services import spec_causes
 
     counts = spec_causes.summary(db, project_id, mat, lab, rul)["counts"]
