@@ -629,8 +629,13 @@ does not reveal the weakness. The one thing Graphban does catch is text copied f
 problem description (six words in a row); such a card is marked.
 
 - The rule applies to a card whose ticket is marked security, or that the AI or a person flags
-  (`security` on the card). The AI can add the flag, never remove it. Only an owner or admin can
-  remove it (`security_removed_by` records who), and removing it clears the confirmation.
+  (`security` on the card). A ticket is marked when it has severity `security`, the tag
+  `security` in any letter case, or was filed from a security finding of a spec review
+  (`ticket_marked_security`). The AI can add the flag, never remove it. Only an owner or admin
+  can remove it (`security_removed_by` records who), and removing it clears the confirmation.
+  A recorded removal wins over the ticket's mark until a person or the AI flags the card again;
+  flagging again clears the removal record. The copied-text check still runs on a card whose
+  ticket is marked, including after a removal.
 - Confirmation (`security_confirmed`) and the removal record are set only by a person
   (`confirm_security` / `set_security`). A draft parsed from the model drops those fields even
   if the answer includes them.

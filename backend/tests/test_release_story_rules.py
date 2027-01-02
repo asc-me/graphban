@@ -219,3 +219,50 @@ def test_model_batch_cannot_confirm_or_record_security_removal():
     assert "security_confirmed" not in card
     assert "security_removed_by" not in card
     assert rules.approval_blockers(cards, SEC)
+
+
+class _Ticket:
+    def __init__(self, key="GRPH-1", severity="", tags=None):
+        self.key = key
+        self.title = "Fix key check"
+        self.description = "Anyone could read another project's data by guessing the key."
+        self.evidence = []
+        self.prd_section = ""
+        self.severity = severity
+        self.tags = tags or []
+
+
+def test_ticket_marked_by_severity_tag_or_spec_finding():
+    assert rules.ticket_marked_security(_Ticket(severity="security"))
+    assert rules.ticket_marked_security(_Ticket(tags=["Security"]))
+    assert rules.ticket_marked_security(_Ticket(tags=["SECURITY"]))
+    assert rules.ticket_marked_security(_Ticket(), {"GRPH-1"})
+    assert not rules.ticket_marked_security(_Ticket(tags=["prd"]))
+    texts = rules.source_texts([_Ticket(tags=["security"])])
+    assert texts["GRPH-1"]["security"] is True
+    texts = rules.source_texts([_Ticket()], finding_item_keys={"GRPH-1"})
+    assert texts["GRPH-1"]["security"] is True
+    texts = rules.source_texts([_Ticket(severity="security")])
+    assert texts["GRPH-1"]["security"] is True
+
+
+def test_owner_removal_lasts_and_copied_text_still_runs():
+    card = rules.flag_security([_sec()], SEC)[0]
+    rules.set_security(card, False, by="user:1", role="owner")
+    assert "security" not in card and card["security_removed_by"] == "user:1"
+    assert rules.is_security(card, SEC) is False
+    rules.flag_security([card], SEC)
+    assert "security" not in card
+    leaked = _sec(how_it_helps="Anyone could read another project's data by guessing the key")
+    rules.flag_security([leaked], SEC)
+    rules.set_security(leaked, False, by="user:1", role="owner")
+    assert any("problem description" in p for p in rules.check_card(leaked, SEC))
+    facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
+    saved = rs.save_story({"release": "1.0.0", "cards": [{**card, "group": "Fixed",
+                          "title": "Projects are private", "order": 0}]}, facts, SEC)
+    kept = saved["cards"][0]
+    assert "security" not in kept and kept["security_removed_by"] == "user:1"
+    assert rules.is_security(kept, SEC) is False
+    rules.set_security(kept, True, by="amy", role="owner")
+    assert kept["security"] is True and "security_removed_by" not in kept
+    assert rules.is_security(kept, SEC) is True

@@ -11,9 +11,9 @@ import json
 import threading
 
 from sqlalchemy import select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, object_session
 
-from app.models import Item, Prd, PrdVersion, Release
+from app.models import Item, Prd, PrdVersion, Release, SpecFinding
 from app.services import fleet
 from app.services import prds as prds_svc
 from app.services import release_story as story_svc
@@ -93,11 +93,19 @@ def prd_section_text(db: Session, item: Item) -> str:
     return text if text is not None else heading
 
 
+def finding_item_keys(db: Session, project_id: str) -> set[str]:
+    """Ticket keys filed from a security finding of a spec review."""
+    return {k for k in db.scalars(select(SpecFinding.item_id).where(
+        SpecFinding.project_id == project_id, SpecFinding.item_id.is_not(None))) if k}
+
+
 def ticket_entry(item: Item, db: Session | None = None) -> dict:
     """One ticket as the model sees it. Built field by field, so nothing else can leak in."""
     description = item.description or ""
     clauses, _ = fleet.parse_acceptance(description)
     section = prd_section_text(db, item) if db is not None else (item.prd_section or "")
+    sess = db if db is not None else object_session(item)
+    keys = finding_item_keys(sess, item.project_id) if sess is not None else None
     return {
         "ticket": item.key,
         "title": _clean(item.title),
@@ -108,6 +116,7 @@ def ticket_entry(item: Item, db: Session | None = None) -> dict:
         "prd_section": _clean(section),
         "measurements": _measurements(item.evidence),
         "notes": _notes(item.evidence),
+        "security": rules.ticket_marked_security(item, keys),
     }
 
 
@@ -130,7 +139,7 @@ def release_source_texts(db: Session, release: Release,
     facts = facts if facts is not None else story_svc.ticket_facts(db, release)
     items = release_items(db, release, facts)
     sections = {i.key: prd_section_text(db, i) for i in items}
-    return rules.source_texts(items, sections)
+    return rules.source_texts(items, sections, finding_item_keys(db, release.project_id))
 
 
 def source_texts_for_tag(db: Session, tag: str) -> dict[str, dict] | None:

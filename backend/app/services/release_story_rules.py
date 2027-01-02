@@ -190,13 +190,37 @@ def problem_description(ticket_text: str) -> str:
     return "\n".join(out)
 
 
+def ticket_marked_security(item, finding_item_keys: set[str] | frozenset | None = None) -> bool:
+    """A ticket is marked security by severity, a `security` tag in any letter case, or
+    because it was filed from a security finding of a spec review."""
+    if (getattr(item, "severity", None) or "") == "security":
+        return True
+    for tag in getattr(item, "tags", None) or []:
+        if isinstance(tag, str) and tag.lower() == "security":
+            return True
+    key = getattr(item, "key", None)
+    return bool(key and finding_item_keys and key in finding_item_keys)
+
+
+def ticket_marked(card: dict, texts: dict) -> bool:
+    """The card's ticket is marked security, whether or not the flag was later removed."""
+    return bool((texts.get(card["ticket"]) or {}).get("security"))
+
+
 def is_security(card: dict, texts: dict) -> bool:
-    """Flagged by the ticket (marked security), the AI or a person."""
-    return bool(card.get("security")) or bool((texts.get(card["ticket"]) or {}).get("security"))
+    """Flagged by the ticket (marked security), the AI or a person.
+
+    A recorded removal wins over the ticket's mark until the card is flagged again."""
+    if card.get("security"):
+        return True
+    if card.get("security_removed_by"):
+        return False
+    return ticket_marked(card, texts)
 
 
 def _problem_text(card: dict, texts: dict) -> list[str]:
-    if not is_security(card, texts):
+    # Copied problem text is checked on a marked ticket even after the flag is removed.
+    if not (card.get("security") or ticket_marked(card, texts)):
         return []
     problem = _words(problem_description((texts.get(card["ticket"]) or {}).get("ticket") or ""))
     have = {tuple(problem[i:i + SHINGLE]) for i in range(len(problem) - SHINGLE + 1)}
@@ -211,9 +235,10 @@ def _problem_text(card: dict, texts: dict) -> list[str]:
 
 
 def flag_security(cards: list[dict], texts: dict) -> list[dict]:
-    """Set the flag on every card whose ticket is marked security. Never clears one."""
+    """Set the flag on every card whose ticket is marked security. Never clears one.
+    A recorded removal is left alone until a person or the AI flags the card again."""
     for c in cards:
-        if (texts.get(c["ticket"]) or {}).get("security"):
+        if ticket_marked(c, texts) and not c.get("security_removed_by"):
             c["security"] = True
     return cards
 
@@ -224,6 +249,7 @@ def set_security(card: dict, flag: bool, *, by: str, role: str | None, is_ai: bo
     or admin can remove it, and who did is recorded. Removing clears the confirmation."""
     if flag:
         card["security"] = True
+        card.pop("security_removed_by", None)
         return card
     if not card.get("security"):
         return card
@@ -284,11 +310,13 @@ def mark_cards(cards: list[dict], texts: dict, records: set[float] | frozenset =
     return cards
 
 
-def source_texts(items, section_text: dict[str, str] | None = None) -> dict[str, dict]:
+def source_texts(items, section_text: dict[str, str] | None = None,
+                 finding_item_keys: set[str] | frozenset | None = None) -> dict[str, dict]:
     """What each ticket's sources say, from the ticket rows of the release.
 
     `section_text` maps a ticket key to its PRD section body at the version the ticket was
-    built from. Without it, `prd_section` is only the heading the item stores."""
+    built from. Without it, `prd_section` is only the heading the item stores.
+    `finding_item_keys` are tickets filed from a spec-review security finding."""
     section_text = section_text or {}
     out: dict[str, dict] = {}
     for i in items:
@@ -298,7 +326,7 @@ def source_texts(items, section_text: dict[str, str] | None = None) -> dict[str,
                 ev.append(" ".join(str(v) for v in row.values() if v is not None))
         body = section_text.get(i.key)
         out[i.key] = {"ticket": f"{i.title}\n{i.description or ''}", "evidence": "\n".join(ev),
-                      "security": (i.severity or "") == "security",
+                      "security": ticket_marked_security(i, finding_item_keys),
                       "prd_section": body if body is not None else (i.prd_section or "")}
     return out
 
