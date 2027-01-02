@@ -90,6 +90,7 @@ export const keys = {
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
   contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
+  contributionReady: (projectId: string) => ["contribution-ready", projectId] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -1842,6 +1843,20 @@ export function usePutProjectAreas(projectId: string) {
   });
 }
 
+/** True when any stored repository sends finished work to another repository (GRPH-3565). */
+export function hasSendingRepository(contributions: ContributionSetting[] | undefined): boolean {
+  return (contributions ?? []).some((c) => c.method === "fork" || c.method === "shared");
+}
+
+/** Every stored contribution setting for the project (GRPH-3555, GRPH-3565). */
+export function useContributions(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributions(projectId),
+    queryFn: () => api.contributions(projectId),
+    enabled: !!projectId,
+  });
+}
+
 /** One repository's contribution setting (GRPH-3555, GRPH-3559, P170). A repository with no
  * stored row reads as `own`. */
 export function useContribution(projectId: string, repo: string) {
@@ -1850,6 +1865,15 @@ export function useContribution(projectId: string, repo: string) {
     queryFn: () => api.contributions(projectId, repo),
     enabled: !!projectId && !!repo,
     select: (data): ContributionSetting | undefined => data.contributions[0],
+  });
+}
+
+/** Finished `not_sent` tickets grouped by PRD or line (GRPH-3565, P170). */
+export function useContributionReady(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributionReady(projectId),
+    queryFn: () => api.contributionReady(projectId),
+    enabled: !!projectId,
   });
 }
 
@@ -2101,6 +2125,19 @@ export function useProjectLinks(projectId: string) {
     queryKey: ["project-links", projectId],
     queryFn: () => api.projectLinks(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** The link's page (GRPH-3678): every few seconds while agents are at work, slowly otherwise. */
+export function useLinkPage(linkId: string) {
+  return useQuery({
+    queryKey: ["link-page", linkId],
+    queryFn: () => api.projectLinkPage(linkId),
+    enabled: !!linkId,
+    refetchInterval: (q) => {
+      const s = q.state.data?.state;
+      return s === "negotiating" || s === "nothing_to_agree" ? 3000 : 30000;
+    },
   });
 }
 

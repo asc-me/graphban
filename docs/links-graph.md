@@ -138,3 +138,13 @@ action, the action and who can turn it on. The linked project's Triage lists the
 `negotiation_question` row, so there is one question. Other clauses carry on; the negotiation is
 `needs_person` only when no other clause can move. No time limit: an unanswered question agrees
 nothing and the contract in force stays. Answering it is GRPH-3672.
+
+## The link's page
+
+`links/:linkId` (GRPH-3678), reached from Linked projects ("Open") shows the link from
+`GET /api/project-links/{id}`: the four steps (only Linked when there is no contract), the two
+agents (the one whose turn it is blinks with three moving dots), the clauses with a count and their
+turns (a new turn slides in and its text is written out), and why nothing is running, with a
+"Set up a machine" link to Arbiter settings when no machine is set up. It polls every 3 seconds
+while agents work and every 30 otherwise. Motion is CSS only; with reduced motion on nothing moves.
+Answering, signing and changing the list are a later ticket.

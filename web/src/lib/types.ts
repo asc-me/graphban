@@ -5881,6 +5881,34 @@ export interface ContributionBranchCount {
   merged_count: number;
 }
 
+/** Whether the target repository has a ticket (GRPH-3565, P170). A second fact on the
+ * ticket beside its status: merging here leaves it `done` and `not_sent`. */
+export type ContributionState =
+  | "not_sent"
+  | "proposed"
+  | "changes_requested"
+  | "accepted"
+  | "declined";
+
+/** One finished ticket ready to be sent to a target (GRPH-3565, P170). */
+export interface ContributionReadyItem {
+  id: string;
+  title: string;
+  status: string;
+  contribution_state: ContributionState;
+  prd_id: string | null;
+  line_id: string | null;
+  repo: string;
+}
+
+/** Finished `not_sent` tickets grouped by PRD, line, or neither (GRPH-3565, P170). */
+export interface ContributionReadyGroup {
+  kind: "prd" | "line" | "none";
+  id: string | null;
+  title: string;
+  items: ContributionReadyItem[];
+}
+
 /** The fields a person saves for one repository. */
 export interface ContributionWrite {
   repo: string;

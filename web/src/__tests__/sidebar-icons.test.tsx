@@ -128,7 +128,7 @@ describe("GRPH-1173 sidebar icons", () => {
 
   it("GRPH-1208 / GRPH-1222 orders Build and Observe pages as the design does", () => {
     const order = (key: string) => SECTIONS.find((s) => s.key === key)!.pages.map((p) => p.label);
-    expect(order("build")).toEqual(["Links", "Code graph", "Stack", "Rules", "MCP Tools", "Fleet", "Outposts"]);
+    expect(order("build")).toEqual(["Links", "Code graph", "Stack", "Rules", "MCP Tools", "Fleet", "Outposts", "Contributions"]);
     expect(order("observe")).toEqual(["Memory", "Lessons", "Activity", "Live", "Runs", "Harness", "Impact", "Flow"]);
   });
 });

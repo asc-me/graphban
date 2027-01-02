@@ -937,6 +937,25 @@ def get_contributions(
     return {"contributions": rows}
 
 
+@router.get("/{project_id}/contributions/ready")
+def get_ready_contributions(
+    project_id: str,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """Finished tickets the target does not have yet, grouped by PRD or line (GRPH-3565).
+
+    Only `done` tickets that are `not_sent` and build in a repository whose method sends
+    work to a target (`fork` or `shared`) appear; not done, already sent, or `own`/`follow`
+    repositories are left out. A signed-in project reader or an agent API key may read.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    return {"groups": contributions_svc.ready_groups(db, project_id)}
+
+
 @router.put("/{project_id}/contributions")
 def set_contribution(
     project_id: str,
@@ -1299,6 +1318,18 @@ def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
             db, user, action=action, target_type="project_link", target_id=link.id,
             project_id=pid, meta={"negotiation_id": neg.id, "state": out["state"]})
     return out
+
+
+@links_router.get("/{link_id}")
+def get_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The link's page (GRPH-3678): to a person who can read either project; 404 otherwise."""
+    from app.services import negotiations as negotiations_svc
+
+    return negotiations_svc.link_page(db, _link_for_person(db, user, link_id))
 
 
 @links_router.get("/{link_id}/negotiation")
