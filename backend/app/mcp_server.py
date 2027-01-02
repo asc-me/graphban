@@ -594,9 +594,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_prd",
         "description": (
-            "Author a PRD (the durable handoff artifact). Use `## ` markdown headings for sections — "
-            "decompose_prd turns each into tracked work. Pass `body` for a full draft or `template` "
-            "(standard|blank) for a skeleton. Returns the PRD incl. id."
+            "Author a PRD. Use `## ` headings; decompose_prd tracks each. Pass `body` or "
+            "`template` (standard|blank). Returns the PRD incl. id."
         ),
         "inputSchema": {
             "type": "object",
@@ -1529,9 +1528,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "request_rebaseline",
         "description": (
-            "Ask for new frozen intent on an approved PRD, in your OWN words. Does NOT "
-            "approve: it re-opens the grill, and the existing baseline governs until a new "
-            "one is earned. Cannot ADD sections (that is a sub-PRD); refused on a closed PRD."
+            "Ask for new frozen intent on an approved PRD. Re-opens the grill; the current "
+            "baseline governs until a new one is earned. Cannot add sections; refused if closed."
         ),
         "inputSchema": {
             "type": "object",
@@ -1590,10 +1588,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "close_prd",
         "description": (
-            "Close a PRD — terminal and irreversible. Gates on DISPOSITION, not delivery: "
-            "every section with nothing delivered (prd_acceptance view=completeness) must "
-            "appear exactly once as promoted (to an item or successor PRD) or deferred with a "
-            "reason. No edit, rebaseline or reopen after; post-close work is a new PRD."
+            "Close a PRD. Terminal. Gates on disposition, not delivery: each undelivered "
+            "section is promoted or deferred with a reason. `rule_decisions` is the closer's "
+            "decision per stored final-check rule that differs or was not verified."
         ),
         "inputSchema": {
             "type": "object",
@@ -1613,6 +1610,17 @@ TOOLS: list[dict[str, Any]] = [
                             "title": {"type": "string"},
                         },
                         "required": ["section", "disposition"],
+                    },
+                },
+                "rule_decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "rule": {"type": "string"},
+                            "decision": {"type": "string"},
+                        },
+                        "required": ["rule", "decision"],
                     },
                 },
             },
@@ -6917,7 +6925,8 @@ def tool_close_prd(call: ToolCall) -> Any:
     try:
         out = dict(prd_svc.close_prd(
             db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
-            closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key)))
+            closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key),
+            rule_decisions=args.get("rule_decisions") or None))
         # The outputSchema says `disclosure` is a string, and a JUDGED close has no
         # disclosure to make — the record keeps None so a mechanical close can never be
         # read as judged, but the wire says "" or a strict client refuses a close that

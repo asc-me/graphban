@@ -1,14 +1,20 @@
 """Which changes are checked against a reviewed spec (GRPH-3473, P165).
 
 A change is checked when it touches code a reviewed, live spec cites, or when its PRD
-changes that spec. A change touching no cited code, with no such PRD, gets no check."""
+changes that spec. A change touching no cited code, with no such PRD, gets no check.
+The final check (GRPH-3475) compares every rule of the approved version with the default
+branch, stores the result, and close reads that store."""
 # area: core
+import hashlib
+import uuid
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Document, SpecReview
+from app.models import CodeNode, Document, SpecChangeVerdict, SpecFinalCheck, SpecReview, utcnow
 from app.services import documents as docs
+from app.services import spec_evidence as evidence
 from app.services import spec_reviews as reviews
 
 
@@ -151,20 +157,295 @@ def unresolved_rules(verdicts: list[dict]) -> list[dict]:
             if v["verdict"] in ("differs", "not verified")]
 
 
-def rule_decisions_for_close(verdicts: list[dict], decisions: list[dict]) -> list[dict]:
+def rule_decisions_for_close(verdicts: list[dict], decisions: list[dict],
+                            closed_by: str) -> list[dict]:
     """Every differing or unverified rule needs the person's decision before a PRD closes.
+    `decided_by` is the authenticated closer, never a name the request body sent.
     Returns the decisions to record; raises `errors.Validation` naming any rule left out."""
     by_rule = {_s(d, "rule"): d for d in decisions}
     out: list[dict] = []
     missing: list[str] = []
+    who = (closed_by or "").strip()
     for u in unresolved_rules(verdicts):
         d = by_rule.get(u["rule"])
         if d is None or not _s(d, "decision"):
             missing.append(f"{u['rule']} ({u['verdict']})")
             continue
         out.append({"rule": u["rule"], "verdict": u["verdict"],
-                    "decision": _s(d, "decision"), "decided_by": _s(d, "decided_by")})
+                    "decision": _s(d, "decision"), "decided_by": who})
     if missing:
         raise errors.Validation(
             "decide these rules before closing: " + "; ".join(missing))
     return out
+
+
+_LOCKFILES = ("uv.lock", "pnpm-lock.yaml", "package-lock.json", "poetry.lock",
+              "Cargo.lock", "go.sum", "backend/uv.lock", "web/pnpm-lock.yaml",
+              "fleet/uv.lock")
+
+
+def _rev_matches(node_rev: str, commit: str) -> bool:
+    a, b = (node_rev or "").strip(), (commit or "").strip()
+    return bool(a) and bool(b) and (a == b or a.startswith(b) or b.startswith(a))
+
+
+def _node_hash(db: Session, project_id: str, path: str, commit: str) -> str | None:
+    """The code graph's hash of `path` at `commit`. None when the graph has no node, no
+    hash, or a different revision — unknown is not unchanged."""
+    path = (path or "").strip().split(":")[0]
+    if not path:
+        return None
+    node = db.scalars(select(CodeNode).where(
+        CodeNode.project_id == project_id, CodeNode.path == path)).first()
+    if node is None or not (node.content_hash or "").strip():
+        return None
+    if not _rev_matches(node.revision, commit):
+        return None
+    return node.content_hash
+
+
+def hashes_at_commit(db: Session, *, project_id: str, commit: str, rule: str,
+                     test: str | None) -> dict:
+    """Hashes of the code a rule cites, its test, and the locked dependencies, read from
+    the code graph at `commit`. A missing hash stays empty so reuse cannot treat it as
+    unchanged."""
+    cited = reviews._cited_paths(rule)
+    parts = []
+    for p in cited:
+        h = _node_hash(db, project_id, p, commit)
+        if h is None:
+            parts = []
+            break
+        parts.append(f"{p}:{h}")
+    cited_hash = hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16] if parts else ""
+    test_path = (test or "").strip()
+    test_hash = _node_hash(db, project_id, test_path, commit) or "" if test_path else ""
+    dep_parts = []
+    for lock in _LOCKFILES:
+        h = _node_hash(db, project_id, lock, commit)
+        if h:
+            dep_parts.append(f"{lock}:{h}")
+    deps_hash = hashlib.sha256("\n".join(dep_parts).encode()).hexdigest()[:16] if dep_parts else ""
+    return {"cited_code_hash": cited_hash, "test_hash": test_hash, "deps_hash": deps_hash}
+
+
+def rules_of_approved_spec(db: Session, *, project_id: str, slug: str,
+                           spec_version: str | None = None) -> list[str]:
+    """Every rule of the approved (locked) spec version. Bullets of `## Rules` when the
+    section has them; otherwise each non-empty line of that section."""
+    slug = docs._spec_slug(slug)
+    rows = docs._spec_rows(db, project_id, slug)
+    row = None
+    if spec_version:
+        row = next((r for r in rows if r.status == docs.LOCKED
+                    and docs.spec_label(r) == spec_version), None)
+    if row is None:
+        row = docs._newest_lock(rows)
+    if row is None:
+        raise errors.NotFound(f"no approved version of spec {slug}")
+    body = docs.body_text(row) or ""
+    bullets = [t for t, _ in evidence._rule_bullets(body)]
+    if bullets:
+        return bullets
+    out: list[str] = []
+    for heading, text in docs.extract_exact(body):
+        if heading.strip().casefold() != "rules":
+            continue
+        for line in text.splitlines():
+            s = line.strip()
+            if s:
+                out.append(s)
+    return out
+
+
+def store_change_verdicts(db: Session, *, project_id: str, slug: str, commit: str,
+                          verdicts: list[dict], spec_version: str = "",
+                          recorded_by: str = "") -> dict:
+    """Validate, hash at `commit`, and store the verdicts on the rules a change affects."""
+    judged = judge_verdicts(verdicts)
+    slug = docs._spec_slug(slug)
+    if not (commit or "").strip():
+        raise errors.Validation("change verdicts name the commit they were checked at")
+    stored = []
+    for v in judged["verdicts"]:
+        hashes = hashes_at_commit(db, project_id=project_id, commit=commit.strip(),
+                                  rule=v["rule"], test=v.get("test"))
+        stored.append({**v, **hashes, "commit": commit.strip()})
+    row = SpecChangeVerdict(
+        id=f"SCV-{uuid.uuid4().hex[:12]}", project_id=project_id, slug=slug,
+        spec_version=(spec_version or "").strip(), commit=commit.strip(),
+        verdicts=stored, recorded_by=(recorded_by or "").strip(), created_at=utcnow())
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return {**judged, "id": row.id, "slug": slug, "commit": row.commit,
+            "spec_version": row.spec_version}
+
+
+def _prior_for_rule(db: Session, project_id: str, slug: str) -> dict[str, dict]:
+    """The newest stored verdict per rule: a later change check, else an earlier final check."""
+    prior: dict[str, dict] = {}
+    changes = db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id, SpecChangeVerdict.slug == slug
+    ).order_by(SpecChangeVerdict.created_at)).all()
+    for row in changes:
+        for v in row.verdicts or []:
+            if v.get("rule"):
+                prior[v["rule"]] = v
+    finals = db.scalars(select(SpecFinalCheck).where(
+        SpecFinalCheck.project_id == project_id, SpecFinalCheck.slug == slug
+    ).order_by(SpecFinalCheck.created_at)).all()
+    for row in finals:
+        for v in row.verdicts or []:
+            if v.get("rule"):
+                prior[v["rule"]] = v
+    return prior
+
+
+def _view_check(row: SpecFinalCheck) -> dict:
+    judged = judge_verdicts(row.verdicts or [])
+    named = {"matches": [], "differs": [], "not_verified": []}
+    for v in judged["verdicts"]:
+        key = "not_verified" if v["verdict"] == "not verified" else v["verdict"]
+        named[key].append(v["rule"])
+    return {"id": row.id, "prd_id": row.prd_id, "slug": row.slug,
+            "spec_version": row.spec_version, "commit": row.commit,
+            "counts": judged["counts"], "named": named, "verdicts": judged["verdicts"],
+            "plan": row.plan or [], "recorded_by": row.recorded_by,
+            "recorded_at": row.created_at.isoformat() if row.created_at else None}
+
+
+def final_checks_for_prd(db: Session, *, prd_id: str, project_id: str) -> list[dict]:
+    rows = db.scalars(select(SpecFinalCheck).where(
+        SpecFinalCheck.prd_id == prd_id, SpecFinalCheck.project_id == project_id
+    ).order_by(SpecFinalCheck.created_at)).all()
+    return [_view_check(r) for r in rows]
+
+
+def final_check_for_spec(db: Session, *, project_id: str, slug: str) -> dict | None:
+    row = db.scalars(select(SpecFinalCheck).where(
+        SpecFinalCheck.project_id == project_id, SpecFinalCheck.slug == slug
+    ).order_by(SpecFinalCheck.created_at.desc())).first()
+    return _view_check(row) if row is not None else None
+
+
+def reviewed_specs_changed_by(db: Session, prd) -> list[dict]:
+    """The reviewed specs this PRD's approval recorded as changed."""
+    out = []
+    for s in docs.specs_for_prd(db, prd.id, prd.project_id):
+        if s.get("relation") != "changes":
+            continue
+        if _reviewed(db, prd.project_id, s["slug"]):
+            out.append(s)
+    return out
+
+
+def stored_verdicts_for_close(db: Session, prd) -> list[dict]:
+    """The stored final-check verdicts for every reviewed spec this PRD changes.
+    Raises `errors.Validation` when a required check is missing."""
+    needed = reviewed_specs_changed_by(db, prd)
+    if not needed:
+        return []
+    stored = {(c["slug"], c["spec_version"]): c
+              for c in final_checks_for_prd(db, prd_id=prd.id, project_id=prd.project_id)}
+    missing = []
+    verdicts: list[dict] = []
+    for s in needed:
+        version = s.get("version") or s.get("live_version") or ""
+        row = stored.get((s["slug"], version)) or next(
+            (c for c in stored.values() if c["slug"] == s["slug"]), None)
+        if row is None:
+            missing.append(s["slug"])
+            continue
+        verdicts.extend(row["verdicts"])
+    if missing:
+        raise errors.Validation(
+            "no final check for reviewed spec: " + ", ".join(missing))
+    return verdicts
+
+
+def run_final_check(db: Session, *, prd, commit: str, verdicts: list[dict] | None = None,
+                    tests_passed: dict | None = None, recorded_by: str = "",
+                    slug: str | None = None) -> dict:
+    """Run the final check for each reviewed spec the PRD changes (or one `slug`).
+
+    Rules come from the approved spec version. Prior verdicts come from the store.
+    Hashes come from the code graph at `commit`. A rule is reused only when
+    `plan_final_check` says so, including that its test passed again (`tests_passed`).
+    Every rule ends with a verdict, which is stored."""
+    commit = (commit or "").strip()
+    if not commit:
+        raise errors.Validation("the final check names the commit it compared")
+    needed = reviewed_specs_changed_by(db, prd)
+    if slug:
+        slug = docs._spec_slug(slug)
+        needed = [s for s in needed if s["slug"] == slug]
+        if not needed:
+            raise errors.Validation(f"{slug} is not a reviewed spec this PRD changes")
+    if not needed:
+        raise errors.Validation("this PRD changes no reviewed spec")
+    submitted = {_s(v, "rule"): v for v in (verdicts or [])}
+    passed = {str(k): bool(v) for k, v in (tests_passed or {}).items()}
+    results = []
+    for s in needed:
+        version = s.get("version") or ""
+        rules = rules_of_approved_spec(db, project_id=prd.project_id, slug=s["slug"],
+                                       spec_version=version or None)
+        if not rules:
+            raise errors.Validation(f"{s['slug']} {version}: the approved version has no rules")
+        prior = _prior_for_rule(db, prd.project_id, s["slug"])
+        current = {}
+        for rule in rules:
+            old = prior.get(rule) or {}
+            current[rule] = hashes_at_commit(
+                db, project_id=prd.project_id, commit=commit, rule=rule,
+                test=old.get("test"))
+        plan = plan_final_check(rules, prior, current, lambda t: passed.get(t) is True)
+        built: list[dict] = []
+        missing: list[str] = []
+        by_plan = {p["rule"]: p for p in plan["plan"]}
+        for rule in rules:
+            step = by_plan[rule]
+            if step["action"] == "reuse":
+                old = prior[rule]
+                built.append({k: old.get(k) for k in (
+                    "rule", "verdict", "code_location", "test", "reason", "wrong", "label")
+                    if old.get(k) is not None or k in ("rule", "verdict")})
+                built[-1]["rule"] = rule
+                built[-1]["verdict"] = old.get("verdict") or "matches"
+                continue
+            got = submitted.get(rule)
+            if got is None:
+                missing.append(rule)
+                continue
+            built.append(got)
+        if missing:
+            raise errors.Validation(
+                f"{s['slug']}: every rule needs a verdict; missing: " + "; ".join(missing))
+        judged = judge_verdicts(built)
+        stored_verdicts = []
+        for v in judged["verdicts"]:
+            hashes = hashes_at_commit(db, project_id=prd.project_id, commit=commit,
+                                      rule=v["rule"], test=v.get("test"))
+            stored_verdicts.append({**v, **hashes, "commit": commit})
+        existing = db.scalars(select(SpecFinalCheck).where(
+            SpecFinalCheck.prd_id == prd.id, SpecFinalCheck.slug == s["slug"],
+            SpecFinalCheck.spec_version == version)).first()
+        if existing is None:
+            existing = SpecFinalCheck(
+                id=f"SFC-{uuid.uuid4().hex[:12]}", project_id=prd.project_id,
+                prd_id=prd.id, slug=s["slug"], spec_version=version, commit=commit,
+                verdicts=stored_verdicts, plan=plan["plan"], counts=judged["counts"],
+                recorded_by=(recorded_by or "").strip(), created_at=utcnow())
+            db.add(existing)
+        else:
+            existing.commit = commit
+            existing.verdicts = stored_verdicts
+            existing.plan = plan["plan"]
+            existing.counts = judged["counts"]
+            existing.recorded_by = (recorded_by or "").strip()
+            existing.created_at = utcnow()
+        db.commit()
+        db.refresh(existing)
+        results.append(_view_check(existing))
+    return {"checks": results}

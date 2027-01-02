@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   decomposePrd: vi.fn(),
   specPrd: vi.fn(),
   closeReport: vi.fn(),
+  prdFinalCheck: vi.fn(),
   myMemberships: vi.fn(),
   answerSpecLive: vi.fn(),
   requestRebaseline: vi.fn(),
@@ -50,6 +51,7 @@ vi.mock("@/lib/api", () => ({
     decomposePrd: mocks.decomposePrd,
     specPrd: mocks.specPrd,
     closeReport: mocks.closeReport,
+    prdFinalCheck: mocks.prdFinalCheck,
     myMemberships: mocks.myMemberships,
     answerSpecLive: mocks.answerSpecLive,
     requestRebaseline: mocks.requestRebaseline,
@@ -134,6 +136,7 @@ beforeEach(() => {
   mocks.prdRenumbers.mockResolvedValue([]);
   mocks.specLibrary.mockResolvedValue({ prds: [], preamble: null, documents: [], conflict_ids: [], documents_other: [] });
   mocks.myMemberships.mockResolvedValue([{ project_id: "core", access: "write" }]);
+  mocks.prdFinalCheck.mockResolvedValue({ checks: [] });
 });
 
 describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
@@ -215,6 +218,24 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(screen.getByTestId("prd-source")).not.toHaveAttribute("readonly");
     expect(screen.getByTestId("prd-assist")).toBeEnabled();
     expect(screen.getByTestId("prd-grill")).toBeEnabled();
+  });
+
+  it("shows the final check counts and each named rule (GRPH-3475)", async () => {
+    mocks.prdFinalCheck.mockResolvedValue({
+      checks: [{
+        id: "SFC-1", prd_id: "GRPH-P103", slug: "auth-flow", spec_version: "1.0", commit: "abc",
+        counts: { matches: 1, matches_by_reading: 0, differs: 1, not_verified: 1 },
+        named: { matches: ["sessions expire"], differs: ["only an admin can delete"],
+                 not_verified: ["keys rotate"] },
+        verdicts: [],
+      }],
+    });
+    await show("approved");
+    const panel = await screen.findByTestId("prd-final-check");
+    expect(panel).toHaveTextContent("1 match, 1 differ, 1 not verified");
+    expect(screen.getByTestId("prd-final-matches")).toHaveTextContent("sessions expire");
+    expect(screen.getByTestId("prd-final-differs")).toHaveTextContent("only an admin can delete");
+    expect(screen.getByTestId("prd-final-not-verified")).toHaveTextContent("keys rotate");
   });
 });
 

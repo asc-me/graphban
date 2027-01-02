@@ -1803,6 +1803,9 @@ export const api = {
   // why it is the spine of the reviewer view: a section a rebaseline removed does not
   // exist in the governing one, so no other surface can show it was cut.
   closeReport: (id: string) => request<CloseReport>(`/prds/${id}/close-report`),
+  /** The stored final check of a PRD against the reviewed specs it changes (GRPH-3475). */
+  prdFinalCheck: (id: string) =>
+    request<PrdFinalCheck>(`/prds/${encodeURIComponent(id)}/final-check`),
   /** GRPH-3388: a person says a version a closed PRD produced is live. The server stores only a
    *  true answer, so the page offers "Mark live" and never asks a question it cannot record. */
   answerSpecLive: (id: string, answers: Record<string, boolean>) =>
@@ -3132,4 +3135,20 @@ export type SpecSecurityReview =
       decisions: string[];
       changed_sections: string[];
       findings: SpecSecurityFinding[];
+      final_check: SpecFinalCheck | null;
     };
+
+export interface SpecFinalCheck {
+  id: string;
+  prd_id: string;
+  slug: string;
+  spec_version: string;
+  commit: string;
+  counts: { matches: number; matches_by_reading: number; differs: number; not_verified: number };
+  named: { matches: string[]; differs: string[]; not_verified: string[] };
+  verdicts: { rule: string; verdict: string; label?: string }[];
+}
+
+export interface PrdFinalCheck {
+  checks: SpecFinalCheck[];
+}

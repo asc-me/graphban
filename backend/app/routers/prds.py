@@ -23,6 +23,7 @@ from app.schemas import (
     PrdLinkIn,
     PrdRequestLinkIn,
     CloseIn,
+    FinalCheckIn,
     SpecLiveIn,
     PromoteIn,
     PrdDetailOut,
@@ -350,7 +351,6 @@ def prd_close(prd_id: str, payload: CloseIn, db: Session = Depends(get_db),
                                  closed_by=f"user:{user.id}", created_by=user.id, verdict=payload.verdict,
                                  judge_reachable=payload.judge_reachable,
                                  spec_live=payload.spec_live or None,
-                                 final_verdicts=payload.final_verdicts or None,
                                  rule_decisions=payload.rule_decisions or None)
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         raise HTTPException(409, str(e))
@@ -395,7 +395,51 @@ def prd_close_readiness(prd_id: str, db: Session = Depends(get_db),
     prd = _require_readable_prd(db, user, prd_id)
     out = prd_svc.close_readiness(db, prd)
     out["undispositioned"] = prd_svc.dropped_intent(db, prd) if out["can_close"] else []
+    from app.services import spec_checks as checks_svc
+
+    checks = checks_svc.final_checks_for_prd(db, prd_id=prd.id, project_id=prd.project_id)
+    needed = checks_svc.reviewed_specs_changed_by(db, prd)
+    have = {c["slug"] for c in checks}
+    out["final_check"] = checks
+    out["final_check_missing"] = [s["slug"] for s in needed if s["slug"] not in have]
+    unresolved = []
+    for c in checks:
+        unresolved.extend(checks_svc.unresolved_rules(c["verdicts"]))
+    out["unresolved_rules"] = unresolved
     return out
+
+
+@router.get("/{prd_id}/final-check")
+def prd_final_check(prd_id: str, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """The stored final check of this PRD against each reviewed spec it changes (GRPH-3475)."""
+    prd = _require_readable_prd(db, user, prd_id)
+    from app.services import spec_checks as checks_svc
+
+    return {"checks": checks_svc.final_checks_for_prd(
+        db, prd_id=prd.id, project_id=prd.project_id)}
+
+
+@router.post("/{prd_id}/final-check")
+def prd_record_final_check(prd_id: str, payload: FinalCheckIn, db: Session = Depends(get_db),
+                           user: User = Depends(get_current_user)):
+    """Run and store the final check (GRPH-3475). Rules come from the approved spec;
+    hashes from the code graph at `commit`; prior verdicts from the store."""
+    _require_writable_prd(db, user, prd_id)
+    prd = _visible_prd(db, user, prd_id)
+    if prd is None:
+        raise HTTPException(404, "prd not found")
+    from app.services import spec_checks as checks_svc
+
+    try:
+        return checks_svc.run_final_check(
+            db, prd=prd, commit=payload.commit, verdicts=payload.verdicts,
+            tests_passed=payload.tests_passed, recorded_by=f"user:{user.id}",
+            slug=payload.slug)
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except errors.Validation as e:
+        raise HTTPException(422, str(e)) from e
 
 
 @router.get("/{prd_id}/audit-brief")

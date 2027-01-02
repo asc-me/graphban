@@ -446,13 +446,22 @@ def reviews_checks(project_id: str, path: list[str] = Query(default=[]), prd_id:
 class VerdictsIn(BaseModel):
     project_id: str
     verdicts: list[dict]
+    slug: str | None = None
+    commit: str | None = None
+    spec_version: str = ""
 
 
 @router.post("/reviews/verdicts")
 def reviews_verdicts(body: VerdictsIn, db: Session = Depends(get_db),
                      who: User | ApiKey = Depends(get_user_or_agent_key)):
-    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Needs write access."""
+    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Needs write access.
+    With `slug` and `commit`, the judged verdicts are stored with hashes at that commit (GRPH-3475)."""
     _require_access(db, who, body.project_id, write=True)
+    if body.slug and body.commit:
+        who_id = f"user:{who.id}" if isinstance(who, User) else f"agent:{who.name or who.id}"
+        return _call(checks_svc.store_change_verdicts, db, project_id=body.project_id,
+                     slug=body.slug, commit=body.commit, verdicts=body.verdicts,
+                     spec_version=body.spec_version, recorded_by=who_id)
     return _call(checks_svc.judge_verdicts, body.verdicts)
 
 

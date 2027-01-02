@@ -468,7 +468,9 @@ CORE_TOKENS = 9883  # GRPH-3562: `test_command` stays on the get_context reply a
 # `accepted_by` and `commit` (accepting an idea as built). The whole bill is this tier;
 # CORE_TOKENS does not move. MEASURED_TOKENS 21206 -> 21247 with it.
 # prd 3959 -> 3961 (GRPH-3274): `get_document` description names spec slug[@1.0].
-TIER_TOKENS = {"prd": 3961, "codegraph": 1819, "fleet": 2304, "misc": 3541}
+# prd 3961 -> 3938 (GRPH-3475): `close_prd` gains `rule_decisions`, paid by trimming
+# close_prd, create_prd and request_rebaseline. CORE_TOKENS does not move.
+TIER_TOKENS = {"prd": 3938, "codegraph": 1819, "fleet": 2304, "misc": 3541}
 # misc 3328 -> 3541 (GRPH-3467): `record_spec_review`, the spec reviewer's recording.
 # fleet 2309 -> 2305 (GRPH-3535): `report_utilization` says a PRD-limited key must
 # pass `wave`, paid by trimming its own description. 2302 -> 2309 was `wave` on the schema.

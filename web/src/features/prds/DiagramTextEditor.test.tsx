@@ -39,6 +39,7 @@ vi.mock("@/lib/api", () => ({
     prdRenumbers: mocks.prdRenumbers,
     specPrd: mocks.specPrd,
     updatePrd: mocks.updatePrd,
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
   },
 }));
 

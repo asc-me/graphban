@@ -31,6 +31,7 @@ const mocks = vi.hoisted(() => ({
   updatePrd: vi.fn(),
   me: vi.fn(async () => ({ id: "u1", name: "Dana Reyes", email: "dana@example.com" })),
   myMemberships: vi.fn(),
+  prdFinalCheck: vi.fn(async () => ({ checks: [] })),
 }));
 
 vi.mock("@/lib/api", () => ({
