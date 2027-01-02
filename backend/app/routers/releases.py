@@ -80,7 +80,8 @@ def _draft_check(principal, project_id: str, db: Session) -> str:
     if isinstance(principal, User):
         authz.require_writable(db, principal.id, project_id, "project")
         if authz.project_role(db, principal.id, project_id) not in ("owner", "admin"):
-            raise HTTPException(403, "drafting a release story needs an owner or admin")
+            raise errors.Refused(403, "drafting a release story needs an owner or admin",
+                           rule_id="release_story.needs_owner_or_admin")
         return principal.id
     return _check(principal, project_id, db, write=True)
 
@@ -95,7 +96,7 @@ def draft_start(project_id: str, version: str, body: ReleaseDraftStart,
             db, project_id, version, body.commits, started_by=who, ticket=body.ticket,
             replace_edited=body.replace_edited)
     except runs_svc.NeedsConfirm as e:
-        raise HTTPException(409, str(e))
+        raise errors.Refused(409, str(e), rule_id="release_story.replace_needs_yes")
     except runs_svc.DraftInvalid as e:
         raise HTTPException(422, str(e))
     return JSONResponse(status_code=202 if started else 200,
