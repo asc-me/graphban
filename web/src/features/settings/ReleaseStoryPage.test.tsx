@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
 import type { PictureTemplate, StoryCard, StoryGroup } from "@/lib/types";
-import { ReleaseStoryPage, ticketHref } from "./ReleaseStoryPage";
+import { ReleaseStoryPage, ReleaseStoryRoute, ticketHref } from "./ReleaseStoryPage";
 import { ReleaseStoryPicture, describePicture } from "./ReleaseStoryPicture";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -37,7 +37,8 @@ function show(resp: unknown, hosted = false) {
 }
 
 it.each(TEMPLATES)("renders the %s picture with a text description holding its values", (template) => {
-  const picture = { template, values: { before: 12, after: 3, steps: ["open", "click"] } };
+  const picture = { template, values: { before: 12, after: 3, steps: ["open", "click"],
+    allowed: ["open"], items: ["click"], outline: ["click"] } };
   render(<ReleaseStoryPicture picture={picture} />);
   const text = screen.getByTestId("story-picture-text").textContent ?? "";
   expect(text).toBe(describePicture(picture));
@@ -46,7 +47,7 @@ it.each(TEMPLATES)("renders the %s picture with a text description holding its v
 
 it("renders one card", async () => {
   show({ state: "present", tag: "v", linked: false, story: story([card(1, { large: true })]) });
-  expect(await screen.findByTestId("story-totals")).toHaveTextContent("1 ticket");
+  expect(await screen.findByTestId("story-headline")).toHaveTextContent("1 ticket.");
   expect(screen.getAllByTestId("story-card")).toHaveLength(1);
 });
 
@@ -89,4 +90,59 @@ it("hosted ticket links use /p/:tag/triage", async () => {
   show({ state: "present", tag: "v", linked: true, story: story([card(1, { large: true })]) }, true);
   const link = await screen.findByRole("link", { name: "GRPH-1" });
   expect(link).toHaveAttribute("href", "/p/GRPH/triage?item=GRPH-1");
+});
+
+it("opens with the ticket count, a sentence and one dot per ticket, marking sent-back ones", async () => {
+  const cards = [card(1, { send_backs: 2 }), card(2, { send_backs: 0 }), card(3, { send_backs: 0 })];
+  const payload = story(cards);
+  payload.totals.tickets = 99;
+  show({ state: "present", tag: "v", linked: false, story: payload });
+  expect(await screen.findByTestId("story-headline")).toHaveTextContent("3 tickets.");
+  expect(screen.getByTestId("story-headline")).not.toHaveTextContent("99");
+  expect(screen.getByTestId("story-totals")).toHaveTextContent("1 of 3 sent back by review");
+  const dots = screen.getByTestId("story-dots");
+  expect(dots.querySelectorAll("[data-dot]")).toHaveLength(3);
+  const sent = dots.querySelector('[data-dot="sent-back"]');
+  const clean = dots.querySelector('[data-dot="clean"]');
+  expect(dots.querySelectorAll('[data-dot="sent-back"]')).toHaveLength(1);
+  expect(sent?.className).toContain("bg-accent");
+  expect(sent?.className).not.toContain("bg-danger");
+  expect(clean?.className).toContain("border-control");
+  expect(clean?.className).not.toContain("bg-accent");
+  expect(dots).toHaveAttribute("aria-label", expect.stringContaining("3 tickets, 1 sent back"));
+  const caption = screen.getByTestId("story-dots-caption");
+  expect(caption).toHaveTextContent("1 sent back, then fixed");
+  expect(caption).toHaveTextContent("2 not sent back");
+});
+
+it("says none were sent back when no ticket was", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([card(1, { send_backs: 0 }), card(2, { send_backs: 0 })]) });
+  expect(await screen.findByTestId("story-totals")).toHaveTextContent("None sent back by review.");
+  expect(screen.getByTestId("story-dots").querySelectorAll('[data-dot="sent-back"]')).toHaveLength(0);
+  expect(screen.getByTestId("story-dots-caption")).toHaveTextContent("0 sent back, then fixed");
+  expect(screen.getByTestId("story-dots-caption")).toHaveTextContent("2 not sent back");
+});
+
+it("a card whose picture cannot be drawn shows without a picture", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([
+    card(1, { picture: { template: "steps", values: {} } })]) });
+  await screen.findByTestId("story-card");
+  expect(screen.queryByTestId("story-picture")).toBeNull();
+});
+
+it("never shows another release's notes for an older release", () => {
+  vi.spyOn(api, "releaseStory").mockResolvedValue({ state: "none", tag: "v0" } as never);
+  vi.spyOn(api, "config").mockResolvedValue({ hosted_mode: false, signup_mode: "closed" } as never);
+  vi.spyOn(api, "updateCheck").mockResolvedValue({ notes: {
+    running: { tag: "v2", state: "present", body: "RUNNING NOTES" },
+    latest: { tag: "v3", state: "present", body: "LATEST NOTES" } } } as never);
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <MemoryRouter><ReleaseStoryRoute tag="v0" /></MemoryRouter>
+  </QueryClientProvider>);
+  return waitFor(() => {
+    const page = screen.getByTestId("release-page");
+    expect(page).toHaveTextContent("not loaded");
+    expect(page.textContent).not.toContain("RUNNING NOTES");
+    expect(page.textContent).not.toContain("LATEST NOTES");
+  });
 });
