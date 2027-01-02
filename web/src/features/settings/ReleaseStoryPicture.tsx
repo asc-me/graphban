@@ -41,7 +41,7 @@ export function ReleaseStoryPicture({ picture }: { picture: Picture }) {
   const text = describePicture(picture);
   return (
     <figure data-testid="story-picture" data-template={picture.template} className="m-0">
-      <div aria-hidden className="grid gap-1 rounded-[8px] border border-line-2 bg-bg p-2 text-[11px]">
+      <div aria-hidden className="grid gap-1 rounded-[8px] border border-line-2 bg-bg p-2 text-small">
         {rows(picture).map((r, i) => (
           <div key={i} className="flex min-w-0 justify-between gap-2">
             <span className="truncate text-faint">{r.label}</span>

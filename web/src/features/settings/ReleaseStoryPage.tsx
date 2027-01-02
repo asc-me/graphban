@@ -28,7 +28,7 @@ export function StoryCardView({ card, linked, open }: { card: StoryCard; linked:
         {!hood && card.picture ? <ReleaseStoryPicture picture={card.picture} /> : null}
         {card.what_changed ? <p><b>What changed.</b> {card.what_changed}</p> : null}
         {card.how_it_helps ? <p><b>How it helps.</b> {card.how_it_helps}</p> : null}
-        <p className="font-mono text-[11px] text-faint">
+        <p className="font-mono text-small text-faint">
           <Ticket id={card.ticket} linked={linked} />
           {card.prd ? <> · {card.prd}</> : null}
           {card.model ? <> · built by {card.model}</> : null}
@@ -61,7 +61,7 @@ export function ReleaseStoryPage({ tag, notesView }: { tag: string; notesView: R
       <div role="group" aria-label="Show" className="flex flex-wrap gap-1.5">
         {(["All", ...GROUPS] as const).map((g) => (
           <button key={g} type="button" aria-pressed={show === g} onClick={() => setShow(g)}
-            className={`rounded-full border px-2.5 py-1 text-[11px] ${show === g ? "border-fg text-fg" : "border-line-2 text-faint"}`}>
+            className={`rounded-full border px-2.5 py-1 text-small ${show === g ? "border-fg text-fg" : "border-control text-faint"}`}>
             {g}
           </button>
         ))}
