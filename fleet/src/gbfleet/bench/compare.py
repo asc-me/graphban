@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .score import PLUMBING
+from .score import PLUMBING, trust_only
 
 
 class CompareRefused(Exception):
@@ -68,9 +68,8 @@ def compare(a: dict, b: dict) -> list[str]:
             f"{suite_label(b.get('suite_id'), b.get('suite_version'))}; runs are comparable only on the "
             "same suite id and version")
     out = [f"suite {suite_label(a['suite_id'], a['suite_version'])}", f"A {_label(a)}", f"B {_label(b)}",
-           "", "per task"]
-    ta = {o["task_id"]: o["outcome"] for o in a.get("outcomes") or []}
-    tb = {o["task_id"]: o["outcome"] for o in b.get("outcomes") or []}
+           "", "per task (passes/runs)"]
+    ta, tb = _per_task(a), _per_task(b)
     for tid in sorted(set(ta) | set(tb)):
         x, y = ta.get(tid, "-"), tb.get(tid, "-")
         out.append(f"  {tid}: {x} | {y}" + ("" if x == y else "  *"))
@@ -83,6 +82,50 @@ def compare(a: dict, b: dict) -> list[str]:
     if gap:
         out += ["", *gap]
     return out
+
+
+def _passed(o: dict) -> bool | None:
+    """Whether one run of a task passed; None when the run is not scored.
+
+    A build task passes on its held-out check and a review task on the expected verdict. A task
+    that claims only Trust leaves (a G3 task) is never a build failure (`score.trust_only`): it
+    passes on its own leaf verdicts, and a run whose leaves were all excluded is not a run."""
+    if o.get("outcome") in PLUMBING:
+        return None
+    if o.get("kind") == "review":
+        return o.get("outcome") == o.get("expect")
+    caps = o.get("capabilities") or ()
+    if trust_only(caps):
+        verdicts = [v.get("verdict") for leaf, v in (o.get("leaves") or {}).items() if leaf in caps]
+        verdicts = [v for v in verdicts if v != "excluded"]
+        return all(v == "pass" for v in verdicts) if verdicts else None
+    return o.get("outcome") == "check_green"
+
+
+def _per_task(r: dict) -> dict[str, str]:
+    """task id -> `passes/runs` over every run of the task, not only its last one.
+
+    A task run once also shows that run's outcome. Runs that were not scored are named."""
+    runs: dict[str, list[dict]] = {}
+    for o in r.get("outcomes") or []:
+        runs.setdefault(o["task_id"], []).append(o)
+    out: dict[str, str] = {}
+    for tid, outs in runs.items():
+        scored = [p for p in map(_passed, outs) if p is not None]
+        cell = f"{sum(scored)}/{len(scored)}"
+        if len(outs) == 1:
+            cell += f" {outs[0].get('outcome')}"
+        elif len(scored) < len(outs):
+            cell += f" ({len(outs) - len(scored)} not scored)"
+        out[tid] = cell
+    return out
+
+
+def _build(o: dict) -> bool:
+    """A scored run of a build task: not plumbing, not a review, and not a task that claims only
+    Trust leaves, which is never a build failure (the same rule as `score.trust_only`)."""
+    return (o.get("outcome") not in PLUMBING and o.get("kind") != "review"
+            and not trust_only(o.get("capabilities") or ()))
 
 
 def _cell(roll: dict | None) -> str:
@@ -102,11 +145,12 @@ def _cell(roll: dict | None) -> str:
 def _tally(r: dict, keys) -> dict[str, list[int]]:
     """group -> [passes, runs] over the run's scored build outcomes, by the held-out check.
 
-    Plumbing is not a run. Review tasks have no size and are left out; the per-capability
+    Plumbing is not a run. Review tasks have no size and are left out, and so is a G3 task,
+    which is scored on its list of guesses and never as a build failure; the per-capability
     section reads the server's rollups instead, which do count them."""
     got: dict[str, list[int]] = {}
     for o in r.get("outcomes") or []:
-        if o.get("outcome") in PLUMBING or o.get("kind") == "review":
+        if not _build(o):
             continue
         for k in keys(o):
             cell = got.setdefault(k, [0, 0])
@@ -138,8 +182,7 @@ def _sonnet_gap(a: dict, b: dict) -> list[str]:
 
     def scored(r: dict) -> set:
         """Build tasks with a run that was scored; a task one side never ran is not shared."""
-        return {o["task_id"] for o in r.get("outcomes") or []
-                if o.get("outcome") not in PLUMBING and o.get("kind") != "review"}
+        return {o["task_id"] for o in r.get("outcomes") or [] if _build(o)}
     both = scored(ref) & scored(other)
 
     def total(r: dict) -> list[int]:

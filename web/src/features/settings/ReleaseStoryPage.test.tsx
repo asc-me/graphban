@@ -179,3 +179,34 @@ it("shows the ticket id as text on a server that does not hold it", async () => 
   await userEvent.click(await screen.findByRole("button", { name: "Card 8" }));
   expect((await screen.findByRole("dialog")).querySelector("a")).toBeNull();
 });
+
+function showTry(cards: StoryCard[], running: string, role = "admin") {
+  vi.spyOn(api, "updateCheck").mockResolvedValue({ state: "current", running: { version: running, git_sha: "x" },
+    latest: null } as never);
+  vi.spyOn(api, "me").mockResolvedValue({ id: "u1" } as never);
+  show({ state: "present", tag: "v", linked: false, story: { ...story(cards), release: "2027.01.2" } });
+  void role;
+}
+
+it("shows How it helps on every card and opens it", async () => {
+  showTry([card(1, { large: true })], "2027.01.2");
+  await userEvent.click(await screen.findByTestId("how-it-helps"));
+  expect(await screen.findByTestId("story-sheet")).toBeInTheDocument();
+});
+
+it("Try it out: absent before the release, present on it, nothing without a place", async () => {
+  showTry([card(1, { try_it: "page:tracker" }), card(2)], "2027.01.1");
+  expect(await screen.findByTestId("try-it-later")).toHaveTextContent("Available after installing");
+  expect(screen.queryByTestId("try-it")).toBeNull();
+  cleanup();
+  showTry([card(1, { try_it: "page:tracker" }), card(2)], "2027.01.2");
+  expect(await screen.findByTestId("try-it")).toHaveAttribute("href", "/tracker");
+  expect(screen.queryAllByTestId("try-it")).toHaveLength(1);
+});
+
+it("an opened card says who measured it, only when the file holds it", async () => {
+  const picture = { template: "before_after_bars" as const, values: { before: 3, after: 1, measured_by: "Sam", measured_on: "50 tickets" } };
+  showTry([card(1, { picture })], "2027.01.2");
+  await userEvent.click(await screen.findByTestId("how-it-helps"));
+  expect(await screen.findByTestId("story-measured")).toHaveTextContent("Measured by Sam on 50 tickets.");
+});
