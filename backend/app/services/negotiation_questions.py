@@ -274,8 +274,8 @@ def close_agent_failed(db: Session, neg_id: str, *, reason: str,
             continue
         new_info = {**info, "closed": {"reason": reason, "at": int(now.timestamp())}}
         it.decision = {**(it.decision or {}), "negotiation": new_info}
-        it.status = "done"
-        it.blocker = ""
+        from app.services import items as items_svc
+        items_svc.update_item(db, it.id, status="done", blocker="")
         db.flush()
         closed += 1
     return closed
