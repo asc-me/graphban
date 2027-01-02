@@ -340,3 +340,13 @@ Coverage and Acceptance tabs stay in Edit.
 ### Possible causes of a spec gap (GRPH-P176)
 
 A gap on a live spec's Evidence tab can carry the tag **Possible PRD gap** or **Possible prompt issue**. Opening it shows the trail (the gap, the ticket, its PRD section, the instructions its agent received), each step linked and a missing step named. A person who can edit confirms the cause or says **That's not the cause** (the tag stays hidden until the trail changes); an agent is refused both. **File as a prompt issue** files a fix on the maintenance line with the trail, or offers a report to Graphban that the person reads before it is sent. Causes only report: no approval, sign-off or merge depends on one. `get_document` on a live spec returns them under `evidence.causes`.
+
+## A security review that is not independent (GRPH-3796)
+
+At enforce a required security review counts only when it is independent. A review by the
+spec's author or builder, or by an agent on the same access key, is shown as "not
+independent" and leaves the approval held; an earlier independent review of the same version
+still counts. A review that shares only the vendor and model is shown as not independent and
+still counts. At advise nothing is refused. An accepted risk past its end date is open again,
+still names who accepted it and why, and holds the next approval; an approved spec or closed
+PRD is not reopened.

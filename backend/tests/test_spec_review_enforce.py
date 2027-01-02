@@ -23,7 +23,7 @@ SOON = datetime.now(timezone.utc) + timedelta(days=30)
 
 def _review(db, pid, severity):
     reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
-                          sound=["roles"], not_checked=["rates"],
+                          sound=["roles"], not_checked=["rates"], independent=True,
                           findings=[{"severity": severity, "summary": "delete is open"}])
 
 
@@ -213,3 +213,79 @@ def test_signoff_without_a_commit_asks_for_one_and_lists_no_differences(db, pid)
     holds = reviews.signoff_holds(db, project_id=pid, commit=None)
     assert holds == [reviews.NAME_THE_COMMIT]
     assert not any("differs" in h for h in holds)
+
+
+# GRPH-3796: at enforce a review that is not independent does not count as the required one.
+from app.models import Agent, SpecReview  # noqa: E402
+
+
+def _required(db, pid, level="enforce"):
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    _level(db, pid, level)
+
+
+def _row(db, pid, *, independent, reviewer="", age=0):
+    from app.services import documents as docs
+    rows = docs._spec_rows(db, pid, "auth-flow")
+    db.add(SpecReview(
+        id=f"SR-t{age}{int(independent)}", project_id=pid, slug="auth-flow",
+        spec_version=docs.spec_label(rows[-1]), commit=ACCEPT_COMMIT, reviewer=reviewer,
+        sound=["x"], not_checked=["y"], independent=independent,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=age)))
+    db.commit()
+
+
+def test_not_independent_review_holds_at_enforce_independent_releases_advise_refuses_none(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _row(db, pid, independent=False)
+    _required(db, pid, "advise")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    _level(db, pid, "enforce")
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+    _row(db, pid, independent=True, age=5)  # older, but independent: still released
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_a_newer_not_independent_review_does_not_hide_an_earlier_independent_one(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _required(db, pid)
+    _row(db, pid, independent=True, age=10)
+    _row(db, pid, independent=False, age=0)
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_a_review_sharing_only_vendor_and_model_is_shown_as_such_and_counts(db, pid):  # noqa: F811
+    caps = {"vendor": "anthropic", "model": "opus", "tier": "frontier"}
+    db.add(Agent(id="a-author", project_id=pid, number=1, capabilities=caps))
+    db.add(Agent(id="a-rev", project_id=pid, number=2, capabilities=caps))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid)
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-rev"))
+    assert out["independent"] is False
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _review(db, pid, "critical")
+    fid = reviews.security_review(db, project_id=pid, slug="auth-flow")["findings"][0]["id"]
+    reviews.set_finding_state(db, project_id=pid, slug="auth-flow", finding_id=fid,
+                              state="accepted", actor="user:u1", role="owner",
+                              reason="known", until=SOON)
+    _level(db, pid, "enforce")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    approved = _accept(db, pid)["status"]
+    from app.models import SpecFinding
+    f = db.get(SpecFinding, fid)
+    f.accepted_until = datetime.now(timezone.utc) - timedelta(days=1)
+    db.commit()
+    shown = reviews.security_review(db, project_id=pid, slug="auth-flow")["findings"][0]
+    assert shown["state"] == "open" and shown["accepted_by"] == "user:u1"
+    assert shown["accepted_reason"] == "known"
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    from app.services import documents as docs
+    assert docs._spec_rows(db, pid, "auth-flow")[-1].status == approved

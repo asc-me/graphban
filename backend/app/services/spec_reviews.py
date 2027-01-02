@@ -103,6 +103,36 @@ def _cited_items(db: Session, project_id: str, slug: str) -> list[Item]:
     return found
 
 
+def _key_conflict(db: Session, agent: Agent, authors: set, builders: set,
+                  cited: list[Item]) -> bool:
+    """True when the reviewer is the same agent or shares an access key with an author or
+    builder. Sharing only a vendor and model is not a conflict (GRPH-3796)."""
+    for other in (db.get(Agent, a) for a in authors | builders):
+        if other is not None and (other.id == agent.id or (
+                other.api_key_id and other.api_key_id == agent.api_key_id)):
+            return True
+    if agent.api_key_id:
+        for item in cited:
+            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
+            if agent.api_key_id in recorded.values():
+                return True
+    return False
+
+
+def _counts_as_review(db: Session, r: SpecReview) -> bool:
+    """A review counts as the required one when it is independent, or shares only the vendor
+    and model with the author or builder (shown as not independent, still counts)."""
+    if r.independent:
+        return True
+    agent = db.get(Agent, r.reviewer) if r.reviewer else None
+    if agent is None:
+        return False
+    authors = {x.created_by for x in docs._spec_rows(db, r.project_id, r.slug) if x.created_by}
+    cited = _cited_items(db, r.project_id, r.slug)
+    builders = {i.built_by for i in cited if i.built_by}
+    return not _key_conflict(db, agent, authors, builders, cited)
+
+
 def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent) -> tuple[str, bool]:
     """`(model, independent)` for a review recorded by `agent` (GRPH-3467).
 
@@ -129,16 +159,11 @@ def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent)
         raise errors.Refused(
             403, "the agent that built the code does not review it",
             rule_id="spec_review.not_the_builder", hint="another agent takes this review")
-    independent = True
-    for other in (db.get(Agent, a) for a in authors | builders):
-        if _shares_standing(agent, other, caps):
-            independent = False
-    if independent and agent.api_key_id:
-        for item in cited:
-            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
-            if agent.api_key_id in recorded.values():
+    independent = not _key_conflict(db, agent, authors, builders, cited)
+    if independent:
+        for other in (db.get(Agent, a) for a in authors | builders):
+            if _shares_standing(agent, other, caps):
                 independent = False
-                break
     return str(caps.get("model") or ""), independent
 
 
@@ -648,12 +673,18 @@ def approval_holds(db: Session, *, project_id: str, slug: str) -> list[str]:
             holds.append(f"open {f.severity} finding {f.id}: {f.summary}")
     if review_setting(db, project_id=project_id, slug=slug)["required"]:
         rows = docs._spec_rows(db, project_id, slug)
-        newest = db.scalars(select(SpecReview).where(
-            SpecReview.project_id == project_id, SpecReview.slug == slug
-        ).order_by(SpecReview.created_at.desc())).first()
-        if rows and (newest is None or newest.spec_version != docs.spec_label(rows[-1])):
+        version = docs.spec_label(rows[-1]) if rows else None
+        reviews = db.scalars(select(SpecReview).where(
+            SpecReview.project_id == project_id, SpecReview.slug == slug,
+            SpecReview.spec_version == version
+        ).order_by(SpecReview.created_at.desc())).all() if rows else []
+        if rows and not reviews:
             holds.append("the required security review has not been made on this version "
                          "(not reviewed — a review that failed or had no model is not a pass)")
+        elif rows and not any(_counts_as_review(db, r) for r in reviews):
+            holds.append("the required security review on this version is not independent "
+                         "(the reviewer is the spec's author or builder, or shares their key): "
+                         "another agent reviews it")
     return holds
 
 
