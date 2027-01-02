@@ -470,7 +470,8 @@ def test_stopping_the_negotiation_closes_the_question(client, auth, db, wk):
     _watch(client, wk)
     w = _two_owner_world(client, auth, db)
     _open_failures(client, wk, w)
-    key = _question_rows(db, w)[0].key
+    q = _question_rows(db, w)[0]
+    key, qid = q.key, q.id
     assert key in _feed_ids(client, w["a"], w["oa"])
     assert key in _feed_ids(client, w["b"], w["ob"])
     r = client.delete(f"/api/projects/{w['a']}/links/{w['link']}", headers=w["oa"])
@@ -478,16 +479,25 @@ def test_stopping_the_negotiation_closes_the_question(client, auth, db, wk):
     assert _question_rows(db, w) == [] and nq.for_project(db, w["b"]) == []
     assert key not in _feed_ids(client, w["a"], w["oa"])
     assert key not in _feed_ids(client, w["b"], w["ob"])
+    db.expire_all()
+    closed = db.get(Item, qid)
+    assert closed.status == "done"
+    assert (closed.decision or {}).get("answer", {}).get("closed") is True
 
 
 def test_a_taken_turn_closes_the_question(client, auth, db, wk):
     _watch(client, wk)
     w = _two_owner_world(client, auth, db)
     _open_failures(client, wk, w)
-    key = _question_rows(db, w)[0].key
+    q = _question_rows(db, w)[0]
+    key, qid = q.key, q.id
     clause = neg_svc.clauses(db, w["neg"])[0]
     neg_svc.take_turn(db, negotiation_id=w["neg"], side="to",
                       answers=[{"clause_id": clause.id, "verb": "accept"}])
     assert _question_rows(db, w) == [] and nq.for_project(db, w["b"]) == []
     assert key not in _feed_ids(client, w["a"], w["oa"])
     assert key not in _feed_ids(client, w["b"], w["ob"])
+    db.expire_all()
+    closed = db.get(Item, qid)
+    assert closed.status == "done"
+    assert (closed.decision or {}).get("answer", {}).get("closed") is True

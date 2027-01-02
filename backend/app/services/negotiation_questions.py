@@ -251,8 +251,13 @@ def _open_agent_failed(db: Session, neg: ContractNegotiation) -> Item | None:
 
 def close_agent_failed(db: Session, neg_id: str, *, reason: str,
                        side: str | None = None, round: int | None = None) -> int:
-    """Close open failed-turn questions for a negotiation without storing an answer: the
-    negotiation stopped or a turn was stored. No commit; the caller's transaction carries it."""
+    """Close open failed-turn questions when the negotiation stopped or a turn was stored.
+
+    A decision wait cannot go to `done` without a stored answer (P75 D7), so this records
+    a system close as that answer, then completes through `items.update_item`. The close
+    is not a person's `Try again`: `failures_on_turn` ignores it. `update_item` commits.
+    """
+    from app.services import items as items_svc
     from app.services import negotiations as ng
 
     neg = db.get(ContractNegotiation, neg_id)
@@ -272,9 +277,13 @@ def close_agent_failed(db: Session, neg_id: str, *, reason: str,
             continue
         if round is not None and info.get("round") != round:
             continue
-        new_info = {**info, "closed": {"reason": reason, "at": int(now.timestamp())}}
-        it.decision = {**(it.decision or {}), "negotiation": new_info}
-        from app.services import items as items_svc
+        ts = int(now.timestamp())
+        new_info = {**info, "closed": {"reason": reason, "at": ts}}
+        # P75 D7: update_item refuses `done` on a decision wait with no stored answer.
+        answer_doc = {"choice": "", "text": reason, "by": {"system": "negotiation"},
+                      "at": ts, "at_iso": now.isoformat(), "closed": True}
+        it.decision = {**(it.decision or {}), "negotiation": new_info, "answer": answer_doc}
+        db.flush()
         items_svc.update_item(db, it.id, status="done", blocker="")
         db.flush()
         closed += 1

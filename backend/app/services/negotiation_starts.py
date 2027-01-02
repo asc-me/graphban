@@ -98,6 +98,10 @@ def _answered_at(it: Item) -> datetime | None:
     answer = (it.decision or {}).get("answer")
     if not isinstance(answer, dict):
         return None
+    # A system close (negotiation stopped, or the turn was taken) is not a person
+    # clearing the failures with `Try again`.
+    if answer.get("closed") or (answer.get("choice") or "") != "Try again":
+        return None
     iso = answer.get("at_iso")
     if isinstance(iso, str) and iso:
         try:

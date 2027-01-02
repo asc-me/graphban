@@ -632,6 +632,11 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
         answer = (wait.decision or {}).get("answer")
         if not answer:
             continue
+        # A negotiation question closed because the turn was taken or the link stopped
+        # stores a system answer so the completion gate can mark it done. That is not a
+        # person answering, so it is not an answered receipt.
+        if answer.get("closed"):
+            continue
         at = _aware(wait.done_at) or now
         if at < since:
             continue
