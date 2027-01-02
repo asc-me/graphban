@@ -717,3 +717,14 @@ def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[s
                 holds.append(f"{row.slug}: rule {v.get('rule')!r} differs "
                              f"({v.get('wrong')} is wrong) at {v.get('code_location')}")
     return holds
+
+
+def require_signoff_clear(db: Session, *, project_id: str, item_key: str,
+                          commit: str | None) -> None:
+    holds = signoff_holds(db, project_id=project_id, commit=commit)
+    if holds:
+        raise errors.Refused(
+            409, f"{item_key} is held at enforce: " + "; ".join(holds),
+            rule_id="spec_review.signoff_held",
+            hint="the project's owner or an admin accepts the risk with a reason and an end "
+                 "date, or the code or the spec is corrected")

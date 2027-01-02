@@ -553,14 +553,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "sign_off is refused while the project's security review level is enforce and a "
          "stored change verdict of differs at the reviewed commit has no accepted risk "
          "(GRPH-3476).",
-         "enforced", _src("app/services/spec_reviews.py", "signoff_holds"), "code",
+         "enforced", _src("app/services/spec_reviews.py", "require_signoff_clear"), "code",
          risk="standard"),
     Rule("spec_review.person_only", "build",
          "Only a person sets the level, rates a finding or accepts a risk",
          "Setting the security review level, accepting the risk of a rule that differs, and "
          "marking a finding are refused to an agent, and the first two to anyone but the "
          "project's owner or an admin (GRPH-3476).",
-         "enforced", _src("app/services/spec_reviews.py", "accept_verdict_risk"), "code",
+         "enforced", _src("app/routers/specs.py", "put_review_level"), "code",
          risk="standard"),
     Rule("spec_review.final_check_needs_write", "build",
          "Recording a final check needs project write",
