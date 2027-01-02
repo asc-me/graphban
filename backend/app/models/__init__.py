@@ -2889,6 +2889,43 @@ class SpecFinding(Base):
     accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # GRPH-3476: a person's mark on the finding — right, wrong or not useful.
+    rating: Mapped[str | None] = mapped_column(String, nullable=True)
+    rated_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecReviewLevel(Base):
+    """A project's security-review level (GRPH-3476, P165): off, advise or enforce.
+
+    One row per project, written only when a person sets it. Without a row the level is
+    `advise`: nothing is refused, the findings are only shown."""
+
+    __tablename__ = "spec_review_levels"
+    __table_args__ = (Index("ux_spec_review_levels_project", "project_id", unique=True),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    level: Mapped[str] = mapped_column(String, default="advise", server_default="advise")
+    set_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    set_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecVerdictAcceptance(Base):
+    """An owner's or admin's accepted risk on one rule that `differs` (GRPH-3476, P165).
+
+    Releases the sign-off hold for that rule until `until`, with the reason kept."""
+
+    __tablename__ = "spec_verdict_acceptances"
+    __table_args__ = (Index("ix_spec_verdict_acceptances_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    rule: Mapped[str] = mapped_column(String)
+    accepted_by: Mapped[str] = mapped_column(String)
+    reason: Mapped[str] = mapped_column(String)
+    until: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
