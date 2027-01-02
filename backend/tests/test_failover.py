@@ -92,10 +92,12 @@ class _Spy:
         return self.answer
 
 
-def _http_error(status: int, body: str = "upstream said no"):
+def _http_error(status: int, body: str = "upstream said no", *, api_key: str = ""):
     """A real provider error, produced the way production produces one — through
     `provider_errors`, so the status tagging under test is the tagging that ships."""
     request = httpx.Request("POST", "http://provider.test/v1/chat")
+    if api_key:
+        request.headers["Authorization"] = f"Bearer {api_key}"
     response = httpx.Response(status, request=request, text=body)
     try:
         with provider_errors("anthropic", endpoint="http://provider.test"):
@@ -103,6 +105,13 @@ def _http_error(status: int, body: str = "upstream said no"):
     except Unavailable as e:
         return e
     raise AssertionError("provider_errors did not convert the error")
+
+
+def test_provider_error_redacts_the_request_key_before_clipping_the_body():
+    key = "custom-token-without-a-known-prefix"
+    prefix = "invalid key ".rjust(180)
+    error = _http_error(401, prefix + key, api_key=key)
+    assert str(error).endswith(prefix + "[redacted:key]")
 
 
 # ---- the taxonomy -------------------------------------------------------------------------
@@ -392,42 +401,58 @@ def test_classify_grill_names_a_single_provider_with_its_own_error(
     assert f"openai failed ({original})" in reason
 
 
-def test_classify_grill_does_not_publish_an_echoed_api_key(db, project, monkeypatch):
+@pytest.mark.parametrize("provider, key", [
+    ("openai", "sk-super-secret-own"),
+    ("xai", "xai-AbCdEf0123456789xyzXYZ"),
+    ("gemini", "AIzaSy0123456789abcdefghijklmnopqrstuv"),
+    ("groq", "gsk_0123456789abcdefghijklmnopqrstuv"),
+])
+def test_classify_grill_does_not_publish_an_echoed_api_key(
+        db, project, monkeypatch, provider, key):
     from app.services import prds as prd_svc
 
-    own = _cred(db, "cred_own", model="m_own", kind="openai")
-    own.api_key = secrets.encrypt("sk-super-secret-own")
-    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
-    fallback.api_key = secrets.encrypt("sk-super-secret-fallback")
+    own = _cred(db, "cred_own", model="m_own", kind=provider)
+    own.api_key = secrets.encrypt(key)
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="qwen")
+    fallback_key = "custom-token-without-a-known-prefix"
+    fallback.api_key = secrets.encrypt(fallback_key)
     db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
     project.credential_id = own.id
     db.commit()
     _fake_build(monkeypatch, {
-        "m_own": _Spy(exc=_http_error(429, "sk-super-secret-own")),
-        "m_fb": _Spy(exc=_http_error(401, "sk-super-secret-fallback")),
+        "m_own": _Spy(exc=_http_error(429, f"Incorrect API key provided: {key}")),
+        "m_fb": _Spy(exc=_http_error(401, f"invalid key {fallback_key}", api_key=fallback_key)),
     })
 
     reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
-    assert "sk-super-secret-own" not in reason
-    assert "sk-super-secret-fallback" not in reason
-    assert "openai" in reason and "anthropic" in reason, reason
+    assert key not in reason
+    assert fallback_key not in reason
+    assert f"{provider} failed" in reason and "qwen failed" in reason
+    assert "HTTP 429: Incorrect API key provided: [redacted:key]" in reason
+    assert "HTTP 401: invalid key [redacted:key]" in reason
 
 
+@pytest.mark.parametrize("provider, key", [
+    ("openai", "sk-super-secret-own"),
+    ("xai", "xai-AbCdEf0123456789xyzXYZ"),
+    ("xai", "custom-token-without-a-known-prefix"),
+])
 def test_classify_grill_single_provider_does_not_publish_an_echoed_api_key(
-        db, project, monkeypatch):
+        db, project, monkeypatch, provider, key):
     from app.services import prds as prd_svc
 
-    own = _cred(db, "cred_own", model="m_own", kind="openai")
-    own.api_key = secrets.encrypt("sk-super-secret-own")
+    own = _cred(db, "cred_own", model="m_own", kind=provider)
+    own.api_key = secrets.encrypt(key)
     project.credential_id = own.id
     db.commit()
     _fake_build(monkeypatch, {
-        "m_own": _Spy(exc=_http_error(401, "invalid key sk-super-secret-own")),
+        "m_own": _Spy(exc=_http_error(401, f"invalid key {key}", api_key=key)),
     })
 
     reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
-    assert "sk-super-secret-own" not in reason
-    assert "openai" in reason, reason
+    assert key not in reason
+    assert f"{provider} failed" in reason
+    assert "HTTP 401: invalid key [redacted:key]" in reason
 
 
 # ---- resolution wires it up -----------------------------------------------------------------
