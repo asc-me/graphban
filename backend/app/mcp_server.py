@@ -2604,7 +2604,8 @@ NEGOTIATION_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Take your side's turn: one answer per clause waiting for you, plus new clauses. "
             "Answers are {clause_id, verb: accept|counter|refuse, text?, reason?}; a counter "
-            "needs text, a refusal a reason."
+            "needs text, a refusal a reason. A refusal may add needs_action (a link action that is "
+            "off) or contradicts_prd {prd_id, section} (an approved PRD of your project)."
         ),
         "inputSchema": {
             "type": "object",
@@ -2612,7 +2613,10 @@ NEGOTIATION_TOOLS: list[dict[str, Any]] = [
                 "answers": {"type": "array", "items": {"type": "object", "properties": {
                     "clause_id": {"type": "integer"},
                     "verb": {"type": "string", "enum": ["accept", "counter", "refuse"]},
-                    "text": {"type": "string"}, "reason": {"type": "string"}},
+                    "text": {"type": "string"}, "reason": {"type": "string"},
+                    "needs_action": {"type": "string"},
+                    "contradicts_prd": {"type": "object", "properties": {
+                        "prd_id": {"type": "string"}, "section": {"type": "string"}}}},
                     "required": ["clause_id", "verb"]}},
                 "new_clauses": {"type": "array", "items": {"type": "string"}},
             },
