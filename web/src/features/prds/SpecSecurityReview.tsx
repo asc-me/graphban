@@ -1,5 +1,9 @@
 import type { SpecSecurityFinding } from "@/lib/api";
-import { useSpecSecurityReview } from "@/lib/queries";
+import { useState } from "react";
+import {
+  useAcceptSpecVerdictRisk, useMe, useMembers, useRateSpecFinding, useSetSpecReviewLevel,
+  useSpecReviewLevel, useSpecSecurityReview,
+} from "@/lib/queries";
 
 /** The last section of a system spec (GRPH-3472): what was reviewed, statements that are not
  *  true, findings and decisions for the owner. Not spec text; recording a review makes no
@@ -94,4 +98,78 @@ function FindingRow({ f }: { f: SpecSecurityFinding }) {
 export function SpecSecurityReview({ projectId, slug }: { projectId: string; slug: string }) {
   const q = useSpecSecurityReview(projectId, slug);
   return <SpecSecurityReviewView review={q.data} />;
+}
+
+const RATINGS = ["right", "wrong", "not useful"] as const;
+const LEVELS = ["off", "advise", "enforce"] as const;
+
+/** The review level with how often findings were marked right, wrong and not useful
+ *  (GRPH-3477). An owner or admin changes the level or accepts the risk of a rule that
+ *  differs; anyone who can edit marks a finding. A person who cannot sees no button. */
+export function ReviewLevelControls({ projectId, slug, canEdit }: { projectId: string; slug: string; canEdit: boolean }) {
+  const level = useSpecReviewLevel(projectId);
+  const review = useSpecSecurityReview(projectId, slug);
+  const me = useMe();
+  const members = useMembers(projectId);
+  const setLevel = useSetSpecReviewLevel(projectId);
+  const rate = useRateSpecFinding(projectId, slug);
+  const accept = useAcceptSpecVerdictRisk(projectId, slug);
+  const [rule, setRule] = useState("");
+  const [reason, setReason] = useState("");
+  const [until, setUntil] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  if (!level.data) return null;
+  const role = members.data?.find((m) => m.user.id === me.data?.id)?.role;
+  const isAdmin = role === "owner" || role === "admin";
+  const r = level.data.ratings;
+  const findings = review.data && review.data.status !== "Not reviewed" ? review.data.findings : [];
+  const differs = review.data && review.data.status !== "Not reviewed" ? review.data.final_check?.named.differs ?? [] : [];
+  const fail = (e: unknown) => setErr(e instanceof Error ? e.message : "That was refused");
+  return (
+    <div data-testid="review-level" className="space-y-2 text-small">
+      <p data-testid="review-level-now">
+        Level: <strong>{level.data.level}</strong>. Marked right {r.right}, wrong {r.wrong}, not useful {r["not useful"]}
+        {r.unrated ? `, ${r.unrated} not yet marked` : ""}.
+      </p>
+      {isAdmin && (
+        <div role="group" aria-label="Security review level" className="flex gap-1.5">
+          {LEVELS.map((l) => (
+            <button key={l} type="button" data-testid={`level-${l}`} disabled={l === level.data.level || setLevel.isPending}
+              className="rounded border border-line-2 px-2 py-0.5 disabled:opacity-50"
+              onClick={() => { setErr(null); setLevel.mutate(l, { onError: fail }); }}>{l}</button>
+          ))}
+        </div>
+      )}
+      {canEdit && findings.length > 0 && (
+        <ul className="space-y-1" data-testid="rate-findings">
+          {findings.map((f) => (
+            <li key={f.id} className="flex flex-wrap items-center gap-1.5">
+              <span className="text-muted">{f.summary}</span>
+              {RATINGS.map((x) => (
+                <button key={x} type="button" data-testid={`rate-${f.id}-${x}`} aria-pressed={f.rating === x}
+                  className="rounded border border-line-2 px-1.5 py-0.5 aria-pressed:bg-surface-3"
+                  onClick={() => { setErr(null); rate.mutate({ findingId: f.id, rating: x }, { onError: fail }); }}>{x}</button>
+              ))}
+            </li>
+          ))}
+        </ul>
+      )}
+      {isAdmin && (
+        <form data-testid="accept-risk" className="space-y-1"
+          onSubmit={(e) => {
+            e.preventDefault(); setErr(null);
+            accept.mutate({ rule, reason, until: new Date(until).toISOString() }, { onError: fail, onSuccess: () => { setRule(""); setReason(""); setUntil(""); } });
+          }}>
+          <p className="font-medium">Accept the risk of a rule that differs</p>
+          <input aria-label="Rule" list="differing-rules" value={rule} onChange={(e) => setRule(e.target.value)} className="w-full rounded border border-line-2 px-1.5 py-0.5" />
+          <datalist id="differing-rules">{differs.map((d) => <option key={d} value={d} />)}</datalist>
+          <input aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} className="w-full rounded border border-line-2 px-1.5 py-0.5" />
+          <input aria-label="End date" type="date" value={until} onChange={(e) => setUntil(e.target.value)} className="rounded border border-line-2 px-1.5 py-0.5" />
+          <button type="submit" disabled={!rule.trim() || !reason.trim() || !until || accept.isPending}
+            className="ml-1.5 rounded border border-line-2 px-2 py-0.5 disabled:opacity-50">Accept the risk</button>
+        </form>
+      )}
+      {err && <p role="alert" className="text-st-blocked" data-testid="review-level-error">{err}</p>}
+    </div>
+  );
 }
