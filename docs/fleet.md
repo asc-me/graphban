@@ -639,6 +639,57 @@ run that cannot read the record at start seats nothing and exits `server_unreach
 `config` when the record is gone. It does not tell you to uninstall the unit, because on a
 second host that is the unit you just installed.
 
+### Noticing a moved target (`--on target-moved`, GRPH-3561)
+
+`gbfleet until --on target-moved` starts no child, so it needs no `--adapter`. It takes one
+pass and exits; the installed service below repeats it. Each pass fetches every tracked
+contribution target's branch at most once every 30 minutes, fetches the fork's integration
+branch from `origin` into a private ref (the local branch is never trusted), and records how
+many commits behind it is, when it last looked and whether a trial merge conflicts. Only
+`fork`, `follow` and `shared` settings are tracked; an `own` repository is never fetched even
+when its row keeps a target. A failed fetch is recorded as a failed look with its time and an
+unknown commit count, never as zero behind.
+
+```bash
+gbfleet until --on target-moved --repo /path/to/checkout \
+    --server http://localhost:8080 --project <id>
+```
+
+Installed as a service for the same repository. Run it from the checkout. `gban`
+supplies the stored key and resolves a relative `--repo` to an absolute path before
+it forwards the arguments. The service refuses a relative path, because the unit runs
+under the supervisor, whose working directory is not this checkout:
+
+```bash
+gban fleet service install --name target-moved-<id> -- --repo . \
+    --server http://localhost:8080 --project <id> --on target-moved
+```
+
+Or directly with `gbfleet`:
+
+```bash
+gbfleet service install --name target-moved -- \
+    --repo /path/to/checkout --server http://localhost:8080 \
+    --project <id> --on target-moved
+```
+
+When that trial merge is clean, the same watcher opens one pull request in this repository, on a branch named `gbfleet/target-update-` plus the target commit. Before editing or merging it, the watcher checks the head repository, branch and commit and the full integration branch name. New settings that track a target default to merging clean updates after tests pass. To leave them for a person, clear **Clean updates merge by themselves** in Settings or pass `--no-auto-merge` to `gban contribution set`. Existing settings keep their saved choice.
+
+The watcher uses a merge commit only after this repository's CI has passed on that commit. Where the repository has no CI, it runs the project's stored test command after verifying that the current PR head has no checks. If it cannot read CI, it leaves the PR open until it can verify the result. With no checks and no command, the PR waits for a person. The command runs the target's new code as the watcher's user, in a temporary checkout of the update commit, and it does not receive the watcher's server keys or GitHub or GitLab tokens.
+
+### The spec reviewer (`--on spec-review`, GRPH-P165)
+
+`gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec
+waiting for its security review: the spec's `security review` setting is required and no review
+is recorded on its newest version (`GET /api/specs/reviews/waiting?project_id=`). Each child
+runs on a review-only seat and a key limited to that one spec (GRPH-3467), so it can read and
+record that one review and do nothing else. A spec whose reviewer is still running is not
+started again. A reviewer that ends without recording a review leaves its spec waiting, and the
+watcher does not start another for the same spec version for 30 minutes. A child is stopped
+after 30 minutes. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
+command is the `claude` adapter, and any other needs a command after `--` with `{prompt}`,
+`{mcp_config}`, `{seat_file}` and `{slug}`.
+
 ### The arbiter (`--on ruling-wanted`, GRPH-P153)
 
 *Pause (GRPH-3429).* A start that ends `out_of_quota` or `signed_out` uses no try and leaves the
@@ -829,8 +880,8 @@ with `expected_version` (read from the server, or `--expected-version N`). On a 
 suite's current version and exits 1.
 
 `gbfleet bench run --suite template|repo|all --adapter vendor[:model] --server URL --project P
-[--dry-run]` runs one baseline. It opens a bench run on the server (a scratch project and one bound
-seat per task), then for each build task cuts a worktree at `base_sha` with the check's test files
+[--dry-run] [--repeats N]` runs one baseline. Each repeat opens its own bench run on the server (a
+scratch project and one bound seat per task), then for each build task cuts a worktree at `base_sha` with the check's test files
 held out (added files absent, modified files at their base version), spawns the child through the
 ordinary supervisor path (`start_one`: registration window, `--child-wall-clock`, reap and
 salvage), and on exit restores the held-out files and runs the check. Outcomes are

@@ -1798,3 +1798,146 @@ def test_an_old_head_the_base_already_carries_is_not_this_branchs_pr(gh, tmp_pat
 
     assert got.ok and got.url.endswith("/pull/7"), got.reason
     assert any(c[1:3] == ["pr", "create"] for c in fake.calls), "reused #1863"
+
+
+# ---- GRPH-3727: the merge check applies the generated-file rule the hold applies ------------
+
+class _RuleClient:
+    """Answers `get_rule_toggles` with `build.generated_files` naming `paths`."""
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+
+    def call(self, tool, **kw):
+        if tool == "get_item_details":
+            return {"id": kw["id"], "touchpoints": list(_PATHS)}
+        assert tool == "get_rule_toggles", tool
+        return {"toggles": [{"rule_id": "build.generated_files",
+                             "params": {"value": {"paths": self.paths}}}]}
+
+
+_PATHS = ["backend/app/x.py"]
+
+
+def _merge_with_rules(gh, files, client, *, paths=_PATHS):
+    forge = _Forge(draft=False, files=files)
+    gh(forge)
+    return forge, propose_mod.merge(
+        REPO, "GRPH-A", "gb/w-1", reviewed=REVIEWED, green={REVIEWED},
+        paths=paths, covering=(), client=client)
+
+
+def test_a_generated_file_outside_touchpoints_merges_and_is_named(gh):
+    """GRPH-3720's AGENTS.md: rewritten by the generator, outside the item's touchpoints.
+
+    Sabotage: drop the `split_generated` call from `_outside_files` and this is refused."""
+    forge, got = _merge_with_rules(
+        gh, _PATHS + ["AGENTS.md"], _RuleClient(["AGENTS.md"]))
+
+    assert got.ok and got.commit == MERGE_OID, got.reason
+    assert got.generated == ("AGENTS.md",)
+    assert any("AGENTS.md" in c for c in got.checked)
+    assert "pr merge" in forge.verbs()
+
+
+def test_an_undeclared_file_not_on_the_generated_list_is_still_refused_naming_only_it(gh):
+    """The refusal names the stray file and not the allowed generated one."""
+    _forge, got = _merge_with_rules(
+        gh, _PATHS + ["AGENTS.md", "notes/stray.py"], _RuleClient(["AGENTS.md"]))
+
+    assert not got.ok and not got.commit
+    assert "notes/stray.py" in got.reason
+    assert "AGENTS.md" not in got.reason
+    assert got.generated == ("AGENTS.md",)
+
+
+def test_a_projects_own_generated_list_replaces_the_built_in_one_in_both_checks(
+        gh, monkeypatch):
+    """A custom list allows its path in the merge and still holds AGENTS.md; the PR-time hold
+    partitions the same files the same way (`supervisor.split_generated`)."""
+    from gbfleet import observe, supervisor as sup
+
+    client = _RuleClient(["client/generated/**"])
+    changed = _PATHS + ["client/generated/api.ts", "AGENTS.md"]
+    _forge, got = _merge_with_rules(gh, changed, client)
+
+    assert not got.ok and "AGENTS.md" in got.reason
+    assert "client/generated/api.ts" not in got.reason
+    assert got.generated == ("client/generated/api.ts",)
+
+    seen = []
+    monkeypatch.setattr(observe, "emit", lambda event, **f: seen.append((event, f)))
+    wave = sup.Wave()
+    wave.touched["gb/w-1"] = changed
+    child = type("Child", (), {"branch": "gb/w-1", "held_items": ["GRPH-A"]})()
+    sup._note_touchpoints(wave, child, client)
+    assert wave.undeclared == {"gb/w-1": ["AGENTS.md"]}
+    details = [f["detail"] for e, f in seen if e == "generated_files_allowed"]
+    assert details == ["client/generated/api.ts"]
+
+
+# ---- GRPH-3730: a malformed rollup row is not a pass ----------------------------------------
+
+_ROLLUP_HEAD = "abcdef1234567890"
+_ACTIONS_PASS = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "COMPLETED",
+    "conclusion": "SUCCESS",
+}
+_ACTIONS_FAIL = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "COMPLETED",
+    "conclusion": "FAILURE",
+}
+_ACTIONS_RUNNING = {
+    "name": "fleet-tests", "workflowName": "CI", "status": "IN_PROGRESS",
+    "conclusion": "",
+}
+
+
+def _rollup(monkeypatch, rows):
+    monkeypatch.setattr(propose_mod, "find", lambda: "/usr/bin/gh")
+    body = json.dumps({
+        "headRefOid": _ROLLUP_HEAD,
+        "baseRefName": "main",
+        "statusCheckRollup": rows,
+    })
+
+    def fake(repo, branch, fields, timeout=60.0):
+        return subprocess.CompletedProcess(["gh"], 0, body, "")
+
+    monkeypatch.setattr(propose_mod, "_pr_view", fake)
+
+
+def test_a_rollup_of_only_malformed_rows_is_unknown(monkeypatch):
+    """No row is a dict means no check was read. Green there is an absence read as a pass.
+
+    Sabotage: restore `continue` without recording the malformed row and this returns green.
+    """
+    _rollup(monkeypatch, ["x", None])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("unknown", _ROLLUP_HEAD, "")
+
+
+def test_a_passing_check_beside_a_malformed_row_is_unknown(monkeypatch):
+    _rollup(monkeypatch, [_ACTIONS_PASS, "x"])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("unknown", _ROLLUP_HEAD, "")
+
+
+def test_a_failed_actions_job_beside_a_malformed_row_is_still_red(monkeypatch):
+    """A readable Actions failure beside a malformed row still bounces the row."""
+    _rollup(monkeypatch, [_ACTIONS_FAIL, None])
+
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == (
+        "red", _ROLLUP_HEAD, "fleet-tests")
+
+
+def test_well_formed_rollups_keep_their_states(monkeypatch):
+    _rollup(monkeypatch, [_ACTIONS_PASS])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("green", _ROLLUP_HEAD, "")
+
+    _rollup(monkeypatch, [_ACTIONS_RUNNING])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == ("pending", _ROLLUP_HEAD, "")
+
+    _rollup(monkeypatch, [_ACTIONS_FAIL])
+    assert propose_mod.ci_rollup(REPO, "gb/w-1") == (
+        "red", _ROLLUP_HEAD, "fleet-tests")

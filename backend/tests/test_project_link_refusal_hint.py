@@ -30,6 +30,7 @@ NOT_A_TOOL = {
     "tests_failed": "an evidence field on a sabotage receipt",
     "blob_status": "a document column the blob-store hint names",
     "skip_locked": "an argument of applying a rules profile",
+    "spec_review_seat": "a mint field on POST /fleet/keys, not an MCP tool",
 }
 
 

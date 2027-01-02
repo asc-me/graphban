@@ -519,7 +519,11 @@ def build_parser() -> argparse.ArgumentParser:
              "unstick child per stuck drain and reason; review-ready starts a review-only child "
              "for a review item nothing else owns (GRPH-P115 D1); ruling-wanted starts an "
              "arbiter, on a key limited to the question, for each question already handed to "
-             "a person while the project's arbiter switch is on (GRPH-3110)")
+             "a person while the project's arbiter switch is on (GRPH-3110); target-moved "
+             "fetches each contribution target branch at most every 30 minutes and records "
+             "how far behind and whether a trial merge conflicts (GRPH-3561); spec-review starts a "
+             "reviewer, on a key limited to one spec, for each spec waiting for its security "
+             "review (GRPH-3468)")
     until.add_argument(
         "--all-projects", action="store_true",
         help="with --on ruling-wanted only: one watcher for every project on the server. It "
@@ -557,8 +561,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="optional pre-minted enrolment codes, consumed before minting",
     )
     until.add_argument(
-        "--adapter", required=True,
-        help="which vendor to run: " + ", ".join(sorted(ADAPTERS)),
+        "--adapter", default="",
+        help="which vendor to run: " + ", ".join(sorted(ADAPTERS))
+             + " (required except with --on target-moved, which starts no child)",
     )
     until.add_argument("--binary", default=None, help="override the resolved path for --adapter")
     until.add_argument(
@@ -914,12 +919,21 @@ def build_parser() -> argparse.ArgumentParser:
     bench_har.add_argument("--limit", type=int, default=50, help="most merges to scan")
     bench_har.add_argument("--sabotage-items", default="",
                            help="comma-separated item ids with a red sabotage: ranked first")
+    bench_har.add_argument("--reviews", metavar="PAIRS", nargs="?", const="-", default=None,
+                           help="build review tasks from our own send-backs: PAIRS is a JSON file "
+                                "of {sent_back, signed_off, title?, item?}; with no file, the "
+                                "pairs come from the server (--server, --project; --limit caps "
+                                "how many are tried). A pair is kept only when the fix's test is "
+                                "red on the first commit and green on the second")
+    bench_har.add_argument("--server", default=None, help="Graphban base URL (--reviews with no file)")
+    bench_har.add_argument("--project", default=None, help="project id (--reviews with no file)")
     bench_cmp = bench_do.add_parser("compare", help="show two baseline runs side by side")
     bench_cmp.add_argument("runs", nargs=2, metavar="RUN", help="two run ids (or record ids)")
     bench_cmp.add_argument("--server", required=True, help="Graphban base URL")
     bench_cmp.add_argument("--project", required=True, help="project id")
     bench_ad = bench_do.add_parser("adopt", help="post chosen harvested candidates to the repo suite")
-    bench_ad.add_argument("ids", nargs="+", help="candidate ids from `bench harvest`")
+    bench_ad.add_argument("ids", nargs="+", help="candidate ids from `bench harvest`, or review task "
+                          "ids from `bench harvest --reviews` (both tasks of a pair go in together)")
     bench_ad.add_argument("--repo", default=".", help="the git repository (default: here)")
     bench_ad.add_argument("--server", required=True, help="Graphban base URL")
     bench_ad.add_argument("--project", required=True, help="project id")
@@ -941,6 +955,8 @@ def build_parser() -> argparse.ArgumentParser:
                            help="plan only the suite's fixed quick sample and post it as a quick "
                                 "baseline (GRPH-P113): template tasks marked quick = true and "
                                 "repo-suite rows adopted with quick: true")
+    bench_run.add_argument("--repeats", type=int, default=None, metavar="N",
+                           help="run each task N times (default 3 for a full run, 1 for --quick)")
     bench_run.add_argument("--dry-run", action="store_true",
                            help="list tasks, adapter, model and estimated spend; spawn nothing")
     bench_run.add_argument("--repo", default=".", help="the git repository (default: here)")
@@ -1384,6 +1400,17 @@ def _watch_all_projects(args, api_key: str) -> int:
         client.close()
 
 
+def _branch_counts_directory() -> Path:
+    """Where every watcher caches target branch counts (GRPH-3717).
+
+    Not `state_dir`: that directory is one per watcher event, and the six-hour limit
+    is per target. The GitHub login is shared, so the refresh is too.
+    """
+    from . import upstream_sync
+
+    return upstream_sync.branch_counts_cache_dir()
+
+
 def _watch(args, api_key: str) -> int:
     """A standing watcher (GRPH-P115 D1): cycle until no drain it started is still running.
 
@@ -1431,8 +1458,9 @@ def _watch(args, api_key: str) -> int:
     if args.on == watcher_mod.REVIEW_READY:
         return _watch_reviews(args, api_key, directory, gate, paused, announce)
     # The arbiter's watcher also retires the seat of a refused arbiter key (GRPH-3214).
-    tools = watcher_mod.WATCHER_TOOLS | (watcher_mod.ARBITER_TOOLS
-                                         if args.on == watcher_mod.RULING_WANTED else frozenset())
+    tools = watcher_mod.WATCHER_TOOLS | (
+        watcher_mod.ARBITER_TOOLS
+        if args.on in (watcher_mod.RULING_WANTED, watcher_mod.SPEC_REVIEW) else frozenset())
     client = Graphban(base_url=args.server, api_key=api_key, allowed=tools,
                       project_id=args.project)
     argv = list(args._argv)
@@ -1489,6 +1517,46 @@ def _watch(args, api_key: str) -> int:
             client.post_seat_launch(code, {})  # GRPH-3348: this machine is the child's host
             return watcher_mod.spawn_answer(template, directory, wait, command, code=code,
                                             seat_id=seat_id, adapter=args.adapter)
+    elif args.on == watcher_mod.TARGET_MOVED:
+        # No child: the standing watcher only fetches and records target movement each cycle.
+        start = lambda rec: None  # noqa: E731
+    elif args.on == watcher_mod.SPEC_REVIEW:
+        if not args.project:
+            client.close()
+            print(f"gbfleet until --on {args.on}: --project is required: the specs waiting for "
+                  "a review are per project", file=sys.stderr)
+            return 2
+        # GRPH-3468. The arbiter's model and command rules: `--adapter vendor:model` as given,
+        # otherwise `--request TIER` through a `--tier` lane or the vendor's model for it.
+        lane = (args.adapter if ":" in args.adapter and not args.request
+                else watcher_mod.unstick_adapter(args.adapter, args.tier,
+                                                 args.request or watcher_mod.UNSTICK_TIER))
+        model = lane.partition(":")[2] or lane
+        scommand: list[str] | None = None
+        if not template and lane.partition(":")[0] not in watcher_mod.GRANT_VENDORS:
+            client.close()
+            print(f"gbfleet until --on {args.on}: adapter {lane.partition(':')[0]!r} has no "
+                  "default reviewer command that can be limited to the reviewer's tools (it "
+                  f"knows {', '.join(sorted(watcher_mod.GRANT_VENDORS))}); pass the command "
+                  "after `--`, with {prompt}, {mcp_config} and {seat_file}", file=sys.stderr)
+            return 2
+        if not template:
+            try:
+                scommand = watcher_mod.answer_command(lane, args.binary, event=args.on)
+            except AdapterError as exc:
+                client.close()
+                print(f"gbfleet until --on {args.on}: {exc}", file=sys.stderr)
+                return 2
+        sminter = watcher_mod.Minter(client, label=f"gbfleet until --on {args.on} ({lane})",
+                                     worktree=str(args.repo))
+
+        def start(slug: str, version: str):
+            code, seat_id, key = sminter.spec_review_credentials(slug, project=args.project)
+            client.post_seat_launch(code, {})  # the child's host is this machine
+            return watcher_mod.spawn_spec_review(
+                template, directory, slug, version, scommand, code=code, seat_id=seat_id,
+                key=key, server=args.server, watcher_key=api_key, adapter=lane, model=model)
+        view = watcher_mod.SpecReviewServerView(client, project=args.project)
     elif args.on == watcher_mod.RULING_WANTED:
         if not args.project:
             client.close()
@@ -1541,8 +1609,13 @@ def _watch(args, api_key: str) -> int:
             label=f"gbfleet until --on {args.on} ({args.adapter})")
         start = lambda rec: watcher_mod.spawn_drain(  # noqa: E731
             argv, directory, rec, args.on)
-    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED):
+    if args.on not in (watcher_mod.STUCK, watcher_mod.RULING_WANTED, watcher_mod.SPEC_REVIEW):
         view = watcher_mod.ServerView(client)
+    def target_cycle():
+        return watcher_mod.target_report_cycle(
+            client, repo=args.repo, directory=directory, event=args.on,
+            counts_directory=_branch_counts_directory())
+
     try:
         watcher_mod.watch(
             view, directory=directory, every=every,
@@ -1554,7 +1627,7 @@ def _watch(args, api_key: str) -> int:
             paused=paused, announce=announce,
             report=lambda: gate_client.post_watcher_report(watcher=tag, event=args.on,
                                                            every=every),
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=target_cycle,
             unopted=bool(getattr(args, "include_unopted", False)),
             record=record if args.on == watcher_mod.PRD_APPROVED else None,
             outage=_restart_wait(client))
@@ -1705,7 +1778,8 @@ def _watch_reviews(args, api_key: str, directory, gate, paused=lambda: False,
             directory=directory, every=every, mint=mint,
             busy=lambda: watcher_mod.clone_busy(args.repo, directory), gate=gate,
             start=start_reviewer, seat_key=seat_key, start_bound=start_bound,
-            targets=lambda: watcher_mod.report_target_reads(client, repo=args.repo),
+            targets=lambda: watcher_mod.report_target_reads(
+                client, repo=args.repo, directory=_branch_counts_directory()),
             paused=paused, announce=announce, outage=_restart_wait(client), **merge_hooks,
             **outside)
     except (ToolFailed, NotPermitted, ServerUnreachable, NotARepository) as exc:
@@ -1914,6 +1988,9 @@ def _until(args) -> int:
     api_key = os.environ.get(API_KEY_ENV)
     if not api_key:
         print(f"gbfleet until: ${API_KEY_ENV} is not set", file=sys.stderr)
+        return 2
+    if not args.on and not args.adapter:
+        print("gbfleet until: --adapter is required", file=sys.stderr)
         return 2
     if not args.dry_run:  # adoption mints a key; a dry run mints nothing (GRPH-3654)
         api_key = _adopt_service_key(args, api_key)
@@ -3240,8 +3317,43 @@ def _entitlement(args) -> int:
     return 0
 
 
+def _bench_harvest_reviews(args: argparse.Namespace) -> int:
+    from .bench import review as review_mod
+
+    try:
+        if args.reviews == "-":
+            api_key = os.environ.get(API_KEY_ENV)
+            if not (args.server and args.project and api_key):
+                raise ValueError(f"with no PAIRS file, pass --server and --project and set ${API_KEY_ENV}")
+            pairs = Graphban(args.server, api_key, project_id=args.project).list_sendback_pairs(
+                args.project, limit=args.limit)
+            pairs = pairs[:args.limit]
+        else:
+            pairs = json.loads(Path(args.reviews).read_text(encoding="utf-8"))
+            if not isinstance(pairs, list) or not all(isinstance(p, dict) for p in pairs):
+                raise ValueError("expected a JSON list of objects")
+        tasks, dropped = review_mod.harvest_sendbacks(Path(args.repo), pairs)
+    except (ValueError, RuntimeError, OSError, ObservationRefused) as exc:
+        print(f"gbfleet bench harvest --reviews: {exc}", file=sys.stderr)
+        return 1
+    out = Path(args.repo) / ".gbfleet" / "bench-review-tasks.json"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(tasks, indent=2) + "\n", encoding="utf-8")
+    for t in tasks:
+        print(f"{t['id']}: expect={t['expect']} ref={t['ref'][:10]} {t['title']}")
+    for d in dropped:
+        print(f"dropped {d.merge_sha[:10]}: {d.reason}" + (f" ({d.detail})" if d.detail else ""))
+    kept = sum(1 for t in tasks if t.get("expect") == "bounce")
+    print(f"{kept} pair(s) kept ({len(tasks)} tasks), {len(dropped)} dropped; "
+          f"nothing was sent to the server ({out}).")
+    return 0
+
+
 def _bench_harvest(args: argparse.Namespace) -> int:
     from .bench import harvest as harvest_mod
+
+    if args.reviews is not None:
+        return _bench_harvest_reviews(args)
 
     sab = frozenset(i.strip() for i in args.sabotage_items.split(",") if i.strip())
     try:
@@ -3261,6 +3373,34 @@ def _bench_harvest(args: argparse.Namespace) -> int:
     return 0
 
 
+def _load_review_tasks(repo: Path) -> dict[str, dict]:
+    """The review tasks `bench harvest --reviews` saved, by id; empty when there are none.
+    A shared sign-off saved twice (an older harvest) is one task belonging to every pair."""
+    from .bench.review import pair_keys
+
+    path = repo / ".gbfleet" / "bench-review-tasks.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    out: dict[str, dict] = {}
+    for r in rows:
+        if not (isinstance(r, dict) and r.get("id")):
+            continue
+        rid = str(r["id"])
+        if rid not in out:
+            held = dict(r)
+            held["pairs"] = pair_keys(held)
+            out[rid] = held
+            continue
+        for key in pair_keys(r):
+            if key not in out[rid]["pairs"]:
+                out[rid]["pairs"].append(key)
+    return out
+
+
 def _bench_adopt(args: argparse.Namespace) -> int:
     from .bench import harvest as harvest_mod
 
@@ -3269,11 +3409,30 @@ def _bench_adopt(args: argparse.Namespace) -> int:
         print(f"gbfleet bench adopt: set ${API_KEY_ENV} to an agent key", file=sys.stderr)
         return 2
     cands = harvest_mod.load_candidates(Path(args.repo))
-    missing = [i for i in args.ids if i not in cands]
+    reviews = _load_review_tasks(Path(args.repo))
+    missing = [i for i in args.ids if i not in cands and i not in reviews]
     if missing:
-        print(f"gbfleet bench adopt: no harvested candidate {', '.join(missing)}; "
-              "run `gbfleet bench harvest` first", file=sys.stderr)
+        print(f"gbfleet bench adopt: no harvested candidate or review task {', '.join(missing)}; "
+              "run `gbfleet bench harvest` (or `harvest --reviews`) first", file=sys.stderr)
         return 1
+    # A review task is adopted with the other task of its pair: the sent-back one counts for
+    # F1, the signed-off one for F2, and one alone would score half of what was found.
+    # A signed-off commit shared by several send-backs belongs to every one of those pairs.
+    from .bench.review import pair_keys
+
+    review_ids: list[str] = []
+    for i in args.ids:
+        if i in cands or i in review_ids:
+            continue
+        mine = set(pair_keys(reviews[i]))
+        mates = [t for t, row in reviews.items() if mine and mine.intersection(pair_keys(row))]
+        for m in mates or [i]:
+            if m not in review_ids:
+                review_ids.append(m)
+        added = [m for m in mates if m != i and m not in args.ids]
+        if added:
+            print(f"adopting {', '.join(added)} with {i}: the two tasks of a pair go in together")
+    args.ids = [i for i in args.ids if i in cands]
     client = Graphban(args.server, api_key, project_id=args.project)
     # Reading the named item is the one extra read adopt needs, on this instance only.
     client.allowed = client.allowed | {"get_item_details"}
@@ -3294,6 +3453,8 @@ def _bench_adopt(args: argparse.Namespace) -> int:
             print(f"dropped {i}: no_spec (no readable item description or merge body)")
             continue
         tasks.append(harvest_mod.to_task(cands[i], args.capability, spec))
+    for i in review_ids:
+        tasks.append({k: v for k, v in reviews[i].items() if k not in ("pair", "pairs")})
     if not tasks:
         print("gbfleet bench adopt: nothing to adopt; every candidate had no_spec or too many "
               "capabilities", file=sys.stderr)
@@ -3380,8 +3541,15 @@ def _bench_run(args: argparse.Namespace) -> int:
         if not plan.tasks:
             print(f"gbfleet bench run: no task {args.task} in the {args.suite} suite", file=sys.stderr)
             return 2
+    repeats = args.repeats if getattr(args, "repeats", None) is not None else (1 if plan.quick else 3)
+    if repeats < 1:
+        print("gbfleet bench run: --repeats must be at least 1", file=sys.stderr)
+        return 2
+    plan.repeats = repeats
     for line in plan.describe():
         print(line)
+    if repeats > 1:
+        print(f"each task runs {repeats} times")
     if args.dry_run:
         print("dry run: nothing was spawned")
         return 0
@@ -3426,10 +3594,15 @@ def _bench_run(args: argparse.Namespace) -> int:
     limits = Limits(max_workers=1, child_wall_clock=args.child_wall_clock,
                     registration_window=args.registration_window)
 
+    cuts: dict[str, int] = {}
+
     def cut(task, base=None):
         # `base` is a review task's ref: its reviewer reads the change at that commit.
+        # A repeat of the same task gets its own branch and worktree.
+        cuts[task.id] = cuts.get(task.id, 0) + 1
+        again = f"-r{cuts[task.id]}" if cuts[task.id] > 1 else ""
         return sup._tree_for(repo_for(task), workspace, wave, run_tag + "-" + "".join(
-            c if c.isalnum() else "-" for c in task.id), base=base or task.base_sha,
+            c if c.isalnum() else "-" for c in task.id) + again, base=base or task.base_sha,
             host=sup.saved_host_id())
 
     def start(tree, code, task, scratch, review_skip=()):
@@ -3474,7 +3647,7 @@ def _bench_run(args: argparse.Namespace) -> int:
         open_scratch=lambda run: Graphban(args.server, run_mod.scratch_credential(run),
                                           project_id=run["project_id"]),
         start=start, cut=cut, limits=limits, stop=stop, reap=reap, wave=wave, repo_for=repo_for,
-        binary_version=getattr(factory, "binary_version", "") or "")
+        binary_version=getattr(factory, "binary_version", "") or "", repeats=repeats)
     return run_mod.finish_bench(posted.get("results", []), adapter=args.adapter)
 
 

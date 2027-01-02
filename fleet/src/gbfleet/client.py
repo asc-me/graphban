@@ -77,6 +77,8 @@ SUITE_PATH = "/api/bench/suite"
 BENCH_RESULTS_PATH = "/api/bench/results"
 BENCH_SEAT_PATH = "/api/bench/seat"
 SUITE_ADOPT_PATH = "/api/bench/suite/adopt"
+#: Commits a reviewer sent back and the later commit signed off (GRPH-3725): a read.
+SENDBACK_PAIRS_PATH = "/api/bench/sendback-pairs"
 #: A baseline run (GRPH-P98 §4): open it for a scratch project and seats, post its results.
 BENCH_RUNS_PATH = "/api/bench/runs"
 BENCH_RESULTS_PATH = "/api/bench/results"
@@ -157,6 +159,20 @@ def _is_arbiter_key_mint(path: str, payload: dict) -> bool:
             and bool(str(payload.get("question") or "").strip()))
 
 
+def _is_spec_review_key_mint(path: str, payload: dict) -> bool:
+    """A POST to the key route that can only yield a spec-review key (GRPH-3467, GRPH-3468): a
+    `worker` key naming its review-only seat and its one system spec, with no extra role."""
+    return (path == FLEET_KEYS_PATH and payload.get("role") == "worker"
+            and not payload.get("also") and not payload.get("review_seat")
+            and not payload.get("arbiter_seat")
+            and bool(str(payload.get("spec_review_seat") or "").strip())
+            and bool(str(payload.get("spec_slug") or "").strip()))
+
+
+#: The specs waiting for a security review, read by the `spec-review` watcher (GRPH-3468).
+SPEC_REVIEWS_WAITING_PATH = "/api/specs/reviews/waiting"
+
+
 def _is_build_key_mint(path: str, payload: dict) -> bool:
     """A POST to the key route that can only yield a build-only key (GRPH-3503): a `worker`
     key flagged `build_only`, with no extra role and no review or arbiter binding."""
@@ -189,12 +205,19 @@ ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
 #: never the login.
 CONTRIBUTIONS_PATH = "/api/projects/{project}/contributions"
 CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
+CONTRIBUTION_LOOK_REPORT_PATH = CONTRIBUTIONS_PATH + "/look-report"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/target-report$")
+_CONTRIBUTION_LOOK_REPORT_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/look-report$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
     return bool(_CONTRIBUTION_TARGET_REPORT_RE.match(path))
+
+
+def _is_contribution_look_report(path: str) -> bool:
+    return bool(_CONTRIBUTION_LOOK_REPORT_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1246,6 +1269,26 @@ class Graphban:
             raise ObservationRefused(f"{SUITE_PATH}: reply was not an object")
         return parsed
 
+    def list_sendback_pairs(self, project_id: str, *, limit: int = 50, timeout: float = 30.0) -> list[dict]:
+        """Pairs of a reviewer's send-back and the later sign-off commit, newest first."""
+        url = self.base_url.rstrip("/") + SENDBACK_PAIRS_PATH
+        try:
+            reply = self._client().get(url, params={"project_id": project_id, "limit": limit},
+                                       timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(
+                f"{SENDBACK_PAIRS_PATH}: HTTP {reply.status_code}: {reply.text[:300]}",
+                status=reply.status_code, body=reply.text)
+        try:
+            pairs = reply.json().get("pairs")
+        except (ValueError, AttributeError) as exc:
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: not JSON") from exc
+        if not isinstance(pairs, list):
+            raise ObservationRefused(f"{SENDBACK_PAIRS_PATH}: reply carried no pairs list")
+        return [p for p in pairs if isinstance(p, dict)]
+
     def list_bench_results(self, project_id: str, *, timeout: float = 20.0) -> list[dict]:
         """The project's baseline records, newest first."""
         url = self.base_url.rstrip("/") + BENCH_RESULTS_PATH
@@ -1612,6 +1655,55 @@ class Graphban:
                 "returned is not used")
         return key
 
+    def mint_spec_review_key(self, *, seat: str, slug: str, wave: str,
+                             project_id: str = "", timeout: float = 20.0) -> str:
+        """Mint the key one spec reviewer holds (GRPH-3467): bound to the review-only seat
+        `seat` (its id) and to the one system spec `slug`. Asked on the credential whose
+        agent minted the seat — the watcher's. Returns the key; it goes to the child's
+        environment and MCP config only. Raises ObservationRefused when the server refused,
+        and ArbiterKeyUnsupported when the reply is not bound to this seat and spec."""
+        project = project_id or self.project_id
+        if not (seat and slug and project):
+            raise ObservationRefused(
+                f"{FLEET_KEYS_PATH}: a spec-review key needs its seat, its spec and the "
+                "project; nothing was asked")
+        payload = {"project_id": project, "role": "worker", "wave": wave,
+                   "label": f"spec review of {slug}", "spec_review_seat": seat,
+                   "spec_slug": slug}
+        got = self._post(FLEET_KEYS_PATH, payload, timeout=timeout, strict=True)
+        key = str((got or {}).get("plaintext") or "")
+        bound = (isinstance(got, dict) and got.get("spec_review_seat") == seat
+                 and got.get("role") == "worker"
+                 and set(got.get("roles") or []) <= {"worker"})
+        if not key or not bound:
+            raise ArbiterKeyUnsupported(
+                f"{FLEET_KEYS_PATH}: the reply is not a key bound to seat {seat} and spec "
+                f"{slug} — this server does not mint spec-review keys (GRPH-3467); the key "
+                "it returned is not used")
+        return key
+
+    def get_spec_reviews_waiting(self, project_id: str = "", *, timeout: float = 20.0) -> dict:
+        """`{wanted: [{slug, spec_version}]}`: the specs waiting for a security review
+        (GRPH-3468). Raises ObservationRefused on any failure; `status` 404 or 405 is a box
+        without the route."""
+        project = project_id or self.project_id
+        path = SPEC_REVIEWS_WAITING_PATH
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path,
+                                       params={"project_id": project}, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict):
+            raise ObservationRefused(f"{path}: reply was not an object")
+        return parsed
+
     def mint_build_key(self, *, wave: str, project_id: str = "", label: str = "",
                        timeout: float = 20.0) -> str:
         """Mint the key one builder holds (GRPH-3503): a worker key that can build and
@@ -1782,15 +1874,47 @@ class Graphban:
         return parsed
 
     def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
-                           checked_at: str, project_id: str = "", timeout: float = 10.0) -> dict:
-        """Report whether the local GitHub login could read `target_repo` and when
-        (GRPH-3556, P170). The body names that target and carries no login. Raises
-        ObservationRefused when it did not land."""
+                           checked_at: str, can_open_pr: bool | None = None,
+                           branches: list[dict] | None = None,
+                           project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report what the local GitHub login read of `target_repo` and when
+        (GRPH-3556, GRPH-3717, P170). The body names the target, its readability, the
+        optional PR answer and branch counts, never the login or GitHub's reply text.
+        Raises ObservationRefused when it did not land."""
         project = project_id or self.project_id
         path = CONTRIBUTION_TARGET_REPORT_PATH.format(project=project)
-        got = self._post(path, {"repo": repo, "target_repo": target_repo,
-                                "readable": bool(readable), "checked_at": checked_at},
-                         timeout=timeout, strict=True)
+        payload = {"repo": repo, "target_repo": target_repo,
+                   "readable": bool(readable), "checked_at": checked_at}
+        if can_open_pr is not None:
+            payload["can_open_pr"] = bool(can_open_pr)
+        if branches is not None:
+            payload["branches"] = branches
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
+    def post_look_report(self, *, repo: str, target_repo: str, target_branch: str,
+                         looked_at: str, failed: bool, behind: int | None = None,
+                         conflict: bool | None = None,
+                         conflict_count: int | None = None,
+                         target_commit: str = "", reason: str = "",
+                         project_id: str = "", timeout: float = 10.0) -> dict:
+        """Report the watcher's last look at `target_repo`'s branch (GRPH-3720, P170).
+
+        Carries only the fixed fields the server stores: when it looked, whether it failed,
+        commits behind, whether a trial merge conflicts and how many files, the target
+        commit and a short fixed failure phrase. Git output, file contents and the login
+        never leave this machine. Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_LOOK_REPORT_PATH.format(project=project)
+        payload = {
+            "repo": repo, "target_repo": target_repo, "target_branch": target_branch,
+            "looked_at": looked_at, "failed": bool(failed), "behind": behind,
+            "conflict": conflict, "conflict_count": conflict_count,
+            "target_commit": target_commit, "reason": reason,
+        }
+        got = self._post(path, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{path}: empty reply")
         return got
@@ -1811,8 +1935,10 @@ class Graphban:
         if (path not in ALLOWED_PATHS and not _is_bench_request_act(path)
                 and not _is_review_seat_key_mint(path, payload)
                 and not _is_arbiter_key_mint(path, payload)
+                and not _is_spec_review_key_mint(path, payload)
                 and not _is_build_key_mint(path, payload) and not _is_arbiter_try(path)
                 and not _is_contribution_target_report(path)
+                and not _is_contribution_look_report(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

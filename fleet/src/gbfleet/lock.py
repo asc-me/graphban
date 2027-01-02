@@ -56,10 +56,10 @@ from .hostos import (
     AlreadyLocked,
     end_pid,
     lock_exclusive,
+    lookup_process_command,
     pid_has_path_open,
     pid_is_alive,
     pid_is_zombie,
-    process_command,
     read_at,
     restrict_to_owner,
     write_at,
@@ -345,12 +345,18 @@ def _try_reclaim_idle(holder: Holder, path: Path, *, idle_after: float) -> tuple
             "It has been idle past the takeover threshold, but that pid does not "
             "have the lock file open, so it was left running."
         )
-    command = process_command(holder.pid)
+    lookup = lookup_process_command(holder.pid)
+    command = lookup.command
     if not command or "gbfleet" not in command:
-        return False, (
+        note = (
             "It has been idle past the takeover threshold, but its command line "
             "could not be confirmed as gbfleet, so it was left running."
         )
+        if command is None and lookup.failures:
+            note = (
+                f"{note} The lookup failed because: {lookup.failure_summary()}."
+            )
+        return False, note
     # `opened is None` is "could not ask" (Windows). The command line already
     # matched. Stopping there is the only reclaim that platform can do; the
     # sentence in `end_pid` is why it is still only that one pid.

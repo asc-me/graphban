@@ -1043,14 +1043,15 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "bench",
         "description": (
-            "PLANNER ONLY. open_run: scratch project + seats. post_result: no telemetry. "
-            "*_tasks need expected_version."
+            "PLANNER ONLY. open_run: scratch project + seats. "
+            "*_tasks need expected_version. *_study: unscored; get_study takes body.id."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["open_run", "post_result", "get_suite",
-                                                      "adopt_tasks", "remove_tasks"]},
+                                                      "adopt_tasks", "remove_tasks", "add_study",
+                                                      "get_study", "list_studies"]},
                 "body": {"type": "object"},
             },
             "required": ["action", "body"],
@@ -1059,9 +1060,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "retire_wave",
         "description": (
-            "PLANNER ONLY. Revoke the seats YOU minted and release what agents on them hold. Does "
-            "NOT stop any process — `agents_still_running` names the ones still building against "
-            "dead seats."
+            "PLANNER ONLY. Revoke the seats YOU minted; their holds release. Does "
+            "NOT stop processes; `agents_still_running` names them."
         ),
         "inputSchema": {
             "type": "object",
@@ -1175,6 +1175,28 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["wait"],
         },
+    },
+    {
+        "name": "record_spec_review",
+        "description": (
+            "Record this key's security review of its one system spec. Needs `commit`, "
+            "`sound` and `not_checked`; findings optional."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "slug": {"type": "string"},
+                "commit": {"type": "string"},
+                "sound": {"type": "array", "items": {"type": "string"}},
+                "not_checked": {"type": "array", "items": {"type": "string"}},
+                "findings": {"type": "array", "items": {"type": "object"}},
+                "not_true": {"type": "array", "items": {"type": "object"}},
+                "decisions": {"type": "array", "items": {"type": "string"}},
+                "agent_id": {"type": "string"},
+            },
+            "required": ["slug", "commit", "sound", "not_checked"],
+        },
+        "outputSchema": {"type": "object"},
     },
     {
         "name": "recommend_ruling",
@@ -1890,6 +1912,7 @@ _PROJECT_SCOPED = {
 _TAKES_PROJECT = _PROJECT_SCOPED | {
     "claim_cluster", "claim_review", "fleet_status", "get_context",
     "mint_enrolment", "register_agent", "retire_wave", "sign_off", "bench",
+    "record_spec_review",
 }
 # Creates accept an idempotency key so a retried call returns the original resource.
 _IDEMPOTENT_CREATES = {"create_item", "add_memory", "link_items"}
@@ -2877,6 +2900,11 @@ _ARBITER_RECOMMEND_EXTRA = {
 }
 
 
+def _spec_review_tools() -> list[dict]:
+    """A spec-review key's manifest: exactly `authz.SPEC_REVIEW_KEY_TOOLS` (GRPH-3467)."""
+    return [t for t in TOOLS if t["name"] in authz.SPEC_REVIEW_KEY_TOOLS]
+
+
 def _arbiter_tools() -> list[dict]:
     """An arbiter key's manifest: exactly `authz.ARBITER_KEY_TOOLS`, whatever its tiers or the
     deployment's default tiers. The call gate (`require_arbiter_key_call`) is unchanged."""
@@ -2920,6 +2948,8 @@ def _visible_tools(key: ApiKey, role: str | None = None) -> list[dict]:
 
     if getattr(key, "arbiter_seat_id", None):
         return _arbiter_tools()
+    if getattr(key, "spec_review_seat_id", None):
+        return _spec_review_tools()
     tools = TOOLS if "write" in (key.scopes or []) else [
         t for t in TOOLS if t["name"] in _READ_ONLY]
     if "gate" in (key.scopes or []):
@@ -3723,6 +3753,7 @@ _TARGET_ROW_ARG: dict[str, tuple[str, str]] = {
     "related_work": ("id", "item"),
     "answer_wait": ("wait", "item"),
     "recommend_ruling": ("wait", "item"),
+    "record_spec_review": ("id", "review"),
     "mint_enrolment": ("item", "item"),
     "link_items": ("a", "item"),
     "unlink_items": ("a", "item"),
@@ -3851,6 +3882,10 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     # item (GRPH-3087). First, so every other tool is refused by name before anything else.
     if key.review_seat_id:
         authz.require_review_seat_key_call(db, key, name, args,
+                                           _agent_for_call(db, key, args, session_id))
+    # A key bound to one spec-review seat and one spec (GRPH-3467) is an allowlist too.
+    if key.spec_review_seat_id:
+        authz.require_spec_review_key_call(db, key, name, args,
                                            _agent_for_call(db, key, args, session_id))
     # A key limited to one question (GRPH-3109) is an allowlist: register, read its
     # question's project, recommend on its own question. Every other tool is refused by name.
@@ -4267,6 +4302,12 @@ def tool_get_context(call: ToolCall) -> Any:
         # with repo null; an unreported or unreadable target carries `target_state`.
         "contribution": contributions_svc.for_agent(db, pid, project_repo),
         "contributions": stored,
+        # GRPH-3562, P170. The command a project with no CI declared (Project.no_ci,
+        # GRPH-3052), so the target-moved watcher can run it for a clean update. None
+        # when the project has CI or no command is stored. Reply-only, like
+        # `release_channel`: declaring it on the output schema puts the manifest over
+        # its ceiling, and every key would pay for a field only that watcher reads.
+        "test_command": rule_toggles_svc.no_ci_command(db, pid) if pid else None,
         # GRPH-1681. Null = the line has not been created, NOT "no bugs".
         "maintenance_line": lines_svc.context_field(db, pid),
         # GRPH-P104 S3. Unread PRD-link requests and thread messages for this project's
@@ -6056,10 +6097,17 @@ def tool_bench(call: ToolCall) -> Any:
             return bench_svc.adopt_tasks(db, project_id=pid, body=args.get("body") or {})
         if args.get("action") == "remove_tasks":
             return bench_svc.remove_tasks(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "add_study":
+            return bench_svc.add_study(db, project_id=pid, body=args.get("body") or {})
+        if args.get("action") == "get_study":
+            return bench_svc.get_study(db, pid, str((args.get("body") or {}).get("id") or ""))
+        if args.get("action") == "list_studies":
+            return {"studies": bench_svc.list_studies(db, pid)}
     except bench_svc.AttemptRefused as e:
         raise errors.Validation(str(e))
     raise errors.Validation(
-        "action must be open_run, post_result, get_suite, adopt_tasks or remove_tasks")
+        "action must be open_run, post_result, get_suite, adopt_tasks, remove_tasks, "
+        "add_study, get_study or list_studies")
 
 
 def tool_retire_wave(call: ToolCall) -> Any:
@@ -6231,6 +6279,33 @@ def tool_answer_wait(call: ToolCall) -> Any:
         raise errors.Refused(409, str(e), rule_id="decision.filer_cannot_answer") from e
     except ValueError as e:
         raise errors.Validation(str(e)) from e
+
+
+def tool_record_spec_review(call: ToolCall) -> Any:
+    """GRPH-3467. Record a review as the agent on this key's seat. The reviewer's tier,
+    model and independence come from the seat's agent, never from the arguments."""
+    from app.services import spec_reviews as reviews_svc
+
+    db, args, key = call.db, call.args, call.key
+    if not getattr(key, "spec_review_seat_id", None):
+        raise errors.Refused(
+            403, "record_spec_review is only for a spec-review seat",
+            rule_id="spec_review.seat_only",
+            hint="mint a key with spec_review_seat and spec_slug")
+    agent = db.get(Agent, args["agent_id"]) if args.get("agent_id") else None
+    if agent is None:
+        raise errors.Validation("record_spec_review needs the agent_id register_agent returned",
+                                hint="register_agent with this key's seat first")
+    if agent.api_key_id != key.id:
+        raise errors.Refused(
+            403, "record_spec_review records the agent registered on this key",
+            rule_id="spec_review.seat_only",
+            hint="pass the agent_id register_agent returned")
+    return reviews_svc.record_review(
+        db, project_id=call.pid, slug=str(args.get("slug") or ""),
+        commit=str(args.get("commit") or ""), sound=args.get("sound"),
+        not_checked=args.get("not_checked"), findings=args.get("findings"),
+        not_true=args.get("not_true"), decisions=args.get("decisions"), agent=agent)
 
 
 def tool_recommend_ruling(call: ToolCall) -> Any:
@@ -7111,6 +7186,7 @@ TOOL_HANDLERS: dict[str, Callable[[ToolCall], Any]] = {
     "file_suggested_item": tool_file_suggested_item,
     "answer_wait": tool_answer_wait,
     "recommend_ruling": tool_recommend_ruling,
+    "record_spec_review": tool_record_spec_review,
     "extract_lessons": tool_extract_lessons,
     "generate_digest": tool_generate_digest,
     "prd_coverage": tool_prd_coverage,

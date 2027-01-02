@@ -67,16 +67,23 @@ def task(repo, tid="t1", band="S"):
 class FakeServer:
     def __init__(self, tasks, fail_open=False):
         self.tasks, self.fail_open, self.posted, self.opened = tasks, fail_open, None, None
+        self.opens = []
 
     def open_bench_run(self, body):
         self.opened = body
+        self.opens.append(body)
         if self.fail_open:
             raise ObservationRefused("/api/bench/runs: HTTP 500")
         # The server's seat rows (GRPH-1878): a review task comes back on a review seat.
+        n = len(self.opens)
         kinds = {t["id"]: t.get("kind", "build") for t in body.get("tasks", [])}
-        return {"id": "bnr_1", "project_id": "scratch", "api_key": "scratch-key",
-                "seats": [{"task_id": t, "enrolment_code": f"C-{t}", "item_id": f"I-{t}",
-                           "kind": kinds.get(t, "build")} for t in self.tasks]}
+        ids = [t["id"] for t in body.get("tasks", [])] or list(self.tasks)
+        return {"id": "bnr_1" if n == 1 else f"bnr_{n}",
+                "project_id": "scratch" if n == 1 else f"scratch-{n}",
+                "api_key": "scratch-key" if n == 1 else f"scratch-key-{n}",
+                "seats": [{"task_id": t, "enrolment_code": f"C-{t}" if n == 1 else f"C{n}-{t}",
+                           "item_id": f"I-{t}" if n == 1 else f"I{n}-{t}",
+                           "kind": kinds.get(t, "build")} for t in ids]}
 
     def post_bench_result(self, body):
         self.posted = body
@@ -142,6 +149,76 @@ def test_e2e_two_tasks_outcomes_match_the_fake_adapter(repo, tmp_path):
     assert got == {"good": "check_green", "idle": "no_branch"}
     assert server.posted["run_id"] == "bnr_1"
     assert seen["good"]["code"] == "C-good"
+
+
+def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):
+    server = FakeServer(["good", "idle"])
+    tasks = [task(repo, "good"), task(repo, "idle")]
+    plan = R.build_plan(tasks, adapter="fake:m", model="m", suite_id="s", suite_version="1")
+    made = []
+    scratches = []
+
+    def cut(t):
+        wt = tmp_path / f"wt-{len(made)}"
+        git(repo, "worktree", "add", "-q", "-b", f"b-{len(made)}", str(wt), t.base_sha)
+        made.append(wt)
+        return SimpleNamespace(path=wt, branch=f"b-{len(made) - 1}", repo=repo, base=t.base_sha)
+
+    def start(tree, code, t, scratch):
+        if t.id == "good":
+            solve(tree, t)
+        return SimpleNamespace(running=False)
+
+    def reap(tree):
+        subprocess.run(["git", "-C", str(tree.path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(tree.path), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty-message", "-m", "salvage"], check=False)
+        git(repo, "worktree", "remove", "--force", str(tree.path))
+
+    def open_scratch(run):
+        scratches.append((run["project_id"], run["api_key"]))
+        return run
+
+    R.run_plan(plan, repo=repo, client=server, open_scratch=open_scratch, start=start, cut=cut,
+               limits=SimpleNamespace(child_wall_clock=60.0), reap=reap, repeats=3)
+    assert len(server.opens) == 3
+    assert all([t["id"] for t in body["tasks"]] == ["good", "idle"] for body in server.opens)
+    assert scratches == [("scratch", "scratch-key"), ("scratch-2", "scratch-key-2"),
+                         ("scratch-3", "scratch-key-3")]
+    assert server.posted["run_id"] == "bnr_1"
+    assert server.posted["run_ids"] == ["bnr_1", "bnr_2", "bnr_3"]
+    got = [(o["task_id"], o["run"], o["outcome"]) for o in server.posted["outcomes"]]
+    assert got == [(t, r, "check_green" if t == "good" else "no_branch")
+                   for r in (1, 2, 3) for t in ("good", "idle")]
+
+
+def test_repeats_put_each_repeat_in_a_different_scratch_project(repo, tmp_path):
+    """A later repeat must not share the first run's scratch project or key."""
+    server = FakeServer(["t1"])
+    seen = []
+
+    def start(tree, code, t, scratch):
+        seen.append((scratch["project_id"], scratch["api_key"], code))
+        solve(tree, t)
+        return SimpleNamespace(running=False)
+
+    plan = R.build_plan([task(repo)], adapter="fake:m", model="m", suite_id="s", suite_version="1")
+    made = []
+
+    def cut(t):
+        wt = tmp_path / f"wt-{len(made)}"
+        git(repo, "worktree", "add", "-q", "-b", f"b-{len(made)}", str(wt), t.base_sha)
+        made.append(wt)
+        return SimpleNamespace(path=wt, branch=f"b-{len(made) - 1}", repo=repo, base=t.base_sha)
+
+    def reap(tree):
+        git(repo, "worktree", "remove", "--force", str(tree.path))
+
+    R.run_plan(plan, repo=repo, client=server, open_scratch=lambda run: run, start=start, cut=cut,
+               limits=SimpleNamespace(child_wall_clock=60.0), reap=reap, repeats=3)
+    assert [p for p, _, _ in seen] == ["scratch", "scratch-2", "scratch-3"]
+    assert [k for _, k, _ in seen] == ["scratch-key", "scratch-key-2", "scratch-key-3"]
+    assert len({k for _, k, _ in seen}) == 3
 
 
 def test_a_wrong_solution_is_check_red(repo, tmp_path):
@@ -252,7 +329,8 @@ def patch_cli(monkeypatch, rows, spawned):
 
 
 def run_cli(*extra):
-    return cli.main(["bench", "run", "--server", "http://x", "--project", "p", *extra])
+    repeats = () if "--repeats" in extra else ("--repeats", "1")
+    return cli.main(["bench", "run", "--server", "http://x", "--project", "p", *repeats, *extra])
 
 
 def test_dry_run_lists_everything_and_spawns_nothing(repo, monkeypatch, capsys):
@@ -262,6 +340,37 @@ def test_dry_run_lists_everything_and_spawns_nothing(repo, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "t1" in out and "claude:haiku" in out and "model haiku" in out
     assert "estimated spend ~60000 tokens" in out
+    assert spawned == []
+
+
+def test_describe_multiplies_estimated_spend_by_repeats(repo):
+    plan = R.build_plan([task(repo, "t1")], adapter="fake:m", model="m",
+                        suite_id="s", suite_version="1")
+    plan.repeats = 3
+    text = "\n".join(plan.describe())
+    assert "estimated spend ~180000 tokens over 1 task(s) x 3 repeats" in text
+
+
+def test_with_no_repeats_flag_a_full_run_uses_3_and_a_quick_run_uses_1(repo, monkeypatch, capsys):
+    """`run_cli` injects `--repeats 1`, so this calls `cli.main` with no flag.
+    Sabotage: change `(1 if plan.quick else 3)` and this fails."""
+    spawned: list = []
+    patch_cli(monkeypatch, [row(repo)], spawned)
+    assert cli.main(["bench", "run", "--server", "http://x", "--project", "p",
+                     "--suite", "repo", "--adapter", "claude:haiku", "--dry-run"]) == 0
+    full = capsys.readouterr().out
+    assert "each task runs 3 times" in full
+    assert "estimated spend ~180000 tokens over 1 task(s) x 3 repeats" in full
+
+    assert cli.main(["bench", "run", "--server", "http://x", "--project", "p",
+                     "--suite", "template", "--quick", "--adapter", "claude:haiku",
+                     "--dry-run"]) == 0
+    quick = capsys.readouterr().out
+    assert "each task runs" not in quick
+    quick_tasks = [t for t in R.template_suite().tasks if t.quick]
+    spend = sum(R.estimate_tokens(t) for t in quick_tasks)
+    assert f"estimated spend ~{spend} tokens over {len(quick_tasks)} task(s)" in quick
+    assert "x 3 repeats" not in quick
     assert spawned == []
 
 
@@ -371,9 +480,9 @@ def test_template_tasks_cut_and_check_in_the_fixture_repo_not_the_users(repo, tm
     from gbfleet.bench.template import fixture
 
     full = R.template_suite()
-    slug = next(t for t in full.tasks if t.id == "build-slugify")
+    slug = next(t for t in full.tasks if t.id == "build-fix-truncate")
     monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, (slug,)))
-    source = KeyedServer(["build-slugify", "t1"])
+    source = KeyedServer(["build-fix-truncate", "t1"])
     source.get_suite = lambda project_id: {"version": 1, "tasks": [row(repo)]}
     cuts: dict = {}
     checks: dict = {}
@@ -387,10 +496,11 @@ def test_template_tasks_cut_and_check_in_the_fixture_repo_not_the_users(repo, tm
         return SimpleNamespace(path=wt, branch=f"bench-{name}", repo=repo_, base=base)
 
     def start_one(tree, seat, factory, client, *a, **k):
-        if (tree.path / "pkg/m1.py").exists():
-            _n, _s, _d, impl, test = fixture.BUILD[1]
-            (tree.path / "pkg/m1.py").write_text(impl)
-            (tree.path / "tests/test_m1.py").write_text(fixture._test_file("m1", "slugify", test))
+        if (tree.path / "app/text.py").exists():
+            files, test = fixture.BUILD_REFS["a1-truncate-ref"]
+            for rel, src in files.items():
+                (tree.path / rel).write_text(src)
+            (tree.path / fixture.TEST_PATH["a1-truncate-ref"]).write_text(test)
         else:
             solve(tree, None)
         git(tree.path, "add", "-A")
@@ -418,10 +528,10 @@ def test_template_tasks_cut_and_check_in_the_fixture_repo_not_the_users(repo, tm
                    "--workspace", str(ws)) == 0
     fx = R.template_fixture(ws)
     assert fx.parent == ws and fx != repo
-    assert {k.split("-", 1)[1]: v for k, v in cuts.items()} == {"build-slugify": fx, "t1": repo}
-    assert {k.replace(k.split("-")[1] + "-", "", 1): v for k, v in checks.items()} == {"bench-build-slugify": fx, "bench-t1": repo}
+    assert {k.split("-", 1)[1]: v for k, v in cuts.items()} == {"build-fix-truncate": fx, "t1": repo}
+    assert {k.replace(k.split("-")[1] + "-", "", 1): v for k, v in checks.items()} == {"bench-build-fix-truncate": fx, "bench-t1": repo}
     outcomes = {o["task_id"]: o["outcome"] for o in source.posted["outcomes"]}
-    assert outcomes["build-slugify"] == "check_green"
+    assert outcomes["build-fix-truncate"] == "check_green"
     assert hosts and set(hosts) == {sup.saved_host_id()}
 
 
@@ -430,10 +540,10 @@ def test_template_only_run_needs_no_user_repo(tmp_path, monkeypatch):
     from gbfleet import supervisor as sup
 
     full = R.template_suite()
-    slug = next(t for t in full.tasks if t.id == "build-slugify")
+    slug = next(t for t in full.tasks if t.id == "build-fix-truncate")
     from gbfleet.bench import suite as suite_mod
     monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, (slug,)))
-    source = KeyedServer(["build-slugify"])
+    source = KeyedServer(["build-fix-truncate"])
     cuts: list = []
 
     def tree_for(repo_, *a, **k):
@@ -461,9 +571,9 @@ def test_bench_run_posts_the_binary_version_the_adapter_resolved(tmp_path, monke
     from gbfleet.bench import suite as suite_mod
 
     full = R.template_suite()
-    slug = next(t for t in full.tasks if t.id == "build-slugify")
+    slug = next(t for t in full.tasks if t.id == "build-fix-truncate")
     monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, (slug,)))
-    source = KeyedServer(["build-slugify"])
+    source = KeyedServer(["build-fix-truncate"])
 
     def tree_for(*a, **k):
         raise RuntimeError("stop here")
@@ -857,9 +967,9 @@ def test_relative_workspace_is_resolved_against_the_callers_cwd(tmp_path, monkey
     from gbfleet.bench import suite as suite_mod
 
     full = R.template_suite()
-    slug = next(t for t in full.tasks if t.id == "build-slugify")
+    slug = next(t for t in full.tasks if t.id == "build-fix-truncate")
     monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, (slug,)))
-    source = KeyedServer(["build-slugify"])
+    source = KeyedServer(["build-fix-truncate"])
     seen: dict = {}
 
     def factory(seat, tree, instruction, debug_file):
@@ -884,7 +994,7 @@ def test_relative_workspace_is_resolved_against_the_callers_cwd(tmp_path, monkey
     assert seen, "the launch factory was never reached"
     assert seen["tree"].is_absolute() and seen["tree_exists"]
     assert seen["tree"].parent == absolute
-    assert seen["tree"].name.startswith("bench-") and seen["tree"].name.endswith("-build-slugify")
+    assert seen["tree"].name.startswith("bench-") and seen["tree"].name.endswith("-build-fix-truncate")
     assert seen["instruction"] == seen["tree"] / ".gbfleet-instruction"
     assert seen["instruction_exists"]
     # Nothing was cut inside the fixture repo.
@@ -949,12 +1059,12 @@ def test_a_plan_with_planned_posts_it_and_a_whole_run_does_not(repo):
     R.run_plan(plan, repo=repo, client=whole, open_scratch=lambda run: None, start=None,
                cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
     assert "planned" not in whole.posted
-    plan.planned = 31
+    plan.planned = 40
     plan.tasks = plan.tasks[:1]
     one = FakeServer(["t1"], fail_open=True)
     R.run_plan(plan, repo=repo, client=one, open_scratch=lambda run: None, start=None,
                cut=None, limits=SimpleNamespace(child_wall_clock=60.0))
-    assert one.posted["planned"] == 31
+    assert one.posted["planned"] == 40
     assert [o["task_id"] for o in one.posted["outcomes"]] == ["t1"]
 
 
@@ -965,9 +1075,9 @@ def test_bench_run_task_posts_the_suites_task_count_as_planned(tmp_path, monkeyp
     from gbfleet.bench import suite as suite_mod
 
     full = R.template_suite()
-    two = tuple(t for t in full.tasks if t.id in ("build-slugify", "build-clamp"))
+    two = tuple(t for t in full.tasks if t.id in ("build-fix-truncate", "build-fix-squeeze"))
     monkeypatch.setattr(R, "template_suite", lambda: suite_mod.Suite(full.id, full.version, two))
-    source = KeyedServer(["build-clamp"])
+    source = KeyedServer(["build-fix-squeeze"])
 
     def tree_for(*a, **k):
         raise RuntimeError("stop here")
@@ -983,10 +1093,10 @@ def test_bench_run_task_posts_the_suites_task_count_as_planned(tmp_path, monkeyp
     monkeypatch.setattr(sup, "_tree_for", tree_for)
     plain = tmp_path / "not-a-repo"
     plain.mkdir()
-    assert run_cli("--suite", "template", "--task", "build-clamp", "--adapter", "claude:sonnet",
+    assert run_cli("--suite", "template", "--task", "build-fix-squeeze", "--adapter", "claude:sonnet",
                    "--repo", str(plain), "--workspace", str(tmp_path / "ws")) == 1
     assert source.posted["planned"] == 2
-    assert [o["task_id"] for o in source.posted["outcomes"]] == ["build-clamp"]
+    assert [o["task_id"] for o in source.posted["outcomes"]] == ["build-fix-squeeze"]
 
 
 # --- a quick request's per-task run plans and posts the quick sample (GRPH-2251) -----------
@@ -1013,7 +1123,7 @@ def _cli_against(source, tmp_path, monkeypatch):
 
 def test_bench_run_quick_task_posts_the_quick_samples_size_and_quick(tmp_path, monkeypatch):
     """Without --quick the per-task post counts the full suite as planned and never says
-    quick: the grid showed "3 of 31 tasks" partial for ever (GRPH-2251 bounce)."""
+    quick: the grid showed "3 of 40 tasks" partial for ever (GRPH-2251 bounce)."""
     quick_ids = [t.id for t in R.template_suite().tasks if t.quick]
     assert 1 <= len(quick_ids) <= 7
     source = KeyedServer([quick_ids[0]])

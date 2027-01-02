@@ -185,11 +185,83 @@ def test_a_relative_repo_is_refused(git_repo: Path):
         service.make_plan(["--repo", "."], kind="systemd", binary=BINARY)
 
 
+def test_the_settings_page_watcher_command_dry_runs(git_repo: Path, tmp_path: Path,
+                                                     monkeypatch, capsys):
+    """The settings page shows this, run from the checkout:
+
+        gban fleet service install --name target-moved-<id> -- --repo . \\
+            --server <origin> --project <id> --on target-moved
+
+    `gban` resolves `--repo .` before forwarding. As written, with `.` still in the
+    argv, the plan refuses. With the absolute checkout `gban` forwards, `--dry-run`
+    renders the unit and exits 0. Parsing the command is not this check.
+
+    `host()` is stubbed. On a Linux runner `systemctl --user` fails before the
+    absolute-path check, and that refusal is a different one.
+
+    Sabotage: forward `.` unchanged and the command exits 2 with `absolute path`.
+    """
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setattr(service, "_this_gbfleet", lambda: BINARY)
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    monkeypatch.setattr(service, "unit_path_for",
+                        lambda name, kind: tmp_path / f"{name}.{kind}")
+    displayed = [
+        "--repo", ".", "--server", "http://localhost:8080",
+        "--project", "core", "--on", "target-moved",
+    ]
+    refused = main(["service", "install", "--dry-run", "--name", "target-moved-core", "--",
+                    *displayed])
+    err = capsys.readouterr().err
+    assert refused == 2
+    assert "absolute" in err
+    assert "." in err
+
+    checkout = str(Path(".").resolve())
+    forwarded = ["--repo", checkout, *displayed[2:]]
+    code = main(["service", "install", "--dry-run", "--name", "target-moved-core", "--",
+                 *forwarded])
+    out = capsys.readouterr()
+    assert code == 0, out.err
+    assert "would write" in out.out
+    assert checkout in out.out
+    assert "--on" in out.out and "target-moved" in out.out
+    assert "--repo ." not in out.out
+
+
 def test_a_repo_that_is_not_a_git_repository_is_refused(tmp_path: Path):
     plain = tmp_path / "plain"
     plain.mkdir()
     with pytest.raises(Refused, match="git repository"):
         service.make_plan(["--repo", str(plain)], kind="systemd", binary=BINARY)
+
+
+def test_the_watcher_command_for_a_second_project_dry_runs(git_repo: Path, tmp_path: Path,
+                                                            monkeypatch, capsys):
+    """With `target-moved-core` installed, the settings page's command for another project
+    (`target-moved-<id>`) is not refused as already installed; the same project's name is.
+
+    Sabotage: give both projects the name `target-moved` and the second exits 2.
+    """
+    monkeypatch.chdir(git_repo)
+    monkeypatch.setattr(service, "_this_gbfleet", lambda: BINARY)
+    monkeypatch.setattr(service, "host", lambda: service.Host("systemd"))
+    monkeypatch.setattr(service, "unit_path_for",
+                        lambda name, kind: tmp_path / f"{name}.{kind}")
+    checkout = str(Path(".").resolve())
+    (tmp_path / "target-moved-core.systemd").write_text(
+        f"ExecStart={BINARY} until --repo {checkout} --server http://localhost:8080 "
+        "--project core --on target-moved\n")
+
+    def run(project: str, name: str) -> int:
+        return main(["service", "install", "--dry-run", "--name", name, "--",
+                     "--repo", checkout, "--server", "http://localhost:8080",
+                     "--project", project, "--on", "target-moved"])
+
+    assert run("other-2", "target-moved-other-2") == 0, capsys.readouterr().err
+    capsys.readouterr()
+    assert run("other-2", "target-moved-core") == 2
+    assert "already installed" in capsys.readouterr().err
 
 
 def test_a_repo_that_does_not_exist_is_refused(tmp_path: Path):

@@ -148,6 +148,8 @@ def create_prd(
                          body=content)  # GRPH-3007; never refuses the PRD
     db.commit()
     db.refresh(prd)
+    from app.services import negotiations
+    negotiations.recheck_project(db, project_id)
     return prd
 
 
@@ -372,6 +374,9 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     db.refresh(prd)
     # A plain attribute, not a column: the reply to this save reads it (REST and MCP).
     prd.broken_citations = broken
+    if "title" in fields or "body" in fields or section is not None:
+        from app.services import negotiations
+        negotiations.recheck_project(db, prd.project_id)
     return prd
 
 
@@ -13204,47 +13209,175 @@ def route_level_by_inline(
 
 
 def _split_file_deps(touchpoints: list[list[str]],
-                     creators: dict[str, int] | None = None) -> list[tuple[int, int]]:
-    """`(later, earlier)` index pairs for consecutive pieces of a split that share a
-    touchpoint (GRPH-2730). Two pieces editing one file cannot be built at the same
-    time — the drain did exactly that on GRPH-P2's "Diagram blocks" and the later piece
-    came back for rework. The later piece depends on the piece before it, in piece
-    order; pieces that share nothing keep only the semantic split link."""
+                     creators: dict[str, int] | None = None,
+                     positions: list[int | None] | None = None,
+                     stated: list[tuple[int, int]] | None = None) -> list[tuple[int, int]]:
+    """`(later, earlier)` index pairs for split pieces that share a touchpoint (GRPH-2730).
+
+    Two pieces editing one file cannot be built at the same time — the drain did exactly
+    that on GRPH-P2's "Diagram blocks" and the later piece came back for rework. The
+    later piece depends on the piece before it in the section's own text order;
+    ``positions`` gives that order when it differs from the list order (the remainder is
+    built last, though its text can be the earlier part of the section, GRPH-3737).
+    Pairs in ``stated`` are dependencies the text or the caller states. They choose the
+    direction between two pieces that share a file, and that direction wins over the
+    text order. A stated pair whose pieces share no file is not a link: pieces that
+    share nothing keep only the semantic split link."""
     # GRPH-2893. A bare directory is where a file will go, not a file both edit
     # (as propose_shared_file_links reads it, GRPH-2811).
     def files(paths: list[str]) -> set[str]:
         return {p.split("::", 1)[0] for p in paths
                 if p and not p.split("::", 1)[0].endswith("/")}
     sets = [files(t) for t in touchpoints]
-    # GRPH-3057. A piece carrying a file another piece of the split creates builds after
-    # that piece, wherever it sits. Those pairs come first, so a consecutive pair that
-    # would run the other way (the creator after a piece that needs its file) is dropped.
-    candidates: list[tuple[int, int]] = []
-    for file, c in sorted((creators or {}).items(), key=lambda kv: (kv[1], kv[0])):
-        if c >= len(sets):
-            continue
-        candidates += [(j, c) for j in range(len(sets)) if j != c and file in sets[j]]
-    candidates += [(i, i - 1) for i in range(1, len(sets)) if sets[i] & sets[i - 1]]
+    n = len(sets)
+    # Where each piece sits in the section text. Unplaced pieces keep the list order.
+    if positions is None or len(positions) != n:
+        order = list(range(n))
+    else:
+        fallback = (max((p for p in positions
+                         if isinstance(p, int) and p >= 0), default=-1) + 1)
+        order = sorted(range(n), key=lambda i: (
+            positions[i] if isinstance(positions[i], int) and positions[i] >= 0
+            else fallback + i, i))
     after: dict[int, set[int]] = {}
 
     def reaches(a: int, b: int) -> bool:
         seen, todo = set(), [a]
         while todo:
-            n = todo.pop()
-            if n == b:
+            node = todo.pop()
+            if node == b:
                 return True
-            if n not in seen:
-                seen.add(n)
-                todo.extend(after.get(n, ()))
+            if node not in seen:
+                seen.add(node)
+                todo.extend(after.get(node, ()))
         return False
 
     out: list[tuple[int, int]] = []
-    for later, earlier in candidates:
-        if (later, earlier) in out or reaches(earlier, later):
-            continue
+
+    def add(later: int, earlier: int) -> None:
+        if later == earlier or (later, earlier) in out or reaches(earlier, later):
+            return
         after.setdefault(later, set()).add(earlier)
         out.append((later, earlier))
+
+    # A stated pair only picks a direction. It does not order two pieces that
+    # share no file — that link used to be the semantic one alone (GRPH-3737).
+    for later, earlier in stated or ():
+        if (0 <= later < n and 0 <= earlier < n
+                and sets[later] & sets[earlier]):
+            add(later, earlier)
+    # GRPH-3057. A piece carrying a file another piece of the split creates builds after
+    # that piece, wherever it sits. Those pairs come first, so a consecutive pair that
+    # would run the other way (the creator after a piece that needs its file) is dropped.
+    for file, c in sorted((creators or {}).items(), key=lambda kv: (kv[1], kv[0])):
+        if c >= n:
+            continue
+        for j in range(n):
+            if j != c and file in sets[j]:
+                add(j, c)
+    candidates = [(order[i], order[i - 1]) for i in range(1, n)
+                  if sets[order[i]] & sets[order[i - 1]]]
+    for later, earlier in candidates:
+        add(later, earlier)
     return sorted(out)
+
+
+def _piece_stated_pairs(subs: list[dict],
+                        extra: list[tuple[str, str]] | None = None) -> list[tuple[int, int]]:
+    """`(later, earlier)` index pairs the text or the caller states between split items.
+
+    A piece's own text naming another piece's heading is the same dependency
+    `propose_section_links` reads between sections (GRPH-1690): a heading cited as a
+    heading, not a bare word in prose (GRPH-2767, GRPH-2894). The remainder's carried
+    text is read too. Caller pairs in `extra` name headings and are taken as stated.
+    `_split_file_deps` applies a pair only when the two pieces share a file.
+    """
+    if len(subs) < 2:
+        return []
+    names = [s.get("heading") or _REMAINDER_HEADING for s in subs]
+    by_name = {name: i for i, name in enumerate(names)}
+    positions = [s.get("_text_pos") if isinstance(s.get("_text_pos"), int) else 10**9 + i
+                 for i, s in enumerate(subs)]
+    order = sorted(range(len(subs)), key=lambda i: (positions[i], i))
+    bodies = {
+        names[i]: ((s.get("_stated_body") if s.get("remainder")
+                    else s.get("_gbody")) or "")
+        for i, s in enumerate(subs)
+    }
+    ordered_names = [names[i] for i in order]
+    edges, _skipped = propose_section_links(ordered_names, bodies, set(ordered_names))
+    out: list[tuple[int, int]] = []
+    for edge in edges:
+        later, earlier = by_name.get(edge["section"]), by_name.get(edge["depends_on"])
+        if later is not None and earlier is not None and later != earlier:
+            out.append((later, earlier))
+    for dep_name, tgt_name in extra or []:
+        i, j = by_name.get(dep_name), by_name.get(tgt_name)
+        if i is not None and j is not None and i != j and (i, j) not in out:
+            out.append((i, j))
+    return out
+
+
+def _piece_text_pos(body: str, gbody: str) -> int:
+    """Where a piece's own text starts in the section body, or -1 when not found."""
+    if not gbody:
+        return -1
+    at = (body or "").find(gbody)
+    if at < 0:
+        first = next((ln for ln in gbody.splitlines() if ln.strip()), "")
+        at = (body or "").find(first) if first else -1
+    return at
+
+
+def _split_piece_add_links(
+    add_links, universe: list[str], wanted: list[str],
+    offered_pieces: dict[str, list[str]],
+):
+    """Split caller `add_links` into section edges and split-piece edges (GRPH-3737).
+
+    Section links keep the existing `apply_link_overrides` path. An entry naming two
+    pieces of one split (their `"<section> — <heading>"` key, the remainder included, or
+    a heading one section offers) is a dependency on the split's own pieces and orders
+    them ahead of the text order. Returns `(section_links, piece_links)`.
+    """
+    entries = add_links if isinstance(add_links, list) else []
+    piece_keys: dict[str, tuple[str, str]] = {}
+    bare: dict[str, set[tuple[str, str]]] = {}
+    for section in wanted:
+        headings = offered_pieces.get(section) or []
+        if not headings:
+            continue
+        for heading in [*headings, _REMAINDER_HEADING]:
+            piece_keys[_section_key(f"{section} — {heading}")] = (section, heading)
+            bare.setdefault(_section_key(heading), set()).add((section, heading))
+
+    def piece_of(raw: str) -> tuple[str, str] | None:
+        key = _section_key(raw)
+        if key in piece_keys:
+            return piece_keys[key]
+        hits = bare.get(key) or set()
+        return next(iter(hits)) if len(hits) == 1 else None
+
+    section_links: list = []
+    piece_links: dict[str, list[tuple[str, str]]] = {}
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("type") not in (None, "", "dependency"):
+            section_links.append(entry)
+            continue
+        dep_repr = str(entry.get("section") or entry.get("a") or "").strip()
+        tgt_repr = str(entry.get("depends_on") or entry.get("b") or "").strip()
+        if not dep_repr or not tgt_repr:
+            section_links.append(entry)
+            continue
+        if _resolve_section(dep_repr, universe) and _resolve_section(tgt_repr, universe):
+            section_links.append(entry)
+            continue
+        dep, tgt = piece_of(dep_repr), piece_of(tgt_repr)
+        if dep and tgt and dep[0] == tgt[0] and dep[1] != tgt[1]:
+            piece_links.setdefault(dep[0], []).append((dep[1], tgt[1]))
+        else:
+            section_links.append(entry)
+    return section_links, piece_links
 
 
 def _opening_paragraph(text: str) -> str:
@@ -13320,7 +13453,8 @@ def _creators(subs: list[dict]) -> dict[str, int]:
     return out
 
 
-def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict]) -> list[str]:
+def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[dict],
+                piece_links: list[tuple[str, str]] | None = None) -> list[str]:
     """File accepted pieces blocked, link them, then move the ones with nothing else
     holding them to backlog. One commit, so a drain never sees a backlog row that
     has not been linked yet."""
@@ -13355,17 +13489,24 @@ def _file_split(db: Session, prd: Prd, section: str, fidelity: str, subs: list[d
     # GRPH-2730. Consecutive pieces that share a file are ordered, not just related:
     # a semantic link does not hold a piece out of the drain's ready set.
     creators = _creators(subs)
-    for later, earlier in _split_file_deps([s.get("touchpoints") or [] for s in subs],
-                                           creators):
+    stated = _piece_stated_pairs(subs, piece_links) if len(subs) >= 2 else []
+    for later, earlier in _split_file_deps(
+            [s.get("touchpoints") or [] for s in subs], creators,
+            positions=[s.get("_text_pos") for s in subs], stated=stated):
         later_name = subs[later].get("heading") or _REMAINDER_HEADING
         earlier_name = subs[earlier].get("heading") or _REMAINDER_HEADING
         made_here = [f for f, c in creators.items() if c == earlier
                      and f in _tp_files(subs[later].get("touchpoints") or [])]
+        shared = _tp_files(subs[later].get("touchpoints") or []) & _tp_files(
+            subs[earlier].get("touchpoints") or [])
         reason = (f"decompose_prd: {section} — piece {later_name} builds on "
                   f"{', '.join(made_here)}, which piece {earlier_name} creates"
                   if made_here else
                   f"decompose_prd: {section} — piece {later_name} shares files with "
-                  f"piece {earlier_name}, so it builds after it")
+                  f"piece {earlier_name}, so it builds after it"
+                  if shared else
+                  f"decompose_prd: {section} — piece {later_name} builds on "
+                  f"piece {earlier_name}")
         db.add(Link(
             project_id=prd.project_id, a=made[later][0].id, b=made[earlier][0].id,
             type="dependency", reason=reason, confidence=1.0,
@@ -15119,6 +15260,8 @@ def _strip_split_scratch(proposals: list[dict]) -> None:
         for sub in pr.get("sub_items") or []:
             sub.pop("_gbody", None)
             sub.pop("_own_clauses", None)
+            sub.pop("_text_pos", None)
+            sub.pop("_stated_body", None)
 
 
 def _is_web_touchpoint(path: str) -> bool:
@@ -15662,10 +15805,14 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
     # about what it makes.
     # GRPH-3189. Every key is matched to a proposed section or an offered piece, or named
     # in `touchpoints_ignored`; a bare piece heading one piece has is that piece's key.
+    offered_pieces = {
+        s: [h for h, _b in section_pieces(own_acceptance_split(filed_text[s][1])[1])[1]]
+        for s in wanted}
     overrides, touchpoints_ignored = resolve_touchpoint_keys(
         touchpoints if isinstance(touchpoints, dict) else None, wanted,
-        {s: [h for h, _b in section_pieces(own_acceptance_split(filed_text[s][1])[1])[1]]
-         for s in wanted}, list(by_name))
+        offered_pieces, list(by_name))
+    section_add_links, piece_add_links = _split_piece_add_links(
+        add_links, universe, wanted, offered_pieces)
     section_evidence: dict[str, list[dict]] = {
         s: propose_touchpoints(db, prd, s, bodies.get(s, "").strip()) for s in wanted}
     clock = _lap("touchpoints", clock)
@@ -15694,7 +15841,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         universe, link_texts, set(wanted), edges, clauseless)]
     # Overrides land before the cycle cut, so a link a caller adds cannot sneak a cycle
     # past the check.
-    edges, ignored = apply_link_overrides(edges, drop_links, add_links, universe, proposed)
+    edges, ignored = apply_link_overrides(
+        edges, drop_links, section_add_links, universe, proposed)
     edges, link_cycles = break_link_cycles(edges, universe)
     links_skipped = [*links_skipped, *ignored]
     # GRPH-1995. The items already covering each section an edge points at but this call
@@ -16134,6 +16282,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     # Piece text the remainder is built from. Stripped before the reply.
                     "_gbody": gbody,
                     "_own_clauses": sub_clauses,
+                    # Where this piece's own text sits in the section (GRPH-3737).
+                    "_text_pos": _piece_text_pos(split_body, gbody),
                 })
             if unplaced:
                 # GRPH-1946. The clauses no piece's text exercises, offered as the piece
@@ -16147,6 +16297,7 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                         "heading": d["heading"], "_gbody": d["gbody"],
                         "_own_clauses": [], "touchpoints": rem_tps,
                         "touchpoint_evidence": _evidence_for(rem_tps, d["tp_evidence"]),
+                        "_text_pos": _piece_text_pos(split_body, d["gbody"]),
                     })
                     claimed_by_pieces.append(list(d["tps"]))
                 rem = _remainder_piece(prd, {
@@ -16158,6 +16309,27 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "_remainder_given": _piece_override(
                         overrides, p["section"], _REMAINDER_HEADING),
                 }, remainder_pieces, context)
+                # GRPH-3737. The remainder carries the folded/unplaced text, which can
+                # come earlier in the section than the piece kept. Its position is the
+                # earliest source text it carries.
+                carried_heads = set(folded or []) | {d["heading"] for d in to_remainder}
+                rem_pos = [
+                    pos for pos in (
+                        _piece_text_pos(split_body, d["gbody"])
+                        for d in drafts if d["heading"] in carried_heads)
+                    if pos >= 0]
+                # Same string as the piece positions above. `split_body` is the text
+                # the split cuts; `body` still holds the section's own acceptance list,
+                # so an offset there is not on this scale. A clause that lives only in
+                # that list has no place in the cut text (GRPH-3737).
+                rem_pos += [
+                    pos for pos in (
+                        _piece_text_pos(split_body, clause) for clause in unplaced)
+                    if pos >= 0]
+                rem_stated = "\n".join(part for part in (
+                    split_framing,
+                    *(d["gbody"] for d in to_remainder),
+                    *unplaced) if part)
                 sub_items.append({
                     "heading": _REMAINDER_HEADING,
                     "title": rem["title"],
@@ -16174,6 +16346,8 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     "carries": [d["heading"] for d in remainder_pieces],
                     "_gbody": "",
                     "_own_clauses": list(unplaced),
+                    "_text_pos": min(rem_pos) if rem_pos else -1,
+                    "_stated_body": rem_stated,
                 })
         # GRPH-1988. A piece offered with nothing to be accepted on is a child sign-off
         # refuses. Should one ever come out of the split above, the section is offered
@@ -16243,8 +16417,11 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
         for sub in sub_items:
             sub["depends_on_piece"] = None
             sub["depends_on_pieces"] = []
-        for later, earlier in _split_file_deps([s["touchpoints"] for s in sub_items],
-                                               _creators(sub_items)):
+        stated = _piece_stated_pairs(
+            sub_items, piece_add_links.get(p["section"])) if len(sub_items) >= 2 else []
+        for later, earlier in _split_file_deps(
+                [s["touchpoints"] for s in sub_items], _creators(sub_items),
+                positions=[s.get("_text_pos") for s in sub_items], stated=stated):
             sub_items[later]["depends_on_pieces"].append(sub_items[earlier]["heading"])
             sub_items[later]["depends_on_piece"] = sub_items[earlier]["heading"]
         # `split` includes the pieces' own `propose_touchpoints`, also in `touchpoints`.
@@ -16588,14 +16765,29 @@ def decompose(db: Session, prd: Prd, create: bool = False, include_prose: bool =
                     if remainder:
                         # GRPH-3057. The remainder the dry run offered may itself be the
                         # creator; the one rebuilt here keeps that.
-                        chosen = [*chosen, _remainder_piece(prd, {
+                        rem = _remainder_piece(prd, {
                             **pr, "_remainder_creators": [
                                 s for s in pr["sub_items"] if s.get("remainder")],
-                        }, left, context)]
+                        }, left, context)
+                        # GRPH-3737. Keep the source order the dry run read, and any the
+                        # omitted pieces put earlier.
+                        offered_rem = next(
+                            (s for s in pr["sub_items"] if s.get("remainder")), {})
+                        poss = [
+                            pos for pos in (
+                                s.get("_text_pos") for s in [offered_rem, *left])
+                            if isinstance(pos, int) and pos >= 0]
+                        rem["_text_pos"] = min(poss) if poss else -1
+                        rem["_stated_body"] = "\n".join(part for part in (
+                            pr.get("_preamble") or "",
+                            *(s.get("_gbody") or "" for s in left),
+                            *(pr.get("_level_clauses") or [])) if part)
+                        chosen = [*chosen, rem]
                     if chosen:
                         share_created_files(db, prd, bodies.get(pr["section"], ""), chosen)
                         ids = _file_split(
-                            db, prd, pr["section"], pr["fidelity"], chosen)
+                            db, prd, pr["section"], pr["fidelity"], chosen,
+                            piece_links=piece_add_links.get(pr["section"]))
                         created.extend(ids)
                         behaviour_ids[pr["section"]] = ids
                         filed[pr["section"]] = [

@@ -34,6 +34,18 @@ TARGET_UNKNOWN = "unknown"
 TARGET_READABLE = "readable"
 TARGET_UNREADABLE = "unreadable"
 TARGET_STATES = (TARGET_UNKNOWN, TARGET_READABLE, TARGET_UNREADABLE)
+#: The short fixed phrases a failed look may report (GRPH-3720). Git's own output never
+#: leaves the watcher's machine, so only these values are accepted or stored.
+LOOK_FAIL_REASONS = (
+    "no integration branch",
+    "integration fetch failed",
+    "integration branch unreadable",
+    "target fetch failed",
+    "target commit unreadable",
+    "commit count failed",
+    "no target branch",
+    "look failed",
+)
 
 
 def _aware(value: datetime) -> datetime:
@@ -94,6 +106,9 @@ def view(repo: str, row: RepoContribution | None = None) -> dict:
         "target_state": (row.target_state if row is not None else TARGET_UNKNOWN)
         or TARGET_UNKNOWN,
         "target_checked_at": _aware(checked).isoformat() if checked else None,
+        "target_can_open_pr": (row.target_can_open_pr if row is not None else None),
+        "branches": list(row.branches or []) if row is not None else [],
+        "last_look": (dict(row.last_look) if row is not None and row.last_look else None),
     }
 
 
@@ -113,6 +128,9 @@ def _no_repository() -> dict:
         "never_sent_paths": [],
         "target_state": TARGET_UNKNOWN,
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
+        "last_look": None,
     }
 
 
@@ -154,7 +172,7 @@ def set_contribution(
     method: str = DEFAULT_METHOD,
     target_repo: str | None = None,
     target_branch: str | None = None,
-    auto_merge: bool = False,
+    auto_merge: bool | None = None,
     never_sent_paths: list[str] | None = None,
 ) -> dict:
     """Store one repository's contribution method and return its view.
@@ -193,7 +211,17 @@ def set_contribution(
         normalized_target = normalized_repo
 
     row = row_for(db, project_id, normalized_repo)
+    previous_method = row.method if row is not None else None
     previous_target = row.target_repo if row is not None else None
+    previous_branch = row.target_branch if row is not None else None
+    new_branch = _branch(target_branch)
+    # Starting to track a target defaults to merging after tests pass. Preserve
+    # the saved choice when the repository already tracks a target.
+    if auto_merge is None:
+        if row is None or row.method == DEFAULT_METHOD:
+            auto_merge = cleaned_method != DEFAULT_METHOD
+        else:
+            auto_merge = row.auto_merge
     if row is None:
         row = RepoContribution(
             id=uuid.uuid4().hex, project_id=project_id, repo=normalized_repo
@@ -205,11 +233,56 @@ def set_contribution(
         # A different target has not been read yet; the old report was about another repo.
         row.target_state = TARGET_UNKNOWN
         row.target_checked_at = None
-    row.target_branch = _branch(target_branch)
-    row.auto_merge = bool(auto_merge)
+        row.target_can_open_pr = None
+        row.branches = []
+    if (cleaned_method != previous_method or normalized_target != previous_target
+            or new_branch != previous_branch):
+        # The last look was about another method, target or branch (GRPH-3720).
+        row.last_look = None
+    row.target_branch = new_branch
+    row.auto_merge = auto_merge
     row.never_sent_paths = _paths(never_sent_paths)
     db.flush()
     return view(normalized_repo, row)
+
+
+#: The most target branches a report stores (GRPH-3717): busiest first.
+MAX_TARGET_BRANCHES = 20
+
+
+def _can_open_pr(raw) -> bool | None:
+    """True, False or None. A non-bool is refused rather than coerced into an answer."""
+    if raw is None:
+        return None
+    if not isinstance(raw, bool):
+        raise Validation("can_open_pr must be true, false or null")
+    return raw
+
+
+def _branches(raw) -> list[dict]:
+    """Validate a target branch report: `{name, merged_count}`, busiest first, at most 20."""
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise Validation("branches must be a list of {name, merged_count}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise Validation("branches must be a list of {name, merged_count}")
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            raise Validation("a target branch needs a name")
+        count = entry.get("merged_count")
+        if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+            raise Validation(f"branch {name!r} needs a non-negative integer merged_count")
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append({"name": name, "merged_count": count})
+    # Stable sort: busiest first, keeping the watcher's own tie order.
+    out.sort(key=lambda row: -row["merged_count"])
+    return out[:MAX_TARGET_BRANCHES]
 
 
 def record_target_report(
@@ -220,6 +293,8 @@ def record_target_report(
     target_repo: str,
     readable: bool,
     checked_at: datetime | None = None,
+    can_open_pr: bool | None = None,
+    branches: list[dict] | None = None,
 ) -> dict:
     """Store what a watcher read of this repository's target, and when it read it.
 
@@ -228,6 +303,11 @@ def record_target_report(
     and the stored state and time stay as they were. The person's GitHub login stays on the
     watcher's machine and is never stored or passed here. A repository without a stored
     target cannot be reported and is refused rather than silently creating a setting.
+
+    `can_open_pr` is true, false, or None when the watcher could not tell; an omitted
+    report (an older watcher) stores None rather than keeping an older answer. `branches`
+    is stored when sent; omitted keeps the last branch list, because branch counting has
+    its own slower refresh. A report from an older watcher sends neither and is accepted.
     """
     normalized_repo = _key(repo)
     row = row_for(db, project_id, normalized_repo)
@@ -248,6 +328,120 @@ def record_target_report(
     at = _aware(checked_at or utcnow()).astimezone(timezone.utc)
     row.target_state = TARGET_READABLE if readable else TARGET_UNREADABLE
     row.target_checked_at = at
+    row.target_can_open_pr = _can_open_pr(can_open_pr)
+    if branches is not None:
+        row.branches = _branches(branches)
+    db.flush()
+    return view(normalized_repo, row)
+
+
+def _look_int(raw, field: str) -> int | None:
+    if raw is None:
+        return None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        raise Validation(f"{field} must be a non-negative integer or null")
+    return raw
+
+
+def record_look(
+    db: Session,
+    project_id: str,
+    repo: str,
+    *,
+    target_repo: str,
+    failed: bool,
+    target_branch: str = "",
+    looked_at: datetime | None = None,
+    behind: int | None = None,
+    conflict: bool | None = None,
+    conflict_count: int | None = None,
+    target_commit: str = "",
+    reason: str = "",
+) -> dict:
+    """Store the watcher's last look at this repository's target branch (GRPH-3720).
+
+    The report names the target and branch it looked at, when it looked, whether it failed,
+    commits behind, whether a trial merge conflicts and how many files conflict, the target
+    commit and a short fixed failure phrase. Git's output and file contents never reach this
+    function. A look at a target other than the stored one, or at a different branch when
+    one is stored, is refused and leaves the stored look as it was. A failed look carries
+    no commits-behind number and no merge answer; an absent number is never stored as zero.
+    """
+    normalized_repo = _key(repo)
+    row = row_for(db, project_id, normalized_repo)
+    if row is None:
+        raise Validation(
+            f"no contribution setting is stored for {normalized_repo}; the watcher reports "
+            "looks only for a repository with a target"
+        )
+    if not row.target_repo:
+        raise Validation(
+            f"contribution method {row.method!r} has no target to look at for {normalized_repo}"
+        )
+    reported_target = _key(target_repo, field="target repository")
+    if reported_target != row.target_repo:
+        raise Validation(
+            f"this look was at {reported_target}, and the stored target is {row.target_repo}"
+        )
+    reported_branch = str(target_branch or "").strip()
+    stored_branch = str(row.target_branch or "").strip()
+    if stored_branch and reported_branch != stored_branch:
+        raise Validation(
+            f"this look was at branch {reported_branch or '(none)'!r}, and the stored "
+            f"target branch is {stored_branch!r}"
+        )
+
+    if not isinstance(failed, bool):
+        raise Validation("failed must be true or false")
+    if conflict is not None and not isinstance(conflict, bool):
+        raise Validation("conflict must be true, false or null")
+    behind = _look_int(behind, "behind")
+    conflict_count = _look_int(conflict_count, "conflict_count")
+    phrase = str(reason or "").strip()
+    if failed:
+        if behind is not None or conflict is not None or conflict_count is not None:
+            raise Validation(
+                "a failed look has no commits behind and no trial-merge answer"
+            )
+        if phrase not in LOOK_FAIL_REASONS:
+            raise Validation(
+                f"a failed look needs a fixed reason ({', '.join(LOOK_FAIL_REASONS)}); "
+                f"got {phrase!r}"
+            )
+    else:
+        if behind is None:
+            raise Validation("a look must record commits behind, never unknown as zero")
+        if conflict is True:
+            if conflict_count is None or conflict_count < 1:
+                raise Validation(
+                    "a conflicting trial merge needs how many files conflict"
+                )
+        elif conflict is False:
+            if conflict_count not in (None, 0):
+                raise Validation("a clean trial merge has no conflicting files")
+            conflict_count = 0
+        else:
+            if conflict_count is not None:
+                raise Validation(
+                    "a trial merge that could not be checked has no conflict count"
+                )
+        phrase = ""
+
+    commit = str(target_commit or "").strip()
+    if len(commit) > 100 or any(ch.isspace() for ch in commit):
+        raise Validation("target_commit must be one commit id or empty")
+    at = _aware(looked_at or utcnow()).astimezone(timezone.utc)
+    row.last_look = {
+        "target_repo": reported_target,
+        "target_branch": reported_branch,
+        "looked_at": at.isoformat(),
+        "failed": failed,
+        "behind": behind,
+        "conflict": conflict,
+        "conflict_count": conflict_count,
+        "target_commit": commit,
+        "reason": phrase,
+    }
     db.flush()
     return view(normalized_repo, row)
 

@@ -81,6 +81,10 @@ owner of the from project clears the legacy fixes-only limit, including a save t
 list unchanged; a save by an owner of only the to project leaves that limit set. Each
 change is one `change_link_actions` event on both projects' activity.
 
+## Asking with an action list (GRPH-3667)
+
+A link is asked for with an action list for each direction and a choice to agree a contract (defaults: all eight, yes). A person who owns both projects gets a live link; anyone else with write access to their own project gets a request, which the asker may change or withdraw until it is answered. The other owner may turn actions off when accepting, never on one that was not asked for, and the asker's Activity names what was turned off. `GET /api/projects/{id}/links` shows A→B and B→A as one link, and removing it removes both rows.
+
 ## Contract negotiation (GRPH-3668)
 
 A project link can carry one open contract negotiation: clauses and turns stored in
@@ -90,6 +94,10 @@ whose turn it is (`from` or `to`), needs an answer to every clause waiting for t
 locks the negotiation row so two turns sent together store one. A clause is agreed when both
 sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
 Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
+
+### When it starts (GRPH-3669)
+
+A live link whose "agree a contract" choice is on gets a negotiation (`negotiations.begin_for_link`); a link with the choice off gets none. It is `waiting_for_work` until `services/shared_work.py:find` lists open work touching both projects: a ticket waiting on a ticket in the other project, a ticket or PRD opened through the link, a PRD joined across the link, or a ticket or PRD whose text names the other project by tag, name or one of its ids (whole words only). Closed work and archived projects do not count; each entry carries its reason, and the number of queries is fixed. Then the negotiation is `running` and the linking (`from`) side goes first. A contract already on the link becomes the first clauses, already agreed. `negotiations.recheck_project` is the one hook, called after a ticket or PRD is created or its text changes and after a dependency or PRD join is made; a project with no live link that agrees a contract pays one query.
 
 ## Signing a contract (GRPH-3673)
 

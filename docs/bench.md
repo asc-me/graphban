@@ -17,9 +17,14 @@ description, acceptance), touchpoints, and a check (a test command and the test 
 - **The template suite** (`gbfleet-template`) ships inside gbfleet, in
   `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
   repository that gbfleet builds the same way every time, so running it needs none of your
-  code. It has build tasks and review tasks and covers the capability leaves A1, C2, F1 and F2:
+  code. It has build tasks and review tasks and covers the capability leaves A1, A2, A3, A4, A5, C1,
+  F1 and F2 (version 2 has 40 tasks: 30 build tasks, five for each of the six build skills, in the
+  three sizes, and 10 review tasks; the one-function stub tasks such as `slugify` and `clamp` are
+  gone from it, and results recorded on version 1 are still shown under that version):
   a build task claims only the skill it tests, one main capability and two at most, and the
-  loader refuses a build task that claims three. Every build task carries a size: S is one
+  loader refuses a build task that claims three. The build skills are a local fix (A1), a feature
+  across files (A2), a refactor that keeps behaviour (A3), a data migration (A4), a deletion (A5)
+  and a change with a test that can fail (C1). Every build task carries a size: S is one
   file, M is 2 to 4 files, L is 5 or more. `gbfleet bench list` prints its id, version and task count. It has
   its own version, which goes up whenever its manifest or fixture changes.
 - **The repo suite** is harvested from one project's own merged history (see below) and is
@@ -109,6 +114,57 @@ a verdict. Review is scored two ways:
 A clean control is what makes precision mean something. Without one, a reviewer that bounces
 everything would look perfect.
 
+### Review tasks from our own send-backs
+
+`gbfleet bench harvest --reviews PAIRS` builds review tasks from commits a reviewer sent back.
+`PAIRS` is a JSON list of `{"sent_back": <sha>, "signed_off": <sha>, "title": ..., "item": ...}`
+(`title` and `item` are optional): the commit that was sent back, and the later commit that
+fixed it with a test.
+
+A pair is kept only when the tests the fix changed are red on the sent-back commit and green on
+the signed-off one, each run 3 times. Those tests are the ones the branch's own work changed
+versus its trunk base: a test that arrived unchanged when trunk was merged in is not the fix's
+check. A kept pair becomes two review tasks: the sent-back commit
+expects a `bounce`, the signed-off commit expects a `sign_off`. Tasks are written to
+`.gbfleet/bench-review-tasks.json`; nothing is sent to the server.
+
+A dropped pair is listed with its reason: `unknown_commit`, `not_a_fix` (the signed-off commit
+does not build on the sent-back one), `no_tests`, `flaky`, `green_at_parent`, `red_at_merge`, `base_not_found`.
+
+Each task's `base_sha` is the trunk commit (`origin/main`, `main` or `master`, or a pair's
+`trunk`) its work was cut from, found with `git merge-base`, never the sent-back commit. So
+`base_sha..ref` is the whole change and never empty. When trunk was merged into the branch
+between the two commits, the two tasks have different bases and a file changed only on trunk is
+in neither diff. A pair with no such base is dropped as `base_not_found`. Both tasks carry the
+same title and description (the pair's `title`, else "Review this change"; never the fix's
+commit message), and their ids are built from the ref, so nothing says which is which.
+
+**Finding the pairs.** With no file, `gbfleet bench harvest --reviews --server URL --project ID`
+reads the pairs from the server (`GET /api/bench/sendback-pairs`): a commit a reviewer sent back
+and the commit of the newest later sign-off of the same done ticket, when the two differ. A
+send-back no reviewer made (red CI, a conflict, a delivery fault) is not a pair: a bounced row
+whose delegation says `delivery`, or whose reason starts with `gbfleet CI red:`, is left out.
+An older bounced row with neither a class nor a reason is kept only when its reviewer declared
+a model (`reviewer_model` set and not `undeclared`). `--limit` caps
+how many are tried. With a file it works as before. A commit the clone lacks is fetched from the
+pull request's own ref (`refs/pull/N/head`), else by its sha, into `refs/gbfleet-bench/fetched/`;
+your branches and working tree are not changed. One that still cannot be read is dropped as
+`unknown_commit`.
+
+**The task's words.** Both tasks carry the ticket's title, description and acceptance, the same
+in both. The ticket id, the pull request number, the send-back reason and the fix's message are
+not in them. Only ids with a ticket prefix this project uses count as ticket ids: `UTF-8`,
+`SHA-256`, `ISO-8601` and `RFC-3339` stay. Line breaks, lists and code blocks stay as written.
+
+**Adding them to the suite.** `gbfleet bench adopt IDS` takes these review task ids as well as
+build candidates, and posts them to the repo suite. Naming one adds both tasks of the pair, and
+the output says so. The sent-back task counts for F1, the signed-off task for F2. A ticket sent
+back more than once shares one signed-off commit: that commit is one task in the saved file, and
+it belongs to every one of those pairs, so adopting either sent-back task also adds it. Adopting
+again replaces the same ids, so no duplicates. Before a run, `bench run` fetches a suite task's
+`base_sha` and `ref` when the clone lacks them; when they cannot be fetched the outcome is
+`harness_error`, never a wrong answer by the model.
+
 ## The validity guard
 
 A task can only measure models if it tells them apart. A task that every model fails, or that
@@ -123,7 +179,7 @@ published, every task it scored must pass two checks:
   implementation that follows the brief's words literally. Each build task in the versioned
   suite manifest carries a hand-written literal implementation of its brief, and the validity
   check runs the held-out tests against it. This catches a task that rewards guessing a rule
-  the brief never stated. On 2026-12-17, `build-slugify` was red in 8 of 8 runs across three
+  the brief never stated. On 2026-12-17, `build-slugify` (a version 1 task, no longer in the suite) was red in 8 of 8 runs across three
   models for exactly that reason (GRPH-2643).
 
 A task that fails either check is listed as invalid, with the reason. Its outcomes are dropped
@@ -147,17 +203,34 @@ Counting these as failures would mark a model down for a broken network or an ex
 run with many exclusions shows a large excluded count next to a small n, so a reader can see
 it.
 
+The unit excluded is a run. With `--repeats`, a task whose three runs were all `harness_error`
+adds three to the excluded count and is left out of the score and the sample floor. A task with
+one excluded run and two counted runs is scored on the two.
+
 `timed_out`, `no_branch` and `check_red` are **not** excluded. Running out of time or
 delivering nothing is something the model did.
 
 Tokens are whatever the vendor reports. A vendor that reports none is shown as "not
 reported", never as 0.
 
+## Repeats
+
+`gbfleet bench run --repeats N` runs each task N times. The default is 3 for a full run and 1
+for `--quick`. The record keeps every run's outcome. A cell shows its passes, its runs and the
+number of tasks whose runs disagree (mixed): `7 passes of 9 runs, 1 mixed`. The rate is passes
+over runs. A result stored before repeats has one run for each task and reads as it did.
+
+Each repeat opens its own bench run, with its own scratch project and key. A later repeat
+cannot read an earlier repeat's tickets. The results are still posted as one record, and
+that post revokes every repeat's key.
+
 ## The sample floor
 
 A cell scored on fewer than **5** tasks is not shown as a percentage. It is shown as "not
-enough data". At that size a single task changes the figure by 20 points or more. The template
-suite is built so that each leaf it claims has at least 5 tasks. `gbfleet bench validate`
+enough data". The floor counts tasks, not runs: three runs of two tasks is still not enough
+data, including F1 and F2 on review tasks. At that size a single task changes the figure by
+20 points or more. The template suite is built so that each leaf it claims has at least 5
+tasks. `gbfleet bench validate`
 refuses a template that claims a leaf with fewer.
 
 `gbfleet bench run --quick` runs only a fixed quick sample: the tasks the suite marks quick. A
@@ -202,7 +275,9 @@ gbfleet bench run --suite repo --adapter claude:opus --repo . --server https://g
 ```
 
 `--dry-run` lists the tasks, the adapter, the model and the estimated spend, and spawns
-nothing. Run it before a full run. Add `--quick` to run only the quick sample.
+nothing. The estimate multiplies each task's tokens by `--repeats` (3 on a full run, 1
+on `--quick`, unless you set N). Run it before a full run. Add `--quick` to run only
+the quick sample, and `--repeats N` to set how many times each task runs.
 
 Compare two of your runs side by side:
 
@@ -230,3 +305,20 @@ pull request.
 Any string inside a row may be null. Before the snapshot is returned, a scrub pass nulls any
 string that carried an API key, an agent id, a person's or org's name, or an absolute path from
 the machine that ran the bench, and lists where under `redacted`, never what it held.
+
+## Outside studies
+
+A study is a measurement someone else ran, such as a lab comparing models on its own jobs.
+We store it as its own record and show it beside the scores. It is not a benchmark: we did not
+run it on our suite, so it **never changes a score**, a baseline, or the model the matrix
+chooses. It is not counted in any rate.
+
+A study records the vendor, model, harness and provider it measured, the date, who ran it, a
+link (`http://` or `https://` only; anything else, such as `javascript:`, is refused), how many
+times each job ran (`runs_per_job`, required), whether another model ran the same jobs, and
+its findings. Each finding has a role, a capability (or `none`), a sentence and its numbers.
+
+To add one, `POST /api/bench/studies` with an API key that can write, or call the `bench` MCP
+tool with `action: add_study` and the same body. Read one with `get_study` (`body: {id}`), or
+all of them with `list_studies`. When a bench run of ours measures the same thing, mark the
+study replaced with `POST /api/bench/studies/{id}/replace`; it stays readable.

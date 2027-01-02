@@ -733,8 +733,10 @@ def test_a_watcher_starts_work_only_for_the_four_events_and_never_for_anything_e
     from gbfleet import cli
 
     # GRPH-3110 adds the fifth on purpose: an arbiter for a question already handed to a person.
+    # GRPH-3561 adds the sixth: noticing a moved contribution target branch.
+    # GRPH-3468 adds the seventh: a reviewer for a spec waiting for its security review.
     assert watcher.EVENTS == ("prd-approved", "wait-decision", "stuck", "review-ready",
-                              "ruling-wanted")
+                              "ruling-wanted", "target-moved", "spec-review")
     monkeypatch.setenv(cli.API_KEY_ENV, "gbk_test")
     for other in ("merge-anything", "deploy", "item-ready", "", "STUCK"):
         with pytest.raises(SystemExit) as exc:

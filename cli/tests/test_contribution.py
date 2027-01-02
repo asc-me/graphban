@@ -307,7 +307,7 @@ def test_setup_on_a_terminal_offers_fork_follow_own_and_stores_the_suggested_bra
         "method": "fork",
         "target_repo": TARGET,
         "target_branch": "release",
-        "auto_merge": False,
+        "auto_merge": True,
         "never_sent_paths": [],
     }
 
@@ -628,6 +628,21 @@ def test_setup_with_a_stored_setting_asks_nothing_and_writes_nothing(
 
 # ---- set keeps what it was not given -----------------------------------------------------------
 
+@pytest.mark.parametrize("method", ["fork", "follow", "shared"])
+def test_set_from_own_defaults_to_automatic_updates_and_keeps_an_opt_out(home, method):
+    client = Client(_stored(method="own", target_repo=None, target_branch=None,
+                            auto_merge=False, never_sent_paths=[]))
+    target = None if method == "shared" else TARGET
+    saved, human = contribution.set_setting(client, "core", REPO, method=method, target_repo=target)
+    assert saved["auto_merge"] is True
+    assert "auto merge off" not in str(human.details)
+
+    contribution.set_setting(client, "core", REPO, method=method, auto_merge=False)
+    saved, human = contribution.set_setting(client, "core", REPO, method=method)
+    assert saved["auto_merge"] is False
+    assert "auto merge off" in str(human.details)
+
+
 def test_set_without_flags_keeps_auto_merge_and_never_sent_paths(home):
     client = Client(_stored())
     _saved, human = contribution.set_setting(
@@ -724,3 +739,48 @@ def test_shared_with_a_target_branch_is_compared(monkeypatch, tmp_path, home):
     assert "nothing to compare" not in text
     assert "integration branch develop" in text
     assert fake.compares and "develop" in fake.compares[0] and "feature/x" not in fake.compares[0]
+
+
+# ---- show includes the watcher's last look at the target (GRPH-3720) ---------------------------
+
+def test_show_prints_behind_conflict_and_when_the_watcher_looked(monkeypatch, tmp_path, home):
+    setting = _stored(last_look={
+        "target_repo": TARGET, "target_branch": "release",
+        "looked_at": "2027-01-01T12:00:00+00:00", "failed": False,
+        "behind": 3007, "conflict": True, "conflict_count": 3,
+        "target_commit": "abc123", "reason": "",
+    })
+    client = Client(setting, gitops_base="develop")
+    fake = Gh()
+    payload, human = contribution.show(client, "core", REPO, cwd=tmp_path, runner=fake)
+    assert payload["setting"]["last_look"]["behind"] == 3007
+    details = {detail.label: detail.value for detail in human.details}
+    assert details["Last look"] == (
+        "3007 commits behind, update would conflict in 3 files; "
+        "looked at 2027-01-01T12:00:00+00:00"
+    )
+
+
+def test_show_prints_a_failed_look_with_time_and_never_as_zero_behind(
+        monkeypatch, tmp_path, home):
+    setting = _stored(last_look={
+        "target_repo": TARGET, "target_branch": "release",
+        "looked_at": "2027-01-01T12:30:00+00:00", "failed": True,
+        "behind": None, "conflict": None, "conflict_count": None,
+        "target_commit": "", "reason": "target fetch failed",
+    })
+    client = Client(setting, gitops_base="develop")
+    payload, human = contribution.show(client, "core", REPO, cwd=tmp_path, runner=Gh())
+    details = {detail.label: detail.value for detail in human.details}
+    text = details["Last look"]
+    assert "failed at 2027-01-01T12:30:00+00:00" in text
+    assert "target fetch failed" in text
+    assert "0 commits behind" not in text
+
+
+def test_show_says_when_nobody_has_looked_at_the_target(monkeypatch, tmp_path, home):
+    client = Client(_stored(last_look=None), gitops_base="develop")
+    _payload, human = contribution.show(client, "core", REPO, cwd=tmp_path, runner=Gh())
+    details = {detail.label: detail.value for detail in human.details}
+    assert details["Last look"] == "no look at the target yet"
+    assert "0 commits behind" not in details["Last look"]

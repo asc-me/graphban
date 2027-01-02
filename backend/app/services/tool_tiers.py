@@ -137,6 +137,8 @@ TOOL_TIERS: dict[str, str] = {
         "request_review",
         # GRPH-3107 (P153): the arbiter's recommendation; one key recommends, between tasks.
         "recommend_ruling",
+        # GRPH-3467 (P165): the spec reviewer's one write; its key is an allowlist.
+        "record_spec_review",
     )},
 }
 

@@ -476,8 +476,10 @@ def test_a_builder_that_exits_0_before_ci_is_not_started_again_while_ci_outlasts
         "subprocess.run(['git', 'add', 'feature.py'], check=True)\n"
         "subprocess.run(['git', 'commit', '-qm', 'GRPH-1: the work'], check=True)\n",
         encoding="utf-8")
+    # The migration path is why the item waits on CI. feature.py is the file the child
+    # commits; the exit draft is withheld when that file is outside the declaration.
     items = {"GRPH-1": {"id": "GRPH-1", "status": "next", "claimed_by": "", "branch": "",
-                        "touchpoints": [MIGRATION], "evidence": []}}
+                        "touchpoints": [MIGRATION, "feature.py"], "evidence": []}}
     seen = {"ticks": 0, "gone_at": None, "requeued": [], "calls": [], "trees": [],
             "swept_at": []}
     events: list = []

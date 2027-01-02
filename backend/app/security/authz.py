@@ -846,8 +846,8 @@ PRD_KEY_REFUSED_WRITES = frozenset({
     "bench", "set_entitlement", "put_preamble", "put_document",
     "put_contract", "create_project_link", "remove_project_link", "request_prd_link",
     "decide_prd_link", "propose_rule", "publish_memory", "reject_memory",
-    "review_recommendation", "recommend_ruling", "file_finding", "file_suggested_item",
-    "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
+    "review_recommendation", "recommend_ruling", "record_spec_review", "file_finding",
+    "file_suggested_item", "resolve_finding", "record_scan", "open_design", "put_canvas", "put_set_constraints",
     "compile_prompts", "confirm_tier",
     # A PRD drain does not file an outside-review item (request_review names no PRD) or
     # post on a PRD-link thread (post_comment names a two-project link).
@@ -981,8 +981,9 @@ PRD_KEY_FLEET_ROUTES: dict[tuple[str, str], PrdKeyRoute] = {
     # narrowed to are this PRD's. `wave` is the tag stored on the new key.
     ("POST", "/fleet/keys"): PrdKeyRoute(
         ids={"body:project_id": "project", "body:review_seat": "seat_id",
-             "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item"},
-        plain=_fields("body", "role also[] wave label machine model harness build_only")),
+             "body:item": "item", "body:arbiter_seat": "seat_id", "body:question": "item",
+             "body:spec_review_seat": "seat_id"},
+        plain=_fields("body", "role also[] wave label machine model harness spec_slug build_only")),
     ("POST", "/fleet/merger-lease"): PrdKeyRoute(
         ids=_DRAIN_HOST_IDS, plain=_fields("body", "agent_id release"),
         needs=("body:drain", "body:scope")),
@@ -1436,7 +1437,7 @@ REVIEW_SEAT_KEY_REFUSED_WRITES = frozenset({
     "file_suggested_item", "get_design_set", "get_document", "link_code",
     "link_items", "mint_enrolment", "next_cluster", "open_design", "post_comment",
     "propose_rule", "publish_memory", "put_canvas", "put_contract", "put_document",
-    "put_preamble", "put_set_constraints", "recommend_ruling", "record_scan",
+    "put_preamble", "put_set_constraints", "recommend_ruling", "record_scan", "record_spec_review",
     "reject_memory", "release_item", "remove_from_drain", "remove_project_link",
     "report_graphban_issue", "report_utilization", "request_prd_link",
     "request_rebaseline", "request_review", "resolve_finding", "retire_wave",
@@ -1534,6 +1535,110 @@ def require_review_seat_key_call(db: Session, key: ApiKey, tool: str, args: dict
     if item is None or stored != item.id:
         _review_refused(key, f"{tool} acts only on the item this key reviews"
                         + (f" ({item.key})" if item is not None else ""))
+
+
+# ── Spec-review keys (GRPH-3467, P165 "The reviewer") ────────────────────────────────────
+#
+# A key bound to ONE review-only seat and ONE system spec. It is an ALLOWLIST: it registers
+# on its own seat, reads the spec, the code, the items and the rules, and records this one
+# review. It cannot build, edit a spec, file an item, sign off or approve. Every other tool
+# — one added to the manifest later included — is refused here by one named rule. A new
+# writing tool must be CLASSIFIED below (`SPEC_REVIEW_KEY_REFUSED_WRITES`); the test fails
+# on a tool that is neither allowed nor classified.
+
+SPEC_REVIEW_KEY_RULE = "keys.spec_review_limited"
+
+#: Reads. `get_document` is limited to the key's own spec.
+SPEC_REVIEW_KEY_READS = frozenset({
+    "get_document", "search_docs", "search_code", "get_code_map", "code_neighbors",
+    "graph_query", "search_items", "get_item_details", "get_backlog", "related_work",
+    "get_rule_toggles"})
+#: Acts. Each needs the agent this key registered on its seat.
+SPEC_REVIEW_KEY_ACTS = frozenset({"record_spec_review", "heartbeat",
+                                  "report_entitlement_event"})
+SPEC_REVIEW_KEY_TOOLS = (SPEC_REVIEW_KEY_READS | SPEC_REVIEW_KEY_ACTS
+                         | {"register_agent", "get_context"})
+
+#: Every writing tool the manifest has and this key is refused, by the verb it would do.
+SPEC_REVIEW_KEY_REFUSED_WRITES: dict[str, frozenset[str]] = {
+    "builds": frozenset({
+        "claim_next", "claim_cluster", "next_cluster", "claim_review", "release_item",
+        "delegate", "update_item", "bounce", "link_items", "unlink_items", "describe_code",
+        "link_code", "unlink_code", "record_scan", "put_canvas", "compile_prompts",
+        "adopt_tasks", "bench", "retire_wave", "mint_enrolment", "assign_role",
+        "add_to_drain", "remove_from_drain", "create_line", "open_design",
+        "put_set_constraints", "confirm_tier", "set_entitlement", "add_memory",
+        "request_review", "post_comment", "create_project_link", "remove_project_link",
+        "put_contract", "publish_memory", "reject_memory", "unscoped_fixes",
+        "collision_clusters", "create_project", "extract_lessons", "get_design_set",
+        "propose_allocation", "report_graphban_issue", "report_utilization"}),
+    "edits a spec": frozenset({"put_document", "put_preamble", "update_prd", "create_prd",
+                               "request_rebaseline", "close_prd", "decompose_prd"}),
+    "files an item": frozenset({"create_item", "file_finding", "file_suggested_item",
+                                "propose_rule", "answer_grill", "answer_wait",
+                                "recommend_ruling", "resolve_finding"}),
+    "signs off": frozenset({"sign_off", "submit_verdict"}),
+    "approves": frozenset({"review_recommendation", "decide_prd_link", "request_prd_link"}),
+}
+
+
+def _spec_review_refused(key: ApiKey, why: str, hint: str | None = None) -> NoReturn:
+    raise Refused(403, f"api key {key.name!r} is limited to one spec review; {why}",
+                  rule_id=SPEC_REVIEW_KEY_RULE,
+                  hint=hint or "this key reads the spec, the code, the items and the rules, "
+                               "and records its own spec's review only")
+
+
+def spec_review_agent(db: Session, key: ApiKey, agent_id: str | None) -> Agent | None:
+    """The agent this spec-review key registered on its own seat, if `agent_id` names it."""
+    if not agent_id:
+        return None
+    agent = db.get(Agent, agent_id)
+    if (agent is None or agent.api_key_id != key.id
+            or agent.enrolment_id != key.spec_review_seat_id):
+        return None
+    return agent
+
+
+def require_spec_review_key_call(db: Session, key: ApiKey, tool: str, args: dict,
+                                 agent_id: str | None) -> None:
+    """Refuse any MCP call a spec-review key may not make. An ordinary key returns at once."""
+    if not key.spec_review_seat_id:
+        return
+    if tool not in SPEC_REVIEW_KEY_TOOLS:
+        _spec_review_refused(key, f"{tool} is not a reviewer's call on a spec")
+    named = args.get("agent_id")
+    if isinstance(named, str) and named and spec_review_agent(db, key, named) is None:
+        _spec_review_refused(key, f"agent {named!r} is not the agent this key registered on "
+                             "its seat", hint="pass the agent_id register_agent returned")
+    if tool == "register_agent":
+        code = args.get("enrolment_code")
+        if not isinstance(code, str) or not code.strip():
+            _spec_review_refused(key, "register_agent needs this key's enrolment_code")
+        from app.models import Enrolment
+        from app.services.fleet import _hash_code
+
+        seat = db.scalar(select(Enrolment).where(Enrolment.code_hash == _hash_code(code)))
+        if seat is None or seat.id != key.spec_review_seat_id:
+            _spec_review_refused(key, "that enrolment code is not this key's seat")
+        return
+    if tool == "get_context":
+        return
+    if tool in SPEC_REVIEW_KEY_ACTS and spec_review_agent(db, key, agent_id) is None:
+        _spec_review_refused(key, f"{tool} needs the agent this key registered on its seat",
+                             hint="register_agent with this key's seat and pass the "
+                                  "agent_id it returns")
+    if tool in ("record_spec_review", "get_document"):
+        slug = args.get("slug")
+        if tool == "record_spec_review" or slug:
+            from app.services import spec_reviews
+
+            if (not isinstance(slug, str) or not slug.strip()
+                    or spec_reviews.named_spec(db, key.project_id or "", slug)
+                    != key.spec_review_slug):
+                _spec_review_refused(
+                    key, f"{tool} acts only on the spec this key reviews "
+                    f"({key.spec_review_slug})")
 
 
 # ── Arbiter keys (GRPH-3109, P153 "The arbiter's key") ─────────────────────────────────

@@ -25,8 +25,9 @@ def _child(repo: Path, tmp_path: Path, *, with_module=True) -> str:
     tree = tmp_path / "wt"
     _sh(repo, "worktree", "add", "-q", "-b", "child", str(tree), "root")
     if with_module:
-        (tree / "pkg/m2.py").write_text(fixture.BUILD[2][3])
-    (tree / "tests/test_m2.py").write_text(fixture._test_file("m2", "clamp", fixture.BUILD[2][4]))
+        for rel, src in fixture.BUILD_REFS["a1-truncate-ref"][0].items():
+            (tree / rel).write_text(src)
+    (tree / fixture.TEST_PATH["a1-truncate-ref"]).write_text(fixture.BUILD_REFS["a1-truncate-ref"][1])
     for d in ("pkg", "tests"):
         (tree / d / "__pycache__").mkdir()
         (tree / d / "__pycache__/m2.cpython-315.pyc").write_bytes(b"\0")
@@ -37,7 +38,7 @@ def _child(repo: Path, tmp_path: Path, *, with_module=True) -> str:
 
 def _task():
     tpl = suite_mod.load(suite_mod.template_manifest())
-    task = next(t for t in tpl.tasks if t.id == "build-clamp")
+    task = next(t for t in tpl.tasks if t.id == "build-fix-truncate")
     return task
 
 
@@ -99,3 +100,10 @@ def test_a_leaf_no_predicate_handles_raises(repo, monkeypatch):
     monkeypatch.setattr(run_mod, "CHECK_LEAVES", ("A1", "A3", "A5", "C2"))
     with pytest.raises(ValueError, match="B7"):
         run_mod.leaf_verdicts(_claiming("B7"), repo, "root", "check_green")
+
+
+@pytest.mark.parametrize("leaf", ["A2", "A4"])
+@pytest.mark.parametrize("outcome,verdict", [("check_green", "pass"), ("check_red", "fail")])
+def test_a2_and_a4_are_scored_by_the_check(repo, leaf, outcome, verdict):
+    out = run_mod.leaf_verdicts(_claiming(leaf), repo, "root", outcome)
+    assert out[leaf]["verdict"] == verdict

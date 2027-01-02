@@ -19,7 +19,7 @@ import pytest
 
 from gbfleet.lock import Holder, RepoLocked, hold
 from gbfleet.state import NotARepository, lock_path, repo_key, repo_root, state_root
-from gbfleet.hostos import is_owner_only, user_tag
+from gbfleet.hostos import CommandLookup, is_owner_only, user_tag
 
 #: One line, and it names gbfleet first (GRPH-2180). The idle-reclaim tests
 #: stop this holder only once its command line is confirmed as gbfleet, and a
@@ -674,7 +674,8 @@ def test_an_unconfirmed_command_is_not_stopped(
     holder the operator must go and stop by hand, which is the bug.
     """
     monkeypatch.setattr(
-        "gbfleet.lock.process_command", lambda pid: "python -c unrelated"
+        "gbfleet.lock.lookup_process_command",
+        lambda pid: CommandLookup("python -c unrelated"),
     )
     proc = _spawn_holder(git_repo, state)
     try:
@@ -835,6 +836,7 @@ def test_windows_reads_the_command_line_without_wmic(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, stdout="python -c gbfleet\r\n", stderr="")
 
     monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     assert hostos.process_command(4242) == "python -c gbfleet"
     assert seen == ["powershell"]
@@ -851,6 +853,7 @@ def test_windows_falls_back_to_wmic_when_powershell_cannot_answer(monkeypatch):
         )
 
     monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     assert hostos.process_command(4242) == "gbfleet mcp"
 
@@ -884,6 +887,7 @@ def test_windows_asks_again_when_the_first_lookup_answers_nothing(monkeypatch):
             argv, 0, stdout="python -c from gbfleet.lock import hold\r\n", stderr="")
 
     monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
     monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     assert "gbfleet" in (hostos.process_command(4242) or "")
@@ -903,6 +907,7 @@ def test_windows_still_answers_none_when_every_ask_is_empty(monkeypatch):
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
     monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
     monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     assert hostos.process_command(4242) is None
@@ -926,6 +931,7 @@ def test_wmic_keeps_every_line_of_a_multi_line_command(monkeypatch):
         )
 
     monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
     monkeypatch.setattr(hostos.subprocess, "run", fake_run)
     command = hostos.process_command(4242) or ""
     assert command.startswith("python -c")
@@ -938,7 +944,10 @@ def test_a_closed_lock_file_is_said_even_when_the_command_cannot_be_read(
     """The Windows failure from the other side: the command lookup answering
     None must not hide 'we looked, and it does not hold the file'.
     """
-    monkeypatch.setattr("gbfleet.lock.process_command", lambda pid: None)
+    monkeypatch.setattr(
+        "gbfleet.lock.lookup_process_command",
+        lambda pid: CommandLookup(None, ("powershell timed out",)),
+    )
     monkeypatch.setattr("gbfleet.lock.pid_has_path_open", lambda pid, path: False)
     proc = _spawn_holder(git_repo, state)
     try:
@@ -951,3 +960,155 @@ def test_a_closed_lock_file_is_said_even_when_the_command_cannot_be_read(
     finally:
         proc.kill()
         proc.wait(timeout=5)
+
+
+def test_windows_lookup_records_why_every_ask_failed(monkeypatch):
+    """Every failed Windows lookup keeps its reason (GRPH-3724).
+
+    Sabotage: collapse the failure categories into one string; at least one of
+    these assertions fails. Sabotage: return text on a failed ask; `command`
+    is not None.
+    """
+    from gbfleet import hostos
+
+    answers = iter([
+        subprocess.TimeoutExpired(["powershell"], 30),
+        subprocess.CompletedProcess(["wmic"], 5, stdout="", stderr=""),
+        FileNotFoundError("powershell"),
+        subprocess.CompletedProcess(["wmic"], 0, stdout="\r\n", stderr=""),
+    ])
+
+    def fake_run(argv, **kwargs):
+        answer = next(answers)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_ROUNDS", 2)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    lookup = hostos.lookup_process_command(4242)
+    assert lookup.command is None
+    said = lookup.failure_summary()
+    assert "powershell timed out" in said
+    assert "wmic exited non-zero" in said
+    assert "powershell could not start" in said
+    assert "wmic answered empty" in said
+
+
+def test_windows_native_lookup_answers_without_starting_powershell(monkeypatch):
+    """The kernel query is tried before PowerShell (GRPH-3724), so the named
+    idle-takeover tests no longer depend on a PowerShell start time on a loaded
+    Windows runner.
+
+    Sabotage: remove the native attempt; this raises AssertionError.
+    """
+    from gbfleet import hostos
+
+    monkeypatch.setattr(hostos, "WINDOWS", True)
+    monkeypatch.setattr(
+        hostos, "_windows_native_command_line",
+        lambda pid: ("python -c from gbfleet.lock import hold", None),
+    )
+
+    def boom(*args, **kwargs):
+        raise AssertionError("process_command started a subprocess")
+
+    monkeypatch.setattr(hostos.subprocess, "run", boom)
+    assert "gbfleet" in (hostos.process_command(4242) or "")
+
+
+def _wire_windows_lookup_into_lock(monkeypatch):
+    """Let the lock's lookup run Windows's path on any host, without making
+    the lock's own liveness and release calls use Windows branches."""
+    from gbfleet import hostos
+    import gbfleet.lock as lock_mod
+
+    def windows_lookup(pid: int):
+        was_windows = hostos.WINDOWS
+        hostos.WINDOWS = True
+        try:
+            return hostos.lookup_process_command(pid)
+        finally:
+            hostos.WINDOWS = was_windows
+
+    monkeypatch.setattr(lock_mod, "lookup_process_command", windows_lookup)
+    monkeypatch.setattr(hostos, "_windows_native_command_line", lambda pid: (None, None))
+
+
+def test_the_refusal_names_why_a_windows_lookup_failed_and_leaves_the_holder_running(
+    git_repo: Path, state: Path, monkeypatch
+):
+    """Acceptance (GRPH-3724): an unreadable command line names why each lookup
+    failed and still never stops the holder."""
+    from gbfleet import hostos
+
+    _wire_windows_lookup_into_lock(monkeypatch)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_ROUNDS", 2)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
+    real_run = subprocess.run
+
+    def fake_run(argv, **kwargs):
+        if argv and argv[0] == "powershell":
+            raise subprocess.TimeoutExpired(argv, 30)
+        if argv and argv[0] == "wmic":
+            return subprocess.CompletedProcess(argv, 3, stdout="", stderr="")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    proc = _spawn_holder(git_repo, state)
+    try:
+        _age_lock(lock_path(repo_root(git_repo), state))
+        with pytest.raises(RepoLocked) as exc:
+            with hold(git_repo, state, idle_after=0):
+                pass
+        said = str(exc.value)
+        assert "left running" in said
+        assert said.count("powershell timed out") == 2
+        assert said.count("wmic exited non-zero") == 2
+        assert proc.poll() is None
+    finally:
+        proc.kill()
+        proc.wait(timeout=5)
+
+
+def test_a_windows_lookup_that_fails_at_first_and_then_answers_allows_the_takeover(
+    git_repo: Path, state: Path, monkeypatch
+):
+    """Acceptance (GRPH-3724): one failed lookup is retried, and an answer that
+    names gbfleet still allows the takeover."""
+    from gbfleet import hostos
+
+    _wire_windows_lookup_into_lock(monkeypatch)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_ROUNDS", 2)
+    monkeypatch.setattr(hostos, "WINDOWS_COMMAND_LOOKUP_PAUSE", 0)
+    real_run = subprocess.run
+    asks = {"powershell": 0}
+
+    def fake_run(argv, **kwargs):
+        if argv and argv[0] == "powershell":
+            asks["powershell"] += 1
+            if asks["powershell"] == 1:
+                raise subprocess.TimeoutExpired(argv, 30)
+            return subprocess.CompletedProcess(
+                argv, 0, stdout="python -c from gbfleet.lock import hold\r\n", stderr="",
+            )
+        if argv and argv[0] == "wmic":
+            raise FileNotFoundError("wmic")
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(hostos.subprocess, "run", fake_run)
+    proc = _spawn_holder(git_repo, state)
+    try:
+        _age_lock(lock_path(repo_root(git_repo), state))
+        with hold(git_repo, state, idle_after=0) as taken:
+            assert taken.takeover is not None
+            assert taken.takeover.because == "idle"
+        assert asks["powershell"] == 2
+        proc.wait(timeout=5)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session, undefer
 
@@ -125,6 +125,24 @@ def create_project(
 class ProjectLinkIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     to_project_id: str
+    # GRPH-3667: what each side's agents may do in the other project, and whether
+    # the two sides agree a contract. Left out gives all eight, and yes.
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
+    agree_contract: bool | None = None
+
+
+class ProjectLinkChangeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
+    agree_contract: bool | None = None
+
+
+class LinkAcceptIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    forward_actions: list[str] | None = None
+    back_actions: list[str] | None = None
 
 
 @router.post("/{project_id}/links")
@@ -147,7 +165,8 @@ def create_project_link(
         authz.require_write_membership(db, user.id, to_id)
         link, created = project_links_svc.create(
             db, from_project_id=project_id, to_project_id=to_id,
-            user_id=user.id,
+            user_id=user.id, forward_actions=body.forward_actions,
+            back_actions=body.back_actions, agree_contract=body.agree_contract,
         )
     except NotFound as e:
         raise HTTPException(404, str(e)) from e
@@ -162,6 +181,45 @@ def create_project_link(
             project_ids=(link.from_project_id, link.to_project_id),
         )
     return JSONResponse(payload, status_code=201 if created else 200)
+
+
+@router.patch("/{project_id}/links/{link_id}")
+def change_project_link_request(
+    project_id: str,
+    link_id: str,
+    body: ProjectLinkChangeIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The asker changes a request's action lists or contract choice until it is
+    answered (GRPH-3667). Withdrawing it is the DELETE on this route."""
+    authz.require_writable(db, user.id, project_id)
+    link = db.get(ProjectLink, link_id)
+    if link is None or link.from_project_id != project_id:
+        raise HTTPException(404, "link not found")
+    try:
+        project_links_svc.change_request(
+            db, link, user_id=user.id, forward_actions=body.forward_actions,
+            back_actions=body.back_actions, agree_contract=body.agree_contract)
+    except PermissionError as e:
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
+    except ValueError as e:
+        raise Refused(409, str(e), rule_id="project_links.actions_link_gone") from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return project_links_svc.as_dict(link)
+
+
+@router.get("/{project_id}/link-targets")
+def list_link_targets(
+    project_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """Projects this person can pick to link to, each saying they own it, its
+    owner will be asked, or why it cannot be picked (GRPH-3667)."""
+    authz.require_readable(db, user.id, project_id)
+    return {"results": project_links_svc.link_targets(db, project_id, user.id)}
 
 
 @router.delete("/{project_id}/links/{link_id}")
@@ -195,6 +253,20 @@ def remove_project_link(
             db, link, surface="rest", user=user, action="remove_project_link",
             project_ids=(link.from_project_id, link.to_project_id),
         )
+    # One link for both directions: removing it removes the other row too (GRPH-3667).
+    other = project_links_svc.find(db, link.to_project_id, link.from_project_id)
+    if other is not None:
+        try:
+            other, other_removed = project_links_svc.remove(
+                db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
+                user_id=user.id)
+        except Validation as e:
+            raise HTTPException(422, str(e)) from e
+        if other_removed:
+            events_svc.record_project_link(
+                db, other, surface="rest", user=user, action="remove_project_link",
+                project_ids=(other.from_project_id, other.to_project_id),
+            )
     return JSONResponse(payload, status_code=200)
 
 
@@ -212,7 +284,7 @@ def list_project_links(
     authz.require_readable(db, user.id, project_id)
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
-    rows = project_links_svc.list_touching(db, project_id, user_id=user.id)
+    rows = project_links_svc.list_merged(db, project_id, user_id=user.id)
     # Only the signed-in owner of the linked project answers a request (GRPH-3496).
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:
@@ -800,7 +872,7 @@ class ContributionWrite(BaseModel):
     method: str = "own"
     target_repo: str | None = None
     target_branch: str | None = None
-    auto_merge: bool = False
+    auto_merge: bool | None = None
     never_sent_paths: list[str] | None = None
 
 
@@ -900,11 +972,20 @@ def set_contribution(
     return saved
 
 
+class ContributionBranchCount(BaseModel):
+    """One target branch and how many PRs merged into it in the last 30 days."""
+
+    model_config = ConfigDict(extra="forbid")
+    name: str
+    merged_count: int = Field(ge=0)
+
+
 class ContributionTargetReport(BaseModel):
     """What the watcher read of a target, and when. Never the GitHub login.
 
     `target_repo` is the target that read happened against. A report about a different
     target than the one now stored is refused, so a late report cannot mark the new target.
+    `can_open_pr` and `branches` are optional so an older watcher keeps working.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -912,6 +993,8 @@ class ContributionTargetReport(BaseModel):
     target_repo: str
     readable: bool
     checked_at: datetime | None = None
+    can_open_pr: bool | None = None
+    branches: list[ContributionBranchCount] | None = None
 
 
 @router.post("/{project_id}/contributions/target-report")
@@ -937,6 +1020,63 @@ def report_contribution_target(
         saved = contributions_svc.record_target_report(
             db, project_id, body.repo, target_repo=body.target_repo,
             readable=body.readable, checked_at=body.checked_at,
+            can_open_pr=body.can_open_pr,
+            branches=([entry.model_dump() for entry in body.branches]
+                      if body.branches is not None else None),
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionLookReport(BaseModel):
+    """The watcher's last look at a target branch (GRPH-3720, P170).
+
+    The body names the target and branch it looked at, when, whether it failed, commits
+    behind, whether a trial merge conflicts and how many files, the target commit and a
+    short fixed failure phrase. Git's own output, file contents and the GitHub login are
+    never sent.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    target_branch: str = ""
+    looked_at: datetime | None = None
+    failed: bool
+    behind: int | None = Field(default=None, ge=0)
+    conflict: bool | None = None
+    conflict_count: int | None = Field(default=None, ge=0)
+    target_commit: str = ""
+    reason: str = ""
+
+
+@router.post("/{project_id}/contributions/look-report")
+def report_contribution_look(
+    project_id: str,
+    body: ContributionLookReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """A watcher reports its last look at a repository's target branch (GRPH-3720).
+
+    A look at a target or branch that is not the stored one is 422 and leaves the stored
+    look as it was. A failed look carries its time and a short fixed phrase, never a
+    commits-behind number. An API key with write reach for the project may report, as may
+    a signed-in writer. The reply is the stored setting.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_look(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            target_branch=body.target_branch, looked_at=body.looked_at,
+            failed=body.failed, behind=body.behind, conflict=body.conflict,
+            conflict_count=body.conflict_count, target_commit=body.target_commit,
+            reason=body.reason,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
@@ -1117,7 +1257,9 @@ def send_back_link_contract(
             db, negotiation_id=nid, user_id=user.id, note=body.note))
 
 
-def _decide_link(db: Session, user: User, link_id: str, accept: bool):
+def _decide_link(db: Session, user: User, link_id: str, accept: bool,
+                 forward_actions: list[str] | None = None,
+                 back_actions: list[str] | None = None):
     """Only a signed-in person who owns the linked project answers (GRPH-3496).
 
     A person who cannot read either end gets 404. An admin, a writer or the owner of
@@ -1131,11 +1273,19 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool):
         link.consent == "requested" or (accept and link.made_before_owners_asked)
     ):
         raise HTTPException(409, project_links_svc.filing_state(link))
-    if project_links_svc.decide(db, link, user_id=user.id, accept=accept):
+    try:
+        decided = project_links_svc.decide(
+            db, link, user_id=user.id, accept=accept,
+            forward_actions=forward_actions, back_actions=back_actions)
+    except ValueError as e:
+        raise HTTPException(422, str(e)) from e
+    if decided:
         events_svc.record_project_link(
             db, link, surface="rest", user=user,
             action="accept_project_link" if accept else "decline_project_link",
             project_ids=(link.from_project_id, link.to_project_id),
+            extra=({"turned_off_words": project_links_svc.turned_off_words(link)}
+                   if accept else None),
         )
     return project_links_svc.as_dict(link)
 
@@ -1143,11 +1293,16 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool):
 @links_router.post("/{link_id}/accept")
 def accept_project_link(
     link_id: str,
+    body: LinkAcceptIn | None = None,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """The owner of the linked project agrees to a request; the link goes live."""
-    return _decide_link(db, user, link_id, True)
+    """The owner of the linked project agrees to a request; the link goes live.
+
+    An optional list for either direction turns actions off. Naming one that was
+    not asked for is refused (GRPH-3667)."""
+    body = body or LinkAcceptIn()
+    return _decide_link(db, user, link_id, True, body.forward_actions, body.back_actions)
 
 
 @links_router.post("/{link_id}/decline")

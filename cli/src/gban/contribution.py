@@ -488,6 +488,31 @@ def _integration_label(branch: str, source: str) -> str:
     return f"integration branch {branch} (repository default branch)"
 
 
+def last_look_text(look: dict | None) -> str:
+    """What the watcher's last look said (GRPH-3720): commits behind, conflict and time.
+
+    No look yet says so. A failed look names its time and fixed reason and never a
+    commits-behind number (unknown is not zero).
+    """
+    if not isinstance(look, dict):
+        return "no look at the target yet"
+    looked_at = str(look.get("looked_at") or "")
+    if look.get("failed"):
+        reason = str(look.get("reason") or "").strip()
+        tail = f" ({reason})" if reason else ""
+        return f"failed at {looked_at}{tail}; commits behind unknown"
+    behind = look.get("behind")
+    conflict = look.get("conflict")
+    if conflict is True:
+        count = look.get("conflict_count")
+        merge = f"update would conflict in {count} file{'s' if count != 1 else ''}"
+    elif conflict is False:
+        merge = "update would merge cleanly"
+    else:
+        merge = "trial merge not checked"
+    return f"{behind} commits behind, {merge}; looked at {looked_at}"
+
+
 def divergence(origin: str, target: str, target_branch: str, *, branch: str,
                cwd=None, runner=None) -> dict:
     """How far `branch` is from the target branch. Unknown stays unknown, never zero."""
@@ -516,7 +541,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
     setting = rows[0] if rows else {
         "repo": repo, "method": "own", "target_repo": None, "target_branch": None,
         "auto_merge": False, "never_sent_paths": [], "target_state": "unknown",
-        "target_checked_at": None,
+        "target_checked_at": None, "last_look": None,
     }
     method = str(setting.get("method") or "own")
     target_repo = setting.get("target_repo")
@@ -559,6 +584,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
         out_mod.Detail("Target", target),
         out_mod.Detail("Target read", state_text),
         out_mod.Detail("Divergence", distance_text),
+        out_mod.Detail("Last look", last_look_text(setting.get("last_look"))),
         out_mod.Detail("Auto merge", "yes" if setting.get("auto_merge") else "no"),
     ]
     if never_sent:
@@ -571,7 +597,7 @@ def show(client, project: str, repo: str, *, cwd=None, runner=None) -> tuple[dic
 
 
 def _put(client, project: str, repo: str, *, method: str, target_repo=None,
-         target_branch=None, auto_merge=False, never_sent_paths=None) -> dict:
+         target_branch=None, auto_merge=None, never_sent_paths=None) -> dict:
     if method not in METHODS:
         raise ValueError(f"unknown contribution method {method!r}; methods are "
                          f"{', '.join(METHODS)}")
@@ -591,7 +617,7 @@ def _put(client, project: str, repo: str, *, method: str, target_repo=None,
         "method": method,
         "target_repo": target if method in TARGETED_METHODS or method == "shared" else None,
         "target_branch": (str(target_branch).strip() or None) if target_branch else None,
-        "auto_merge": bool(auto_merge),
+        "auto_merge": method != "own" if auto_merge is None else bool(auto_merge),
         "never_sent_paths": list(never_sent_paths or []),
     }
     return client.call("PUT", f"/api/projects/{project}/contributions", body)
@@ -650,10 +676,9 @@ def set_setting(client, project: str, repo: str, *, method: str, target_repo=Non
     stored = _stored_row(client, project, repo)
     kept: list[str] = []
 
-    if auto_merge is None:
-        auto_merge = bool(stored.get("auto_merge")) if stored else False
-        if stored:
-            kept.append("auto merge on" if auto_merge else "auto merge off")
+    if auto_merge is None and stored and stored.get("method") != "own":
+        auto_merge = bool(stored.get("auto_merge"))
+        kept.append("auto merge on" if auto_merge else "auto merge off")
 
     if clear_never_sent:
         never_sent_paths = []

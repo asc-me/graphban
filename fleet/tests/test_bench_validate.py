@@ -153,17 +153,13 @@ def test_validate_refuses_a_quick_list_that_drops_a_leaf():
 
 
 # GRPH-2649: the held-out tests must pass a literal implementation of the brief.
-PRE_2643_SLUGIFY = "Lowercase `text`, turning each run of non-alphanumerics into one '-'."
-PRE_2643_LITERAL = "import re\n\n\ndef slugify(text):\n    return re.sub(r'[^a-z0-9]+', '-', text.lower())\n"
-
-
-def _slugify_suite(**over):
+def _truncate_suite(**over):
     import dataclasses
 
     from gbfleet.bench import suite as S
 
     tpl = S.load(S.template_manifest())
-    task = next(t for t in tpl.tasks if t.id == "build-slugify")
+    task = next(t for t in tpl.tasks if t.id == "build-fix-truncate")
     return dataclasses.replace(tpl, tasks=(dataclasses.replace(task, **over),))
 
 
@@ -173,25 +169,24 @@ def test_template_build_tasks_each_carry_a_literal_implementation():
     builds = [t for t in S.load(S.template_manifest()).tasks if t.kind == "build"]
     assert builds and all(t.literal for t in builds)
     for t in builds:
-        (mod,) = [p for p in t.touchpoints if p.startswith("pkg/")]
-        assert [p for p, _ in t.literal] == [mod]
+        mods = [p for p in t.touchpoints if not p.startswith("tests/")]
+        assert sorted(p for p, _ in t.literal) == sorted(mods)
 
 
-def test_validate_reports_the_pre_2643_slugify_brief(tmp_path):
+def test_validate_reports_a_brief_that_understates_its_tests(tmp_path):
     from gbfleet.bench.template import fixture
 
     repo = fixture.build(tmp_path / "fx")
-    old = _slugify_suite(
-        description=f"pkg/m1.py holds a stub that raises NotImplementedError. Implement "
-                    f"`slugify(text)`: {PRE_2643_SLUGIFY} Add your own test in tests/test_m1.py.",
-        literal=(("pkg/m1.py", PRE_2643_LITERAL),))
-    (v,) = [v for v in V.validate(old, repo) if v.task == "build-slugify"]
+    # A literal reading of a brief that forgets the boundary: a string of exactly n characters is cut.
+    cut = fixture.APP_ROOT["app/text.py"]
+    old = _truncate_suite(literal=(("app/text.py", cut),))
+    (v,) = [v for v in V.validate(old, repo) if v.task == "build-fix-truncate"]
     assert v.status == "brief_unstated" and "does not state" in v.detail
     # Sabotage: skipping the literal run lets the same task through as ok.
-    (hid,) = [v for v in V.validate(old, repo, skip_literal=True) if v.task == "build-slugify"]
+    (hid,) = [v for v in V.validate(old, repo, skip_literal=True) if v.task == "build-fix-truncate"]
     assert hid.ok
-    # The shipped (1.0.4) brief and literal pass.
-    (now,) = [v for v in V.validate(_slugify_suite(), repo) if v.task == "build-slugify"]
+    # The shipped brief and literal pass.
+    (now,) = [v for v in V.validate(_truncate_suite(), repo) if v.task == "build-fix-truncate"]
     assert now.ok, now.line()
 
 
@@ -199,7 +194,7 @@ def test_a_build_task_with_no_literal_is_not_valid(tmp_path):
     from gbfleet.bench.template import fixture
 
     repo = fixture.build(tmp_path / "fx")
-    (v,) = [v for v in V.validate(_slugify_suite(literal=()), repo) if v.task == "build-slugify"]
+    (v,) = [v for v in V.validate(_truncate_suite(literal=()), repo) if v.task == "build-fix-truncate"]
     assert v.status == "no_literal"
 
 

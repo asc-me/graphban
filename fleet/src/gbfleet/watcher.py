@@ -54,6 +54,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
+from . import upstream_sync
 from .client import (
     ArbiterKeyUnsupported,
     Graphban,
@@ -79,7 +80,14 @@ REVIEW_READY = "review-ready"
 #: GRPH-3110 (P153 "Starting the arbiter"): one arbiter child per question already handed to a
 #: person, while the project's arbiter switch is on.
 RULING_WANTED = "ruling-wanted"
-EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED)
+#: GRPH-3561 (P170 "Keeping a fork up to date"): notices a contribution target branch that
+#: has moved, fetching it at most every 30 minutes and recording how far behind and whether
+#: a trial merge conflicts (`upstream_sync.notice_targets`).
+TARGET_MOVED = "target-moved"
+#: GRPH-3468 (P165 "The reviewer"): one spec reviewer per spec waiting for its security review.
+SPEC_REVIEW = "spec-review"
+EVENTS = (PRD_APPROVED, WAIT_DECISION, STUCK, REVIEW_READY, RULING_WANTED, TARGET_MOVED,
+          SPEC_REVIEW)
 
 #: Stuck reasons. `stuck` is `gbfleet service status` reporting `stuck:` and counts at once;
 #: the others must hold for two cycles in a row (`IDLE_CYCLES`). Two cycles of the service's
@@ -233,7 +241,10 @@ UNSTICK_DENIED_TOOLS = ("Write", "Edit", "NotebookEdit", "WebFetch", "WebSearch"
 #: registers itself (`register_agent`) to carry the identity those writes need.
 WATCHER_TOOLS: frozenset[str] = frozenset(
     {"search_items", "get_prd", "fleet_status", "mint_enrolment", "register_agent",
-     "add_to_drain", "remove_from_drain"})
+     "add_to_drain", "remove_from_drain",
+     # GRPH-3561: `--on target-moved` reads the project's measured gitops base branch (a
+     # read, same as every other read here) so it compares against the integration branch.
+     "get_context"})
 
 #: What the `ruling-wanted` watcher adds (GRPH-3214): `retire_wave`, to revoke the seat it
 #: minted for an arbiter whose key the server then refused. It reaches only seats this
@@ -1944,6 +1955,219 @@ def cycle_rulings(view: ArbiterView, *, directory: Path,
     return started
 
 
+# ---- the spec reviewer (GRPH-3468, P165 "The reviewer") -----------------------------------------
+#
+# One reviewer child per spec waiting for its security review, on a key limited to that one spec
+# (GRPH-3467), started the way the arbiter's child is. Two things keep it from being started
+# twice: a running child's record (`<slug>.spec-review`, alive and ours), and — for a child that
+# ended with no review recorded — a back-off record that holds the spec back until
+# `SPEC_REVIEW_BACKOFF` has passed on the same spec version.
+
+SPEC_REVIEW_FILE = ".spec-review"
+SPEC_REVIEW_ENDED = ".spec-review-ended"
+#: How long a spec whose reviewer ended without a review is left alone before it is tried again.
+SPEC_REVIEW_BACKOFF = 30 * 60
+#: How long one reviewer child may run before it is stopped.
+SPEC_REVIEW_LIMIT = 30 * 60
+#: The Graphban tools a spec-review key may call (backend `authz.SPEC_REVIEW_KEY_TOOLS`,
+#: GRPH-3467). The default child is granted exactly these.
+SPEC_REVIEW_GRAPHBAN_TOOLS = (
+    "register_agent", "get_context", "get_document", "search_docs", "search_code",
+    "get_code_map", "code_neighbors", "graph_query", "search_items", "get_item_details",
+    "get_backlog", "related_work", "get_rule_toggles", "record_spec_review", "heartbeat",
+    "report_entitlement_event")
+SPEC_REVIEW_PROMPT = (
+    "You are the security reviewer for the system spec {slug}, version {version}. Register "
+    "with register_agent using the enrolment code in the file {seat_file}: it is a seat minted "
+    "for this one review, so read it and never print it. Follow graphban-spec-review. Read the "
+    "spec with get_document and the code it cites. "
+    "(1) Is the design secure? Consider each attacker: someone with no account, a member of "
+    "another organization, a read-only member, the holder of a stolen key or session, a "
+    "misbehaving agent with a narrow key, and a linked project. Name what the spec leaves out "
+    "as well as what it gets wrong. "
+    "(2) Does the spec agree with the project's own rules? Check it against the "
+    "harness and custom rules that apply and the controls the project chose. "
+    "(3) For a spec being accepted as built, check each statement against the code. "
+    "(4) After an edit, read only sections_read plus every finding still open. "
+    "Then call record_spec_review once for {slug}: what you found, what you checked and found "
+    "sound, and what you did not check. You only record a review; never approve the spec, "
+    "accept a risk or change anything. Then exit.")
+
+
+class SpecReviewView(Protocol):
+    def waiting(self) -> list[dict] | None:
+        """`[{slug, spec_version}]` for each spec waiting for a review, or None when the box
+        does not know the route."""
+
+
+class SpecReviewServerView:
+    """The specs waiting for a review, read with the watcher's own key."""
+
+    UNKNOWN = (404, 405)
+
+    def __init__(self, client: Graphban, *, project: str = "") -> None:
+        self.client, self.project = client, project
+
+    def waiting(self) -> list[dict] | None:
+        try:
+            got = self.client.get_spec_reviews_waiting(self.project)
+        except ObservationRefused as exc:
+            if exc.status in self.UNKNOWN:
+                return None
+            raise
+        rows = got.get("wanted")
+        return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else None
+
+
+def _spec_review_files(directory: Path, slug: str) -> tuple[Path, Path, Path, Path]:
+    return (directory / f"{slug}{SPEC_REVIEW_FILE}", directory / f"{slug}.spec-review-seat",
+            directory / f"{slug}.spec-review.mcp.json", directory / f"{slug}{SPEC_REVIEW_ENDED}")
+
+
+def spec_review_prompt(slug: str, version: str, seat_file: str) -> str:
+    return SPEC_REVIEW_PROMPT.format(slug=slug, version=version, seat_file=seat_file)
+
+
+def spec_review_argv(template: list[str], slug: str, version: str, command: list[str] | None,
+                     *, seat_file: str, mcp_config: str) -> list[str]:
+    """The reviewer child's command: the operator's template with `{slug}`, `{seat_file}`,
+    `{mcp_config}` and `{prompt}` filled in, or `COMMAND --strict-mcp-config --mcp-config FILE
+    <grant> -p PROMPT`, so the spec's key is the only Graphban it reaches."""
+    prompt = spec_review_prompt(slug, version, seat_file)
+    if not template:
+        return [*(command or ["claude"]), "--strict-mcp-config", "--mcp-config", mcp_config,
+                *tool_grant(SPEC_REVIEW_GRAPHBAN_TOOLS, seat_file=seat_file,
+                            denied=ARBITER_DENIED_TOOLS), "-p", prompt]
+    return [a.replace("{slug}", slug).replace("{seat_file}", seat_file)
+            .replace("{mcp_config}", mcp_config).replace("{prompt}", prompt) for a in template]
+
+
+def spawn_spec_review(template: list[str], directory: Path, slug: str, version: str,
+                      command: list[str] | None = None, *, code: str, seat_id: str, key: str,
+                      server: str, watcher_key: str, adapter: str = "", model: str = "",
+                      now: Callable[[], float] = time.time) -> subprocess.Popen:
+    """Start one reviewer child on the key limited to `slug`. The seat code and an MCP config
+    naming only that key go in 0600 files; the watcher's key is in neither, nor in argv or the
+    environment (refused as an OSError if a template put it there)."""
+    directory.mkdir(parents=True, exist_ok=True)
+    record, seat, config, _ended = _spec_review_files(directory, slug)
+    _write_secret(seat, code + "\n")
+    _write_secret(config, json.dumps({"mcpServers": {"graphban": {
+        "type": "http", "url": server.rstrip("/") + "/api/mcp",
+        "headers": {"X-API-Key": key}}}}))
+    argv = spec_review_argv(template, slug, version, command, seat_file=str(seat),
+                            mcp_config=str(config))
+    if watcher_key and any(watcher_key in a for a in argv):
+        seat.unlink(missing_ok=True)
+        config.unlink(missing_ok=True)
+        raise OSError("the reviewer's command line would carry the watcher's own key; "
+                      "not started")
+    proc = _start_child(argv, directory, f"spec-review-{slug}", seat_id=seat_id, adapter=adapter,
+                        subject=slug, env=arbiter_environment(key, watcher_key))
+    token = _start_token(proc.pid)
+    if not token and proc.poll() is None:
+        proc.kill()
+        proc.wait()
+        for f in (seat, config):
+            f.unlink(missing_ok=True)
+        raise OSError("this host cannot read a process start token (no `ps`, no /proc), so a "
+                      "reviewer child could not be stopped safely; not started")
+    record.write_text(json.dumps({"pid": proc.pid, "token": token, "started": now(),
+                                  "model": model, "seat": seat_id, "spec_version": version}))
+    return proc
+
+
+def _spec_record(path: Path) -> dict | None:
+    try:
+        got = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    return got if isinstance(got, dict) else None
+
+
+def reap_spec_reviews(directory: Path, waiting: set[str], *, now: Callable[[], float] = time.time,
+                      limit: int = SPEC_REVIEW_LIMIT,
+                      kill: Callable[[int, str | None], None] = stop_arbiter,
+                      log: Callable[[str], None] = print) -> None:
+    """Settle the reviewers that have ended. A child past `limit` is stopped. One that is gone
+    leaves its spec either reviewed (no longer waiting: nothing is kept) or with no review
+    (still waiting: a back-off record holds the spec until `SPEC_REVIEW_BACKOFF` passes)."""
+    for path in sorted(directory.glob(f"*{SPEC_REVIEW_FILE}")):
+        slug = path.name[:-len(SPEC_REVIEW_FILE)]
+        record, seat, config, ended = _spec_review_files(directory, slug)
+        rec = _spec_record(record) or {}
+        pid = int(rec.get("pid") or 0)
+        if pid and _ours(pid, rec.get("token")):
+            if now() - float(rec.get("started") or 0) <= limit:
+                continue
+            kill(pid, rec.get("token"))
+            log(f"watcher: {slug}'s reviewer was stopped at its {limit // 60} min time limit")
+        for f in (record, seat, config):
+            f.unlink(missing_ok=True)
+        if slug in waiting:
+            ended.write_text(json.dumps({"ended": now(),
+                                         "spec_version": rec.get("spec_version", "")}))
+            log(f"watcher: {slug}'s reviewer ended without a review")
+    for path in sorted(directory.glob(f"*{SPEC_REVIEW_ENDED}")):
+        if path.name[:-len(SPEC_REVIEW_ENDED)] not in waiting:
+            path.unlink(missing_ok=True)
+
+
+def cycle_spec_reviews(view: SpecReviewView, *, directory: Path,
+                       start: Callable[..., object], log: Callable[[str], None] = print,
+                       gate: Callable[[], str] = lambda: "", now: Callable[[], float] = time.time,
+                       limit: int = SPEC_REVIEW_LIMIT, backoff: int = SPEC_REVIEW_BACKOFF,
+                       kill: Callable[[int, str | None], None] = stop_arbiter) -> list[str]:
+    """One poll for `--on spec-review`: start one reviewer for each spec waiting for a review,
+    none for a spec whose reviewer is still running, and none for a spec whose last reviewer
+    ended without a review until `backoff` seconds have passed (or its version moved).
+    `start(slug, version)` starts the child."""
+    directory.mkdir(parents=True, exist_ok=True)
+    rows = view.waiting()
+    if rows is None:
+        _log_once(directory, "unknown-spec-reviews",
+                  "watcher: this box does not list the specs waiting for a review (GRPH-3468); "
+                  "starting no reviewer until it does", log)
+        return []
+    _unsay(directory, "unknown-spec-reviews")
+    slugs = {str(r.get("slug") or "") for r in rows}
+    reap_spec_reviews(directory, slugs, now=now, limit=limit, kill=kill, log=log)
+    started: list[str] = []
+    for row in rows:
+        slug, version = str(row.get("slug") or ""), str(row.get("spec_version") or "")
+        if not slug:
+            continue
+        record, _seat, _config, ended = _spec_review_files(directory, slug)
+        if record.exists():
+            log(f"watcher: {slug} skipped: its reviewer is still running")
+            continue
+        last = _spec_record(ended)
+        if (last is not None and last.get("spec_version") == version
+                and now() - float(last.get("ended") or 0) < backoff):
+            log(f"watcher: {slug} skipped: its last review ended without a result; "
+                f"waiting out the back-off")
+            continue
+        if (stop := gate()):
+            log(f"watcher: {slug} waiting: {stop}")
+            break
+        try:
+            start(slug, version)
+        except ArbiterKeyUnsupported as exc:
+            _log_once(directory, "unknown-spec-key",
+                      f"watcher: this box will not mint a key limited to one spec ({exc}); "
+                      "the watcher's own key is never handed to a child, so no reviewer starts",
+                      log)
+            break
+        except (OSError, ToolFailed, ObservationRefused) as exc:
+            log(f"watcher: {slug} could not start a reviewer: {exc}")
+            continue
+        ended.unlink(missing_ok=True)
+        _unsay(directory, "unknown-spec-key")
+        log(f"watcher: {slug} started a reviewer")
+        started.append(slug)
+    return started
+
+
 #: The PRD a refusal names when the server refused the listing itself, before any PRD was read.
 ALL_PRDS = "*"
 
@@ -2327,16 +2551,16 @@ def open_cycle(gate: Callable[[], str], log: Callable[[str], None] = print) -> N
 
 
 def report_target_reads(client: Graphban, *, repo: Path | str,
-                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+                        project_id: str = "", directory: Path | str | None = None,
+                        log: Callable[[str], None] = print) -> dict | None:
     """Read this checkout's contribution target with the local GitHub login and report it
     to the server with the time (GRPH-3556, P170).
 
-    The request names the target `read_target` was given, plus readable/unreadable and the
-    time; the login stays on this machine. A repository with no target reports nothing.
-    Returns the saved contribution setting, or None when there was nothing to report.
+    Only fork, follow and shared settings with a target are tracked. The report includes
+    readability, the PR answer and branch counts when known. The login and GitHub reply
+    stay local. Watchers share the branch counts cache across events and sources.
+    Returns the saved setting, or None when there was nothing to report.
     """
-    from . import upstream_sync
-
     origin = upstream_sync.local_origin(repo)
     if not origin:
         log(f"watcher: no origin under {repo}; no contribution target to report")
@@ -2350,20 +2574,73 @@ def report_target_reads(client: Graphban, *, repo: Path | str,
             raise ObservationRefused("spend limits did not name the watcher's project")
     got = client.get_contributions(project, repo=origin)
     rows = got.get("contributions") or []
-    if not rows:
+    tracked = [row for row in rows if upstream_sync.tracks_target(row)]
+    if not tracked:
         return None
-    setting = rows[0]
+    setting = tracked[0]
     target = setting.get("target_repo")
     if not target:
         return None
-    reading = upstream_sync.read_target(target, repo_path=repo)
+    reading = upstream_sync.read_target(target, repo_path=repo, include_metadata=True)
+    return _post_target_read(client, project, setting, reading, log,
+                             repo=repo, directory=directory)
+
+
+def _post_target_read(client: Graphban, project: str, setting: dict,
+                      reading: upstream_sync.TargetReading, log: Callable[[str], None], *,
+                      repo: Path | str, directory: Path | str | None) -> dict:
+    target = setting["target_repo"]
+    can_open_pr = None
+    branches = None
+    if reading.readable:
+        can_open_pr, branches = upstream_sync.target_capabilities(
+            target, repo_path=repo, repo=setting["repo"], directory=directory,
+            metadata=reading.metadata)
     saved = client.post_target_report(
         project_id=project, repo=setting["repo"], target_repo=target,
         readable=reading.readable, checked_at=reading.checked_at,
+        can_open_pr=can_open_pr, branches=branches,
     )
     state = saved.get("target_state") or ("readable" if reading.readable else "unreadable")
     log(f"watcher: target {target} for {setting['repo']} is {state} "
         f"(read at {reading.checked_at})")
+    return saved
+
+
+def target_report_cycle(client: Graphban, *, repo: Path | str,
+                        directory: Path | str | None = None, event: str = PRD_APPROVED,
+                        counts_directory: Path | str | None = None,
+                        project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
+    """Report readability. For `--on target-moved`, report only the reads taken during
+    the throttled noticing pass (GRPH-3561). A failed report does not prevent a look."""
+    if event != TARGET_MOVED:
+        return report_target_reads(client, repo=repo, project_id=project_id,
+                                   directory=counts_directory, log=log)
+
+    saved = None
+
+    def report(project: str, setting: dict, reading: upstream_sync.TargetReading) -> None:
+        nonlocal saved
+        try:
+            saved = _post_target_read(client, project, setting, reading, log,
+                                      repo=repo, directory=counts_directory)
+        except Exception as exc:  # noqa: BLE001 — the noticing pass still runs
+            log(f"watcher: its target read did not report ({exc})")
+
+    def report_look(project: str, setting: dict, look: upstream_sync.TargetLook) -> None:
+        try:
+            payload = upstream_sync.look_report_payload(look)
+            client.post_look_report(project_id=project, **payload)
+        except Exception as exc:  # noqa: BLE001 — a failed report does not stop noticing
+            log(f"watcher: its target look did not report ({exc})")
+
+    where = Path(directory) if directory is not None else state_dir(TARGET_MOVED)
+    try:
+        upstream_sync.notice_targets(client, repo=repo, directory=where,
+                                     project_id=project_id, log=log, on_read=report,
+                                     on_look=report_look)
+    except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
+        log(f"watcher: its target notice did not report ({exc})")
     return saved
 
 
@@ -2421,6 +2698,13 @@ def watch(view: View, *, directory: Path, start: Callable[..., subprocess.Popen]
             cycle_rulings(view, directory=directory, log=log, gate=gate,
                           start=lambda wait, n, version, **kw: begin(
                               wait, start(wait, n, version, **kw)))
+        elif event == SPEC_REVIEW:
+            cycle_spec_reviews(view, directory=directory, log=log, gate=gate,
+                               start=lambda slug, version: begin(
+                                   slug, start(slug, version)))
+        elif event == TARGET_MOVED:
+            # The noticing pass is the `targets` callback; it starts no child.
+            pass
         else:
             # GRPH-2729. One shared drain for every eligible PRD. The child re-reads each
             # PRD's merge choice; the watcher does not freeze it into the spawn.
@@ -3540,6 +3824,30 @@ class Minter:
                     f"{why}")
             raise
         return code, seat_id, key
+
+    def spec_review_credentials(self, slug: str, *, project: str = "",
+                                log: Callable[[str], None] = print) -> tuple[str, str, str]:
+        """`(code, seat_id, key)` for one spec reviewer (GRPH-3468): a review-only seat, then
+        the key limited to that seat and this one spec, both on the watcher's own credential.
+        A refused key retires the seat just minted before the refusal is raised."""
+        wave = f"{wave_tag(SPEC_REVIEW)}{slug}"
+        got = self.client.call("mint_enrolment", agent_id=self.register(), role="worker",
+                               review_only=True, wave=wave)
+        code, seat_id = got.get("enrolment_code"), got.get("seat_id")
+        if not code or not seat_id:
+            raise ToolFailed("mint_enrolment", "error", "no enrolment_code or seat_id returned")
+        try:
+            key = self.client.mint_spec_review_key(seat=str(seat_id), slug=slug, wave=wave,
+                                                   project_id=project)
+        except ObservationRefused:
+            try:
+                self.client.call("retire_wave", agent_id=self.register(), wave=wave)
+            except (OSError, ToolFailed, ObservationRefused, NotPermitted,
+                    ProtocolError, ServerUnreachable) as why:
+                log(f"watcher: {slug}: the seat of a refused spec-review key was not "
+                    f"retired: {why}")
+            raise
+        return str(code), str(seat_id), key
 
     def answer_seat(self, wait: str) -> tuple[str, str]:
         """`(code, seat_id)` of the seat one answer child runs on (GRPH-2309).

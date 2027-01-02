@@ -80,6 +80,9 @@ def test_owner_sets_and_reads_a_contribution_method(client, auth):
         "never_sent_paths": ["vendor/", "*.lock"],
         "target_state": "unknown",
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
+        "last_look": None,
     }
 
     one = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
@@ -125,6 +128,27 @@ def test_an_admin_can_change_it(client, auth):
     assert r.json()["method"] == "follow"
 
 
+@pytest.mark.parametrize("method", ["fork", "follow", "shared"])
+@pytest.mark.parametrize("stored_own", [False, True])
+def test_tracking_defaults_to_automatic_updates_and_keeps_an_opt_out(
+        client, auth, method, stored_own):
+    path = "/api/projects/core/contributions"
+    if stored_own:
+        own = client.put(path, json={"repo": REPO, "method": "own"}, headers=auth)
+        assert own.status_code == 200, own.text
+        assert own.json()["auto_merge"] is False
+    body = {"repo": REPO, "method": method, "target_repo": REPO if method == "shared" else TARGET}
+    created = client.put(path, json=body, headers=auth)
+    assert created.status_code == 200, created.text
+    assert created.json()["auto_merge"] is True
+    disabled = client.put(path, json={**body, "auto_merge": False}, headers=auth)
+    assert disabled.json()["auto_merge"] is False
+    changed = client.put(path, json={**body, "target_branch": "release"}, headers=auth)
+    assert changed.json()["auto_merge"] is False
+    stored = client.get(path, params={"repo": REPO}, headers=auth).json()["contributions"][0]
+    assert stored["auto_merge"] is False
+
+
 def test_a_member_who_is_not_owner_or_admin_can_read_but_not_write(client, auth):
     member = _member(client)
     read = client.get("/api/projects/core/contributions", params={"repo": REPO},
@@ -158,6 +182,9 @@ def test_no_row_reads_as_own_over_http(client, auth):
         "never_sent_paths": [],
         "target_state": "unknown",
         "target_checked_at": None,
+        "target_can_open_pr": None,
+        "branches": [],
+        "last_look": None,
     }]}
 
 
@@ -339,3 +366,160 @@ def test_a_report_about_the_stored_target_accepts_git_and_ssh_spellings(client, 
         assert r.json()["target_repo"] == TARGET
         assert r.json()["target_state"] == "readable"
         assert r.json()["target_checked_at"] == checked
+
+
+def test_a_watcher_reports_a_pr_answer_and_branch_list(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    checked = "2027-01-01T12:00:00+00:00"
+    report = {
+        "repo": REPO, "target_repo": TARGET, "readable": True, "checked_at": checked,
+        "can_open_pr": False,
+        "branches": [
+            {"name": "trunk", "merged_count": 2},
+            {"name": "release", "merged_count": 9},
+        ],
+    }
+    r = client.post("/api/projects/core/contributions/target-report", json=report,
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["target_can_open_pr"] is False
+    assert saved["branches"] == [
+        {"name": "release", "merged_count": 9}, {"name": "trunk", "merged_count": 2}]
+
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.status_code == 200, read.text
+    row = read.json()["contributions"][0]
+    assert row["target_can_open_pr"] is False
+    assert row["branches"][0] == {"name": "release", "merged_count": 9}
+
+    # An older watcher sending neither new part is accepted, and nulls the PR answer.
+    older = client.post("/api/projects/core/contributions/target-report",
+                        json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                              "checked_at": checked},
+                        headers={"X-API-Key": key})
+    assert older.status_code == 200, older.text
+    assert older.json()["target_can_open_pr"] is None
+    assert older.json()["branches"] == [
+        {"name": "release", "merged_count": 9}, {"name": "trunk", "merged_count": 2}]
+
+
+def test_changing_the_target_clears_the_pr_answer_and_branch_list(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/target-report",
+                    json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                          "can_open_pr": True,
+                          "branches": [{"name": "trunk", "merged_count": 4}]},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    assert r.json()["branches"] == [{"name": "trunk", "merged_count": 4}]
+    other = "github.com/other/place"
+    changed = client.put("/api/projects/core/contributions",
+                         json={**_fork_body(), "target_repo": other}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["target_can_open_pr"] is None
+    assert changed.json()["branches"] == []
+
+
+def test_a_target_report_refuses_a_malformed_branch_entry(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    bad = client.post("/api/projects/core/contributions/target-report",
+                      json={"repo": REPO, "target_repo": TARGET, "readable": True,
+                            "branches": [{"name": "trunk", "merged_count": -1}]},
+                      headers={"X-API-Key": key})
+    assert bad.status_code == 422, bad.text
+
+
+def test_a_look_report_stores_and_returns_the_last_look(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    r = client.post("/api/projects/core/contributions/look-report",
+                    json={"repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+                          "looked_at": "2027-01-01T12:00:00+00:00", "failed": False,
+                          "behind": 3007, "conflict": True, "conflict_count": 3,
+                          "target_commit": "abc123"},
+                    headers={"X-API-Key": key})
+    assert r.status_code == 200, r.text
+    saved = r.json()
+    assert saved["last_look"]["behind"] == 3007
+    assert saved["last_look"]["conflict"] is True
+    assert saved["last_look"]["conflict_count"] == 3
+    assert saved["last_look"]["target_commit"] == "abc123"
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.status_code == 200, read.text
+    assert read.json()["contributions"][0]["last_look"]["behind"] == 3007
+
+    failed = client.post("/api/projects/core/contributions/look-report",
+                         json={"repo": REPO, "target_repo": TARGET,
+                               "target_branch": "trunk",
+                               "looked_at": "2027-01-01T12:30:00+00:00", "failed": True,
+                               "reason": "target fetch failed"},
+                         headers={"X-API-Key": key})
+    assert failed.status_code == 200, failed.text
+    look = failed.json()["last_look"]
+    assert look["failed"] is True
+    assert look["behind"] is None and look["conflict"] is None
+    assert look["reason"] == "target fetch failed"
+
+
+def test_a_look_report_forbids_extra_fields_and_free_text(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    extra = client.post("/api/projects/core/contributions/look-report",
+                        json={"repo": REPO, "target_repo": TARGET,
+                              "target_branch": "trunk", "failed": False, "behind": 1,
+                              "conflict": False, "login": "person"},
+                        headers={"X-API-Key": key})
+    assert extra.status_code == 422, extra.text
+    free = client.post("/api/projects/core/contributions/look-report",
+                       json={"repo": REPO, "target_repo": TARGET,
+                             "target_branch": "trunk", "failed": True,
+                             "reason": "fatal: repository not found"},
+                       headers={"X-API-Key": key})
+    assert free.status_code == 422, free.text
+
+
+def test_a_look_report_refuses_another_target_or_branch(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    key = _key(client, auth)
+    wrong_target = client.post("/api/projects/core/contributions/look-report",
+                               json={"repo": REPO, "target_repo": "github.com/other/place",
+                                     "target_branch": "trunk", "failed": False,
+                                     "behind": 1, "conflict": False},
+                               headers={"X-API-Key": key})
+    assert wrong_target.status_code == 422, wrong_target.text
+    wrong_branch = client.post("/api/projects/core/contributions/look-report",
+                               json={"repo": REPO, "target_repo": TARGET,
+                                     "target_branch": "develop", "failed": False,
+                                     "behind": 1, "conflict": False},
+                               headers={"X-API-Key": key})
+    assert wrong_branch.status_code == 422, wrong_branch.text
+    read = client.get("/api/projects/core/contributions", params={"repo": REPO}, headers=auth)
+    assert read.json()["contributions"][0]["last_look"] is None
+
+
+def test_a_look_report_needs_write_reach_and_a_stored_target(client, auth):
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    read_key = _key(client, auth, scopes=("read",))
+    body = {"repo": REPO, "target_repo": TARGET, "target_branch": "trunk",
+            "failed": False, "behind": 0, "conflict": False}
+    denied = client.post("/api/projects/core/contributions/look-report", json=body,
+                         headers={"X-API-Key": read_key})
+    assert denied.status_code == 404, denied.text
+    own = client.put("/api/projects/core/contributions",
+                     json={"repo": REPO, "method": "own"}, headers=auth)
+    assert own.status_code == 200, own.text
+    key = _key(client, auth)
+    refused = client.post("/api/projects/core/contributions/look-report", json=body,
+                          headers={"X-API-Key": key})
+    assert refused.status_code == 422, refused.text

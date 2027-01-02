@@ -14,8 +14,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import SpecFinding, SpecReview, SpecReviewSetting
+from app.models import Agent, Document, Item, SpecFinding, SpecReview, SpecReviewSetting
+from app.services import citations as cites
 from app.services import documents as docs
+from app.services import items as items_svc
 
 SEVERITIES = ("critical", "high", "medium", "low")
 AUTO_FILED = ("critical", "high")
@@ -69,12 +71,98 @@ def _items(name: str, value) -> list[str]:
     return items
 
 
+#: Tiers a spec review may run on (GRPH-3467): frontier or the hardest-task tier. Never cheap.
+REVIEW_TIERS = ("frontier", "s")
+
+
+def _shares_standing(agent: Agent, other: Agent | None, caps: dict) -> bool:
+    """True when `other` shares a key, or a vendor and model, with `agent`."""
+    if other is None:
+        return False
+    oc = other.capabilities if isinstance(other.capabilities, dict) else {}
+    return bool(
+        (other.api_key_id and other.api_key_id == agent.api_key_id) or (
+            oc.get("vendor") and oc.get("vendor") == caps.get("vendor")
+            and oc.get("model") == caps.get("model")))
+
+
+def _cited_items(db: Session, project_id: str, slug: str) -> list[Item]:
+    """Items this spec cites (`@item:`), the builders of the code the review checks."""
+    found: list[Item] = []
+    seen: set[str] = set()
+    for row in docs._spec_rows(db, project_id, slug):
+        for rec in cites.citation_rows(docs.body_text(row)):
+            if rec["target_kind"] != "item":
+                continue
+            item = items_svc.get_item(db, rec["target_ref"])
+            if item is None or item.project_id != project_id or item.id in seen:
+                continue
+            seen.add(item.id)
+            found.append(item)
+    return found
+
+
+def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent) -> tuple[str, bool]:
+    """`(model, independent)` for a review recorded by `agent` (GRPH-3467).
+
+    Refused (`Refused` 403/422) when the agent is on the cheap tier or declared none, when it
+    wrote the spec, or when it built an item the spec cites. Stored as NOT independent when it
+    shares a key, or a vendor and model, with an agent that wrote the spec or built an item
+    the spec cites: the review says so.
+    """
+    caps = agent.capabilities if isinstance(agent.capabilities, dict) else {}
+    tier = str(caps.get("tier") or "").strip().lower()
+    if tier not in REVIEW_TIERS:
+        raise errors.Refused(
+            422, f"a spec review runs on the frontier or hardest-task tier, not "
+                 f"{tier or 'an undeclared tier'!r}",
+            rule_id="spec_review.tier", hint="register the reviewer with tier frontier or s")
+    authors = {r.created_by for r in docs._spec_rows(db, project_id, slug) if r.created_by}
+    if agent.id in authors:
+        raise errors.Refused(
+            403, "the agent that wrote a spec does not review it",
+            rule_id="spec_review.not_the_author", hint="another agent takes this review")
+    cited = _cited_items(db, project_id, slug)
+    builders = {item.built_by for item in cited if item.built_by}
+    if agent.id in builders:
+        raise errors.Refused(
+            403, "the agent that built the code does not review it",
+            rule_id="spec_review.not_the_builder", hint="another agent takes this review")
+    independent = True
+    for other in (db.get(Agent, a) for a in authors | builders):
+        if _shares_standing(agent, other, caps):
+            independent = False
+    if independent and agent.api_key_id:
+        for item in cited:
+            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
+            if agent.api_key_id in recorded.values():
+                independent = False
+                break
+    return str(caps.get("model") or ""), independent
+
+
+def named_spec(db: Session, project_id: str, slug: str) -> str | None:
+    """The checked slug of an existing system spec in the project, or None."""
+    try:
+        name = docs._spec_slug(slug)
+    except errors.Validation:
+        return None
+    return name if docs._spec_rows(db, project_id, name) else None
+
+
 def record_review(db: Session, *, project_id: str, slug: str, commit: str,
                   sound: list[str] | None, not_checked: list[str] | None,
                   reviewer: str = "", findings: list[dict] | None = None,
                   model: str = "", independent: bool = False,
-                  not_true: list | None = None, decisions: list[str] | None = None) -> dict:
+                  not_true: list | None = None, decisions: list[str] | None = None,
+                  agent: Agent | None = None) -> dict:
     slug = docs._spec_slug(slug)
+    if agent is not None:
+        # GRPH-3467: an agent's review is judged on what the server knows of it, not on what
+        # it says of itself.
+        model, independent = _reviewer_standing(db, project_id=project_id, slug=slug,
+                                                agent=agent)
+        reviewer = agent.id
     sound_items = _items("sound", sound)
     unchecked = _items("not_checked", not_checked)
     if not (commit or "").strip():
@@ -90,8 +178,9 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         independent=bool(independent), not_true=_not_true(not_true),
         decisions=[str(d).strip() for d in (decisions or []) if str(d).strip()],
         section_hashes=_section_hashes(docs.body_text(rows[-1])))
-    db.add(row)
     parsed = _findings(findings)
+    row.submitted_fingerprints = [_fingerprint(f["severity"], f["summary"]) for f in parsed]
+    db.add(row)
     # Flush so the review row exists before findings reference it.
     db.flush()
     for f in parsed:
@@ -112,7 +201,49 @@ def record_review(db: Session, *, project_id: str, slug: str, commit: str,
         if f["severity"] in AUTO_FILED:
             _file_fix(db, finding)
     db.commit()
-    return _view(row)
+    return {**_view(row), **_read_scope(db, row)}
+
+
+def _finding_scope_row(f: SpecFinding, *, version_read: str | None = None) -> dict:
+    row = {"id": f.id, "severity": f.severity, "summary": f.summary,
+           "state": effective_state(f)}
+    if version_read is not None:
+        row["version_read"] = version_read
+    return row
+
+
+def _read_scope(db: Session, r: SpecReview) -> dict:
+    """What a review read and carried (GRPH-3469). With no earlier review every section was
+    read. After one, it read the sections whose text changed since that review plus every
+    finding still open. Open findings go in `rechecked`; only closed ones are carried
+    forward, marked with the version last read. A finding this review recorded again
+    (same fingerprint) is not carried."""
+    prev = db.scalars(select(SpecReview).where(
+        SpecReview.project_id == r.project_id, SpecReview.slug == r.slug,
+        SpecReview.created_at < r.created_at, SpecReview.id != r.id
+    ).order_by(SpecReview.created_at.desc())).first()
+    now = r.section_hashes or {}
+    empty = {"sections_read": sorted(h or "(introduction)" for h in now),
+             "rechecked": [], "carried_forward": [], "previous_version": None}
+    if prev is None:
+        return empty
+    then = prev.section_hashes or {}
+    read = sorted(h or "(introduction)" for h in set(now) | set(then)
+                  if now.get(h) != then.get(h))
+    older = db.scalars(select(SpecFinding).where(
+        SpecFinding.project_id == r.project_id, SpecFinding.slug == r.slug,
+        SpecFinding.review_id != r.id, SpecFinding.created_at <= r.created_at
+    ).order_by(SpecFinding.created_at, SpecFinding.id)).all()
+    submitted = set(r.submitted_fingerprints or [])
+    rechecked, carried = [], []
+    for f in older:
+        again = f.fingerprint in submitted
+        if effective_state(f) == "open" or again:
+            rechecked.append(_finding_scope_row(f))
+        else:
+            carried.append(_finding_scope_row(f, version_read=prev.spec_version))
+    return {"sections_read": read, "rechecked": rechecked, "carried_forward": carried,
+            "previous_version": prev.spec_version}
 
 
 def _fingerprint(severity: str, summary: str) -> str:
@@ -279,7 +410,7 @@ def security_review(db: Session, *, project_id: str, slug: str,
     rows = docs._spec_rows(db, project_id, slug)
     changed = (_changed_sections(db, project_id, slug, row)
                if rows and docs.spec_label(rows[-1]) != row.spec_version else [])
-    return {"title": "Security review", "status": "Reviewed", **_view(row),
+    return {"title": "Security review", "status": "Reviewed", **_view(row), **_read_scope(db, row),
             "current_version": docs.spec_label(rows[-1]) if rows else row.spec_version,
             "changed_sections": changed,
             "findings": [finding_view(f, details=include_details) for f in found]}
@@ -397,3 +528,26 @@ def set_review_required(db: Session, *, project_id: str, slug: str, required: bo
     row.set_at = datetime.now(timezone.utc)
     db.commit()
     return review_setting(db, project_id=project_id, slug=slug)
+
+
+def waiting(db: Session, *, project_id: str) -> dict:
+    """The specs whose security review is required and has not been made on their newest
+    version (GRPH-3468): what `gban fleet until --on spec-review` starts a reviewer for.
+
+    `{wanted: [{slug, spec_version}]}`, by slug. A spec whose newest review is on its newest
+    version is not waiting; one with no review is."""
+    slugs = sorted(set(db.scalars(select(Document.slug).where(
+        Document.project_id == project_id, Document.kind == docs.SYSTEM_SPEC,
+        Document.slug.is_not(None)))))
+    wanted: list[dict] = []
+    for slug in slugs:
+        rows = docs._spec_rows(db, project_id, slug)
+        if not rows or not review_setting(db, project_id=project_id, slug=slug)["required"]:
+            continue
+        version = docs.spec_label(rows[-1])
+        newest = db.scalars(select(SpecReview).where(
+            SpecReview.project_id == project_id, SpecReview.slug == slug
+        ).order_by(SpecReview.created_at.desc())).first()
+        if newest is None or newest.spec_version != version:
+            wanted.append({"slug": slug, "spec_version": version})
+    return {"wanted": wanted}
