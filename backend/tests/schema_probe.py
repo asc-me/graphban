@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import tempfile
 
 #: Set by the controller in `pytest_configure`; xdist workers inherit it through the
@@ -148,6 +149,27 @@ def judge(files, declared, full_run: bool) -> list[str]:
 
 def make_dir() -> str:
     return tempfile.mkdtemp(prefix="gb-schema-probe-")
+
+
+def claim_dir() -> str | None:
+    """Make sure `ENV_DIR` names a directory. Returns the path this call made (which the
+    caller must remove with `release_dir` when the session ends), or None when the
+    environment already supplied one — CI's, or the controller's, inherited by a worker.
+    A supplied directory is never ours to remove: the CI shards' merge job reads it."""
+    if os.environ.get(ENV_DIR):
+        return None
+    path = make_dir()
+    os.environ[ENV_DIR] = path
+    return path
+
+
+def release_dir(owned: str | None) -> None:
+    """Remove a directory `claim_dir` made. A no-op for None (not ours)."""
+    if not owned:
+        return
+    shutil.rmtree(owned, ignore_errors=True)
+    if os.environ.get(ENV_DIR) == owned:
+        del os.environ[ENV_DIR]
 
 
 # ---- the SQLite shards, judged together (GRPH-1968) -----------------------------------
