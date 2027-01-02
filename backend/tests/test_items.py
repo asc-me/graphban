@@ -591,6 +591,7 @@ FILERS = {
     "app/services/project_links.py": "test_project_link_specs.py",
     "app/services/project_sync_proposals.py": "test_project_sync_proposals.py",
     "app/services/requests.py": "test_request_triage_actions.py",
+    "app/services/negotiation_questions.py": "test_negotiation_questions.py",
     "app/services/spec_reviews.py": "test_spec_review_details.py",
     "app/services/suggestions.py": "test_prd_links.py",
     "app/services/triage.py": "test_triage_decisions.py",
