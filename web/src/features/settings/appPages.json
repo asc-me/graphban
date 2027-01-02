@@ -1,0 +1,87 @@
+{
+ "pages": [
+  {
+   "path": "tracker"
+  },
+  {
+   "path": "requests"
+  },
+  {
+   "path": "triage"
+  },
+  {
+   "path": "links"
+  },
+  {
+   "path": "oversight"
+  },
+  {
+   "path": "code"
+  },
+  {
+   "path": "stack"
+  },
+  {
+   "path": "rules",
+   "roles": [
+    "owner",
+    "admin"
+   ]
+  },
+  {
+   "path": "roadmap"
+  },
+  {
+   "path": "mcp-tools"
+  },
+  {
+   "path": "fleet"
+  },
+  {
+   "path": "outposts"
+  },
+  {
+   "path": "harness"
+  },
+  {
+   "path": "impact"
+  },
+  {
+   "path": "flow"
+  },
+  {
+   "path": "activity"
+  },
+  {
+   "path": "contributions"
+  },
+  {
+   "path": "live"
+  },
+  {
+   "path": "runs"
+  },
+  {
+   "path": "memory"
+  },
+  {
+   "path": "lessons"
+  },
+  {
+   "path": "prds"
+  },
+  {
+   "path": "feedback-kit"
+  },
+  {
+   "path": "settings/deployment/updates",
+   "roles": [
+    "owner",
+    "admin"
+   ]
+  },
+  {
+   "path": "settings/project/mcp"
+  }
+ ]
+}
