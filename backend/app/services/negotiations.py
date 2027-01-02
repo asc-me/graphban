@@ -32,7 +32,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.errors import NotFound, Validation
-from app.models import ContractClause, ContractNegotiation, ContractTurn, ProjectLink
+from app.models import ApiKey, ContractClause, ContractNegotiation, ContractTurn, ProjectLink
 
 SIDES = ("from", "to")
 VERBS = ("propose", "accept", "counter", "refuse")
@@ -299,3 +299,110 @@ def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed") ->
     neg.stopped_at = neg.updated_at = _now()
     neg.stop_reason = reason
     return True
+
+
+# ── The negotiation key (GRPH-3670) ────────────────────────────────────────────────────
+
+#: How long a negotiation key lasts if its turn is not taken.
+KEY_MINUTES = 20
+
+
+def side_project(link: ProjectLink, side: str) -> str:
+    """The project a side speaks for: `from` is the link's from project."""
+    _check_side(side)
+    return link.from_project_id if side == "from" else link.to_project_id
+
+
+def mint_key(db: Session, *, negotiation_id: str, side: str, user_id: str,
+             commit: bool = True) -> tuple[ApiKey, str]:
+    """Mint the key one side's agent takes its turn with. Returns `(row, plaintext)`.
+
+    Bound to this negotiation, this side and the round it is in. It reads as an ordinary
+    read key of the side's own project (and across the link only what the link's action list
+    allows), and its only write is `take_turn`. It carries no `gate` scope and no fleet role.
+    Refused unless it is that side's turn on an open negotiation.
+    """
+    from datetime import timedelta
+
+    from app.security.apikey import generate_api_key
+
+    _check_side(side)
+    neg = db.get(ContractNegotiation, negotiation_id)
+    if neg is None:
+        raise NotFound(f"no negotiation {negotiation_id}")
+    if neg.state not in TURN_STATES or neg.turn_side != side:
+        raise Validation(f"it is not the {side} side's turn")
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None or link.removed_at is not None:
+        raise NotFound(f"no live link {neg.link_id}")
+    row, plaintext = generate_api_key(
+        db, user_id, f"negotiation {neg.id} {side}", ["read", "write"],
+        side_project(link, side), None, origin="negotiation", roles=[], commit=False)
+    row.expires_at = _now() + timedelta(minutes=KEY_MINUTES)
+    row.negotiation_id, row.negotiation_side = neg.id, side
+    row.negotiation_round = neg.rounds
+    if commit:
+        db.commit()
+        db.refresh(row)
+    else:
+        db.flush()
+    return row, plaintext
+
+
+def view(db: Session, *, negotiation_id: str, side: str) -> dict:
+    """What a side reads before its turn: the clauses with their turns, which wait for
+    `side`, the shared work, the action list for `side`, and the contract it started from."""
+    from app.models import Item, Link
+    from app.security import authz
+    from app.services import project_links
+
+    _check_side(side)
+    neg = db.get(ContractNegotiation, negotiation_id)
+    if neg is None:
+        raise NotFound(f"no negotiation {negotiation_id}")
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None:
+        raise NotFound(f"no link {neg.link_id}")
+    all_turns = turns(db, neg.id)
+    by_clause: dict[int, list[dict]] = {}
+    for t in all_turns:
+        by_clause.setdefault(t.clause_id, []).append({
+            "round": t.round, "side": t.side, "verb": t.verb, "text": t.text,
+            "reason": t.reason})
+    rows = clauses(db, neg.id)
+    mine, theirs = side_project(link, side), side_project(link, _other(side))
+    # The other project's ticket text is only read when the link's action list allows it,
+    # the same check get_item_details goes through; otherwise the id alone is given.
+    via = authz.link_side(db, mine, theirs)
+    may_read = via is not None and "read_tickets" in authz.side_actions(*via)
+    ours = {i for i in db.scalars(select(Item.id).where(Item.project_id == mine))}
+    others = {i: (t, s) for i, t, s in db.execute(
+        select(Item.id, Item.title, Item.status).where(Item.project_id == theirs))}
+    shared = []
+    for lk in db.scalars(select(Link).where(Link.project_id.in_([mine, theirs]))):
+        for near, far in ((lk.a, lk.b), (lk.b, lk.a)):
+            if near in ours and far in others:
+                entry = {"item": near, "other_item": far, "type": lk.type}
+                if may_read:
+                    entry["other_title"], entry["other_status"] = others[far]
+                shared.append(entry)
+    actions = link.forward_actions if side == "from" else link.back_actions
+    base = project_links.load_contract(db, link, missing="soft")
+    return {
+        "id": neg.id, "link_id": link.id, "side": side, "state": neg.state,
+        "turn_side": neg.turn_side, "your_turn": neg.turn_side == side,
+        "rounds": neg.rounds,
+        "your_project": mine, "other_project": theirs,
+        "clauses": [{
+            "id": c.id, "position": c.position, "text": c.text, "state": c.state,
+            "written_by_side": c.written_by_side, "accepted_by": list(c.accepted_by or []),
+            "waiting_for_you": waiting_for(c, side),
+            "turns": by_clause.get(c.id, [])} for c in rows],
+        "waiting_for_you": [c.id for c in rows if waiting_for(c, side)],
+        "shared_work": shared,
+        "link_actions": list(actions or []),
+        "starting_contract": (None if base is None else {
+            "id": base.id, "version": base.version,
+            "body": project_links._documents().body_text(base)}),
+        "base_contract_version": neg.base_contract_version,
+    }

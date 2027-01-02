@@ -100,6 +100,7 @@ function renderSettings() {
         <ProjectProvider>
           <Routes>
             <Route path="/settings/*" element={<SettingsView />} />
+            <Route path="/p/:tag/links/new" element={<p>link setup page</p>} />
           </Routes>
         </ProjectProvider>
       </MemoryRouter>
@@ -172,34 +173,21 @@ it("shows no raw user or key id in any row", async () => {
   expect(text).toContain("Linked by an API key");
 });
 
-it("shows the dashed box with no links, and its button opens the link dialog", async () => {
+it("shows the dashed box with no links, and its button opens the link setup page", async () => {
   projectLinks.mockResolvedValue({ results: [] });
   renderSettings();
   const box = await screen.findByTestId("links-empty");
   expect(within(box).getByText("Not linked to any project")).toBeInTheDocument();
   expect(within(box).getByText(/CORE's agents can only reach CORE/)).toBeInTheDocument();
-  await userEvent.click(within(box).getByRole("button", { name: "Link to another project" }));
-  expect(await screen.findByTestId("create-project-link-dialog")).toBeInTheDocument();
+  await userEvent.click(within(box).getByRole("button", { name: "Link a project" }));
+  expect(await screen.findByText("link setup page")).toBeInTheDocument();
 });
 
-it("adds an outgoing link to a project this person can write, and shows a refusal", async () => {
+it("\"Link a project\" at the top of the panel opens the link setup page", async () => {
   renderSettings();
-  const user = userEvent.setup();
   await screen.findByTestId("links-outgoing");
-  await user.click(screen.getAllByRole("button", { name: "Link to another project" })[0]!);
-  const select = await screen.findByLabelText("Project to link");
-  expect(within(select).getByRole("option", { name: "Other (OTHR)" })).toBeInTheDocument();
-  expect(within(select).queryByRole("option", { name: "Read only (RO)" })).toBeNull();
-  expect(within(select).queryByRole("option", { name: "Core (CORE)" })).toBeNull();
-
-  createProjectLink.mockRejectedValue(new Error(JSON.stringify({
-    detail: "missing membership: write on project secret",
-    rule_id: "project_links.write",
-  })));
-  await user.selectOptions(select, "other");
-  await user.click(screen.getByRole("button", { name: "Add outgoing link" }));
-  expect(createProjectLink).toHaveBeenCalledWith("core", "other");
-  expect(await screen.findByText("missing membership: write on project secret")).toBeInTheDocument();
+  await userEvent.click(screen.getAllByRole("button", { name: "Link a project" })[0]!);
+  expect(await screen.findByText("link setup page")).toBeInTheDocument();
 });
 
 it("asks in a dialog before removing: Keep link sends nothing, Remove link deletes", async () => {
@@ -242,14 +230,6 @@ it("does not read a links reply with no results list as no links", async () => {
   renderSettings();
   expect(await screen.findByText("The links reply did not say whether any links exist.")).toBeInTheDocument();
   expect(screen.queryByText("Not linked to any project")).toBeNull();
-});
-
-it("does not say there is nothing to link when memberships failed", async () => {
-  myMemberships.mockRejectedValue(new Error(JSON.stringify({ detail: "memberships unavailable" })));
-  renderSettings();
-  await userEvent.click((await screen.findAllByRole("button", { name: "Link to another project" }))[0]!);
-  expect(await screen.findByText("memberships unavailable")).toBeInTheDocument();
-  expect(screen.queryByText("You have write access on no other project.")).toBeNull();
 });
 
 it("shows \"no contract\" for a link without one and links to the reader for a link with one (GRPH-3014)", async () => {

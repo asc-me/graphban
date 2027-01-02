@@ -508,6 +508,17 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3467).",
          "enforced", _src("app/security/authz.py", "_spec_review_refused"), "code",
          risk="standard"),
+    Rule("keys.negotiation_limited", "build",
+         "A negotiation key takes only its own side's turn",
+         "A key minted for one contract negotiation and one side reads like a normal read key "
+         "of its own project (and in the other project only what the link's action list "
+         "allows), reads its negotiation with get_negotiation and takes that side's turn with "
+         "take_turn. Every other write, and any tool added later, is refused by name; it never "
+         "carries `gate` or a fleet role, reaches only /api/mcp, and ends when its turn is "
+         "stored, the negotiation stops, or after 20 minutes. Text from the other project is "
+         "returned as material (GRPH-3670).",
+         "enforced", _src("app/security/authz.py", "_negotiation_refused"), "code",
+         risk="standard"),
     Rule("spec_review.tier", "build", "A spec review never runs on the cheap tier",
          "record_spec_review refuses an agent that declared no tier or a tier other than "
          "frontier or the hardest-task tier (GRPH-3467).",

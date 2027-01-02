@@ -2558,6 +2558,14 @@ class ApiKey(Base):
     #: (`authz.require_spec_review_key_call`). Dies with its seat (`verify_api_key`).
     spec_review_seat_id: Mapped[str | None] = mapped_column(String, nullable=True)
     spec_review_slug: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: A NEGOTIATION key (GRPH-3670, P174): bound to one contract negotiation, one side of it
+    #: and the round it was minted in. It takes that side's turn and nothing else, and
+    #: authenticates no one once the turn is stored, the negotiation stops, or it expires
+    #: (`authz.require_negotiation_key_call`, `apikey.negotiation_key_alive`). Frozen ids, not
+    #: ForeignKeys, for the reason `prd_id` gives.
+    negotiation_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    negotiation_side: Mapped[str | None] = mapped_column(String, nullable=True)
+    negotiation_round: Mapped[int | None] = mapped_column(Integer, nullable=True)
     #: The WATCHER key (GRPH-3426, P163 "Keys"): the whole-server arbiter watcher's key. It
     #: belongs to no project (`project_id` NULL does NOT mean "every project" for it), never
     #: expires or idles out, and reaches only `/api/arbiter` (`deps.ARBITER_WATCHER_KEY_ROUTES`).
