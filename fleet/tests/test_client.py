@@ -317,7 +317,7 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure"}
+                 "post_contribution_failure", "post_contribution_opened"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -367,7 +367,7 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure"}
+                 "post_contribution_failure", "post_contribution_opened"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

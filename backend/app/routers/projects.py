@@ -897,6 +897,30 @@ def _contribution_person(
     return get_current_user(request=request, authorization=authorization, db=db)
 
 
+#: GRPH-3567, P170. Sending a prepared contribution to its target is a signed-in writer's
+#: act; an agent or API key cannot press Send.
+CONTRIBUTION_SEND_RULE = "project.contribution_send_person_only"
+
+
+def _contribution_sender(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person writer; an API key is refused by name before any project lookup."""
+    bearer = _bearer(authorization)
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(
+            403,
+            "sending a contribution to its target is a person's act: a signed-in project "
+            "writer presses Send on the preview, and an API key cannot",
+            rule_id=CONTRIBUTION_SEND_RULE,
+            hint="a signed-in writer presses Send on the Contributions page",
+        )
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
 def _contribution_reader(
     request: Request,
     authorization: str | None = Header(default=None),
@@ -1008,6 +1032,76 @@ def create_contribution_request(
     try:
         saved = contributions_svc.request_contribution(
             db, project_id, body.repo, body.items, requested_by=user.id,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionSend(BaseModel):
+    """The person sends one exact prepared preview (GRPH-3567, P170)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/send")
+def send_contribution_request(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionSend,
+    db: Session = Depends(get_db),
+    user: User = Depends(_contribution_sender),
+):
+    """A signed-in writer presses Send on one prepared contribution preview (GRPH-3567).
+
+    Stores the approved branch, target commit, title, description and target branch. An
+    API key or agent is refused as not a person before any project lookup. The watcher
+    opens exactly this preview; a later preview that differs needs Send again.
+    """
+    authz.require_writable(db, user.id, project_id)
+    try:
+        saved = contributions_svc.approve_contribution(
+            db, project_id, contribution_id, repo=body.repo, approved_by=user.id,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionOpenedReport(BaseModel):
+    """The target pull request the watcher opened for an approved preview (GRPH-3567)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    pr_number: int = Field(ge=1)
+    pr_url: str
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/opened")
+def report_contribution_opened(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionOpenedReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher confirms the target PR it opened for an approved contribution (GRPH-3567).
+
+    Marks the contribution `opened` with its PR number and link in the same transaction, so
+    its file versions count as sent. Refuses an unapproved preview or one that changed since
+    Send: press Send again. A repeated report for the same Send preserves the first.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_contribution_opened(
+            db, project_id, contribution_id, repo=body.repo,
+            pr_number=body.pr_number, pr_url=body.pr_url,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e

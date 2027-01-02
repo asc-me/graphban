@@ -1451,6 +1451,45 @@ def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
     return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
 
 
+def _approval_matches(row: Contribution, setting: RepoContribution | None = None) -> bool:
+    """Whether the stored Send press is for this contribution's current preview and target.
+
+    A preview re-reported after Send differs here, so it is not opened until a person
+    presses Send again (GRPH-3567). `failed` and `requested` have nothing ready to open.
+    The current repository setting's target is compared too: changing the target branch
+    after Send invalidates the press until another Send.
+    """
+    if row.approved_at is None or row.status not in ("prepared", "opened"):
+        return False
+    if not row.branch or not row.target_commit or row.title is None:
+        return False
+    target_repo = (setting.target_repo if setting is not None else row.target_repo) or ""
+    target_branch = (setting.target_branch if setting is not None else row.target_branch) or ""
+    return (
+        (row.approved_branch or "") == (row.branch or "")
+        and (row.approved_target_commit or "") == (row.target_commit or "")
+        and (row.approved_title or "") == (row.title or "")
+        and (row.approved_description or "") == (row.description or "")
+        and (row.approved_target_repo or "") == target_repo
+        and (row.approved_target_branch or "") == target_branch
+    )
+
+
+def _approval_view(row: Contribution) -> dict | None:
+    if row.approved_at is None:
+        return None
+    return {
+        "by": row.approved_by,
+        "at": _aware(row.approved_at).isoformat(),
+        "branch": row.approved_branch or "",
+        "target_commit": row.approved_target_commit or "",
+        "title": row.approved_title or "",
+        "description": row.approved_description or "",
+        "target_repo": row.approved_target_repo or "",
+        "target_branch": row.approved_target_branch or "",
+    }
+
+
 def contribution_view(db: Session, row: Contribution) -> dict:
     """The public shape of a contribution request and its prepared preview."""
     from app.config import settings
@@ -1493,6 +1532,11 @@ def contribution_view(db: Session, row: Contribution) -> dict:
         "failure_reason": row.failure_reason or "",
         "box_urls": [settings.app_base_url] if settings.app_base_url else [],
         "file_versions": _contribution_versions(db, row),
+        "approval": _approval_view(row),
+        "approved": _approval_matches(row, row_for(db, row.project_id, row.repo)),
+        "pr_number": row.pr_number,
+        "pr_url": row.pr_url,
+        "opened_at": _aware(row.opened_at).isoformat() if row.opened_at else None,
         "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
         "prepared_at": _aware(row.prepared_at).isoformat() if row.prepared_at else None,
     }
@@ -1702,18 +1746,72 @@ def _contribution_for_report(
     return row
 
 
-def record_contribution_opened(
+def approve_contribution(
     db: Session, project_id: str, contribution_id: str, *, repo: str,
+    approved_by: str | None = None,
 ) -> dict:
-    """Confirm that the target PR opened for this prepared branch.
+    """A signed-in person presses Send on one exact prepared preview (GRPH-3567).
 
-    Only a successful opening makes its versions eligible for squash resolution.
-    Repeated confirmations preserve the original preview and versions.
+    Stores the branch, target commit, title, description and target with the press. Only a
+    prepared contribution can be sent. A later preview that differs from this snapshot is
+    not opened until another press replaces it.
     """
     row = _contribution_for_report(db, project_id, contribution_id, repo)
-    if row.status not in ("prepared", "opened"):
+    if row.status == "opened":
+        raise Validation("this contribution is already opened; prepare a new request to send more")
+    if row.status != "prepared":
+        raise Validation("only a prepared contribution can be sent")
+    if not row.branch or not row.target_commit or row.title is None:
+        raise Validation("a contribution needs a prepared preview before it can be sent")
+    setting = row_for(db, project_id, row.repo)
+    row.approved_at = utcnow()
+    row.approved_by = approved_by
+    row.approved_branch = row.branch
+    row.approved_target_commit = row.target_commit
+    row.approved_title = row.title
+    row.approved_description = row.description or ""
+    row.approved_target_repo = (
+        (setting.target_repo if setting is not None else row.target_repo) or "")
+    row.approved_target_branch = (
+        (setting.target_branch if setting is not None else row.target_branch) or "")
+    db.flush()
+    return contribution_view(db, row)
+
+
+def record_contribution_opened(
+    db: Session, project_id: str, contribution_id: str, *, repo: str,
+    pr_number: int | None = None, pr_url: str | None = None,
+) -> dict:
+    """Confirm the target PR opened for this approved prepared branch.
+
+    Marks the contribution `opened` in the same transaction as its PR number and link, which
+    makes its versions eligible for squash resolution. A repeated confirmation preserves the
+    original preview, PR and versions. Only an approved preview that has not changed since
+    Send can be opened; an unapproved contribution is refused.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        return contribution_view(db, row)
+    if row.status != "prepared":
         raise Validation("only a prepared contribution can be opened")
+    if not _approval_matches(row, row_for(db, project_id, row.repo)):
+        raise Validation(
+            "the contribution has no matching person's Send on this preview; "
+            "press Send again before opening its target pull request"
+        )
+    if pr_number is None or pr_url is None:
+        raise Validation("an opened contribution needs its pull request number and link")
+    if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
+        raise Validation("pr_number must be a positive integer")
+    link = str(pr_url or "").strip()
+    if not link or len(link) > 500 or any(ch.isspace() for ch in link):
+        raise Validation("pr_url must be one pull request link")
+    if not link.startswith(("https://", "http://")):
+        raise Validation("pr_url must start with https:// or http://")
     row.status = "opened"
+    row.pr_number = pr_number
+    row.pr_url = link
+    row.opened_at = utcnow()
     db.flush()
     return contribution_view(db, row)
 

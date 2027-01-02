@@ -5978,8 +5978,27 @@ export interface ContributionRequest {
   failure_reason?: string;
   /** Exact file versions in the preview, retained after the target PR opens. */
   file_versions: Record<string, string>;
+  /** The preview snapshot a signed-in person sent (GRPH-3567), when one was sent. */
+  approval?: ContributionApproval | null;
+  /** True when the stored Send is for this exact preview and target. */
+  approved?: boolean;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  opened_at?: string | null;
   created_at: string | null;
   prepared_at: string | null;
+}
+
+/** The exact preview and target a person sent (GRPH-3567). */
+export interface ContributionApproval {
+  by: string | null;
+  at: string;
+  branch: string;
+  target_commit: string;
+  title: string;
+  description: string;
+  target_repo: string;
+  target_branch: string;
 }
 
 /** Release story (GRPH-3767): one card per ticket, from `release-story.json`. */

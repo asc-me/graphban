@@ -523,3 +523,177 @@ def test_a_look_report_needs_write_reach_and_a_stored_target(client, auth):
     refused = client.post("/api/projects/core/contributions/look-report", json=body,
                           headers={"X-API-Key": key})
     assert refused.status_code == 422, refused.text
+
+
+# ---- Sending an approved preview and opening its target PR (GRPH-3567, P170) ----------------
+
+def _ready_request(client, auth, *, title="Ready work"):
+    """A prepared contribution request with one preview, ready for Send."""
+    from app.db import SessionLocal
+    from app.models import Project, utcnow
+    from app.services import items as items_svc
+
+    assert client.put("/api/projects/core/contributions", json=_fork_body(),
+                      headers=auth).status_code == 200
+    db = SessionLocal()
+    try:
+        project = db.get(Project, "core")
+        project.repo_url = REPO
+        db.commit()
+        item = items_svc.create_item(
+            db, title=title, description="GRPH-1 adds it.", project_id="core")
+        item.status = "done"
+        item.done_at = utcnow()
+        db.commit()
+        key = item.key
+    finally:
+        db.close()
+    created = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [key]}, headers=auth)
+    assert created.status_code == 200, created.text
+    request_id = created.json()["id"]
+    preview = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/preview",
+        json={
+            "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+            "target_commit": "c" * 40,
+            "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
+            "size": 2, "title": title, "description": "Adds it in plain words.",
+            "file_versions": {"work.py": "a" * 40},
+        },
+        headers=auth,
+    )
+    assert preview.status_code == 200, preview.text
+    return request_id
+
+
+def test_an_api_key_that_tries_to_send_a_contribution_is_refused(client, auth):
+    """Acceptance: an agent or API key that tries to approve is refused."""
+    request_id = _ready_request(client, auth)
+    key = _key(client, auth)
+    for headers in ({"X-API-Key": key}, {"Authorization": f"Bearer {key}"}):
+        r = client.post(
+            f"/api/projects/core/contributions/requests/{request_id}/send",
+            json={"repo": REPO}, headers=headers)
+        assert r.status_code == 403, (headers, r.text)
+        assert r.json()["rule_id"] == "project.contribution_send_person_only"
+        assert "signed-in project writer presses Send" in r.json()["detail"]
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approval"] is None
+    assert listed[0]["approved"] is False
+
+    sent = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO}, headers=auth)
+    assert sent.status_code == 200, sent.text
+    saved = sent.json()
+    assert saved["approved"] is True
+    assert saved["approval"]["branch"] == "gbfleet/contribute/" + request_id
+    assert saved["approval"]["target_commit"] == "c" * 40
+    assert saved["approval"]["title"] == "Ready work"
+    assert saved["approval"]["description"] == "Adds it in plain words."
+    assert saved["approval"]["target_repo"] == TARGET
+    assert saved["approval"]["target_branch"] == "trunk"
+    assert saved["approval"]["by"]
+
+
+def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(client, auth):
+    request_id = _ready_request(client, auth)
+    key = _key(client, auth)
+    path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 42,
+            "pr_url": "https://github.com/upstream/project/pull/42"}
+    # An API key reporting an opened PR without a person's Send is refused.
+    refused = client.post(path, json=body, headers={"X-API-Key": key})
+    assert refused.status_code == 422, refused.text
+    assert "Send" in refused.text
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {}
+
+    assert client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO}, headers=auth).status_code == 200
+    opened = client.post(path, json=body, headers={"X-API-Key": key})
+    assert opened.status_code == 200, opened.text
+    saved = opened.json()
+    assert saved["status"] == "opened"
+    assert saved["pr_number"] == 42
+    assert saved["pr_url"] == body["pr_url"]
+    assert saved["opened_at"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": ["a" * 40]}
+
+    # The same Send reported twice keeps the first PR and does not replace versions.
+    again = client.post(path, json={**body, "pr_number": 99,
+                                    "pr_url": "https://github.com/upstream/project/pull/99"},
+                        headers={"X-API-Key": key})
+    assert again.status_code == 200, again.text
+    assert again.json()["pr_number"] == 42
+    assert again.json()["pr_url"] == body["pr_url"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": ["a" * 40]}
+
+
+@pytest.mark.parametrize("field,value", [
+    ("branch", "gbfleet/contribute/other"),
+    ("title", "A different title"),
+    ("description", "A different description."),
+])
+def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
+        client, auth, field, value):
+    request_id = _ready_request(client, auth)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 7,
+            "pr_url": "https://github.com/upstream/project/pull/7"}
+    assert client.post(send_path, json={"repo": REPO}, headers=auth).status_code == 200
+
+    changed = {
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "target_commit": "c" * 40,
+        "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
+        "size": 2, "title": "Ready work", "description": "Adds it in plain words.",
+        "file_versions": {"work.py": "a" * 40},
+    }
+    changed[field] = value
+    preview = client.post(preview_path, json=changed, headers=auth)
+    assert preview.status_code == 200, preview.text
+    assert preview.json()["approved"] is False
+
+    refused = client.post(opened_path, json=body, headers=auth)
+    assert refused.status_code == 422, refused.text
+    assert "Send" in refused.text
+
+    # A new press on the changed preview opens it.
+    assert client.post(send_path, json={"repo": REPO}, headers=auth).status_code == 200
+    opened = client.post(opened_path, json=body, headers=auth)
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["status"] == "opened"
+
+
+def test_changing_the_target_branch_after_send_needs_another_send(client, auth):
+    request_id = _ready_request(client, auth)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 8,
+            "pr_url": "https://github.com/upstream/project/pull/8"}
+    assert client.post(send_path, json={"repo": REPO}, headers=auth).status_code == 200
+    changed = client.put("/api/projects/core/contributions",
+                         json={**_fork_body(), "target_branch": "release"}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    refused = client.post(opened_path, json=body, headers=auth)
+    assert refused.status_code == 422, refused.text
+
+    resent = client.post(send_path, json={"repo": REPO}, headers=auth)
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["approval"]["target_branch"] == "release"
+    opened = client.post(opened_path, json=body, headers=auth)
+    assert opened.status_code == 200, opened.text

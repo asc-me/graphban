@@ -8,6 +8,7 @@ import {
   useContributionRequests,
   useContributions,
   useCreateContributionRequest,
+  useSendContributionRequest,
 } from "@/lib/queries";
 import type {
   ContributionReadyGroup,
@@ -30,7 +31,15 @@ function GroupHeading({ group }: { group: ContributionReadyGroup }) {
   );
 }
 
-function RequestCard({ request }: { request: ContributionRequest }) {
+function RequestCard({
+  request,
+  onSend,
+  sending,
+}: {
+  request: ContributionRequest;
+  onSend: (request: ContributionRequest) => void;
+  sending: boolean;
+}) {
   const preview = request.preview;
   return (
     <section
@@ -83,7 +92,34 @@ function RequestCard({ request }: { request: ContributionRequest }) {
             </p>
           </div>
           <p className="mt-2 font-mono text-xs text-muted">{preview.branch}</p>
+          {request.status === "prepared" && !request.approved && (
+            <button
+              type="button"
+              data-testid={`send-contribution-${request.id}`}
+              className="mt-3 rounded border px-3 py-1 text-sm disabled:opacity-50"
+              disabled={sending}
+              onClick={() => onSend(request)}
+            >
+              {sending ? "Sending…" : "Send to target"}
+            </button>
+          )}
+          {request.status === "prepared" && request.approved && (
+            <p
+              data-testid={`contribution-sent-${request.id}`}
+              className="mt-3 text-sm text-muted"
+            >
+              Sent to the watcher; waiting for the target pull request.
+            </p>
+          )}
         </>
+      )}
+      {request.status === "opened" && request.pr_url && (
+        <p data-testid={`contribution-opened-${request.id}`} className="mt-3 text-sm">
+          Opened as{" "}
+          <a className="text-accent underline" href={request.pr_url} target="_blank" rel="noreferrer">
+            pull request #{request.pr_number ?? ""}
+          </a>
+        </p>
       )}
       {request.dependencies.length > 0 && (
         <div
@@ -109,8 +145,10 @@ export function ContributionsView() {
   const contributionsQ = useContributions(activeId);
   const requestsQ = useContributionRequests(activeId);
   const createRequest = useCreateContributionRequest(activeId);
+  const sendRequest = useSendContributionRequest(activeId);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
 
   const sendsAnywhere = contributionsQ.isSuccess
     && hasSendingRepository(contributionsQ.data?.contributions);
@@ -147,6 +185,18 @@ export function ContributionsView() {
       setSelected(new Set());
     } catch (exc) {
       setActionError((exc as Error).message);
+    }
+  };
+
+  const send = async (request: ContributionRequest) => {
+    setActionError(null);
+    setSendingId(request.id);
+    try {
+      await sendRequest.mutateAsync({ contributionId: request.id, repo: request.repo });
+    } catch (exc) {
+      setActionError((exc as Error).message);
+    } finally {
+      setSendingId(null);
     }
   };
 
@@ -228,7 +278,12 @@ export function ContributionsView() {
         <div className="mt-8 space-y-4">
           <h2 className="text-base font-medium">Prepared contributions</h2>
           {requests.map((request) => (
-            <RequestCard key={request.id} request={request} />
+            <RequestCard
+              key={request.id}
+              request={request}
+              onSend={(picked) => void send(picked)}
+              sending={sendingId === request.id}
+            />
           ))}
         </div>
       )}

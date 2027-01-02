@@ -1557,7 +1557,10 @@ def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
     assert saved["file_versions"] == expected
     assert {entry["path"] for entry in saved["preview"]["files"]} == set(expected)
     assert contrib.sent_files(db, "core", REPO) == {}
-    contrib.record_contribution_opened(db, "core", req["id"], repo=REPO)
+    contrib.approve_contribution(db, "core", req["id"], repo=REPO, approved_by="u1")
+    contrib.record_contribution_opened(
+        db, "core", req["id"], repo=REPO, pr_number=7,
+        pr_url="https://github.com/upstream/project/pull/7")
     assert contrib.sent_files(db, "core", REPO) == {k: [v] for k, v in expected.items()}
 
 
@@ -1634,13 +1637,18 @@ def test_only_the_opened_contribution_supplies_versions_for_squash_resolution(cl
         return response.json()["files"]
 
     assert sent() == {}
-    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.approve_contribution(db, "core", first["id"], repo=REPO, approved_by="u1")
+    contrib.record_contribution_opened(
+        db, "core", first["id"], repo=REPO, pr_number=11,
+        pr_url="https://github.com/upstream/project/pull/11")
     db.commit()
     assert sent() == {"work.py": [blob]}
     opened, = contrib.list_contributions(db, "core", status="opened")
     assert opened["file_versions"] == {"work.py": blob}
     assert opened["preview"]["files"][0]["path"] == "work.py"
-    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.record_contribution_opened(
+        db, "core", first["id"], repo=REPO, pr_number=11,
+        pr_url="https://github.com/upstream/project/pull/11")
     contrib.record_contribution_failure(db, "core", second["id"], repo=REPO, reason="failed")
     with pytest.raises(Validation, match="prepared"):
         contrib.record_contribution_opened(db, "core", second["id"], repo=REPO)

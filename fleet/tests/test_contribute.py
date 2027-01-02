@@ -326,19 +326,26 @@ def test_prepare_pending_reports_the_preview_and_file_versions(tmp_path, monkeyp
     assert payload["file_versions"] == {"a.py": blob}
 
 
-def test_the_watcher_cycle_prepares_contributions(monkeypatch, tmp_path):
+def test_the_watcher_cycle_prepares_and_opens_contributions(monkeypatch, tmp_path):
     calls: list[dict] = []
+    opened: list[dict] = []
 
     def prepare_pending(client, **kwargs):
         calls.append(kwargs)
         return ["req123"]
 
+    def open_approved(client, **kwargs):
+        opened.append(kwargs)
+        return ["req456"]
+
     monkeypatch.setattr(watcher.contribute, "prepare_pending", prepare_pending)
+    monkeypatch.setattr(watcher.contribute, "open_approved", open_approved)
     monkeypatch.setattr(upstream_sync, "notice_targets", lambda *a, **kw: [])
     saved = watcher.target_report_cycle(
         object(), repo=tmp_path, event=watcher.TARGET_MOVED, log=lambda _line: None)
     assert saved is None
     assert calls and calls[0]["repo"] == tmp_path
+    assert opened and opened[0]["repo"] == tmp_path
 
 
 def _simple_repos(tmp_path: Path, target_files: dict[str, str] | None = None):
@@ -695,3 +702,163 @@ def test_preview_keeps_an_android_link_and_code_indentation(tmp_path, monkeypatc
     assert "https://developer.android.com/p/guide" in preview["description"]
     assert "  b: 2" in preview["description"]
     assert "UNB-1" not in preview["description"]
+
+
+
+# ---- Sending to the target: the watcher opens only the approved preview (GRPH-3567, P170) ----
+
+
+def _approved_request(preview: dict, request_id: str = "req123") -> dict:
+    return {
+        "id": request_id,
+        "repo": REPO,
+        "status": "prepared",
+        "target_repo": TARGET,
+        "target_branch": "trunk",
+        "preview": preview,
+        "approved": True,
+        "approval": {
+            "by": "u_person",
+            "at": "2027-01-02T12:00:00+00:00",
+            "branch": preview["branch"],
+            "target_commit": preview["target_commit"],
+            "title": preview["title"],
+            "description": preview["description"],
+            "target_repo": TARGET,
+            "target_branch": "trunk",
+        },
+    }
+
+
+class _OpenClient:
+    def __init__(self, requests: list[dict], settings: list[dict]):
+        self.requests = requests
+        self.settings = settings
+        self.posted: list[dict] = []
+
+    project_id = "core"
+    base_url = "http://box.local"
+
+    def get_contribution_requests(self, project, *, repo=None, status=None):
+        assert (project, repo, status) == ("core", REPO, "prepared")
+        return {"requests": self.requests}
+
+    def get_contributions(self, project, *, repo=None):
+        assert project == "core"
+        return {"contributions": self.settings}
+
+    def post_contribution_opened(self, **payload):
+        self.posted.append(payload)
+        return {"id": payload["request_id"], "status": "opened"}
+
+
+class _GhDone:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _prepared_for_open(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "GRPH-1: add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "GRPH-1", "title": "GRPH-1: Add feature",
+                               "description": "Adds it."}], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    return repo, preview
+
+
+def test_open_approved_opens_one_pr_for_the_approved_preview(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[dict] = []
+    prs: list[dict] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            prs.append({"number": 5,
+                        "html_url": "https://github.com/upstream/project/pull/5"})
+            return _GhDone(stdout=json.dumps(prs[-1]))
+        return _GhDone(stdout=json.dumps(prs))
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    create_args = created[0]
+    assert "repos/upstream/project/pulls" in create_args
+    joined = " ".join(create_args)
+    assert f"title={preview['title']}" in joined
+    assert "head=acme:gbfleet/contribute/req123" in joined
+    assert "base=trunk" in joined
+    assert client.posted == [{
+        "request_id": "req123", "repo": REPO, "pr_number": 5,
+        "pr_url": "https://github.com/upstream/project/pull/5", "project_id": "core",
+    }]
+    origin = _run(repo, "remote", "get-url", "origin")
+    head = _run(repo, "rev-parse", f"refs/heads/{preview['branch']}")
+    assert _run(Path(origin), "rev-parse", f"refs/heads/{preview['branch']}") == head
+
+    # The same Send reported again finds the existing open PR instead of opening another.
+    again = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert again == ["req123"]
+    assert len(created) == 1
+    assert len(client.posted) == 2
+    assert client.posted[1]["pr_number"] == 5
+
+
+def test_open_approved_refuses_without_a_person_send(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["approval"] = None
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+
+
+@pytest.mark.parametrize("field,value,phrase", [
+    ("branch", "gbfleet/contribute/other", "prepared branch"),
+    ("target_commit", "d" * 40, "target commit"),
+    ("title", "Different title", "title"),
+    ("description", "Different words.", "description"),
+])
+def test_open_approved_refuses_a_preview_that_changed_after_send(
+        tmp_path, monkeypatch, field, value, phrase):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["preview"] = {**preview, field: value}
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    lines: list[str] = []
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+    assert any(phrase in line for line in lines)
+
+
+def test_open_approved_refuses_a_changed_target_branch(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting(target_branch="release")])
+    lines: list[str] = []
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+    assert any("target branch" in line for line in lines)

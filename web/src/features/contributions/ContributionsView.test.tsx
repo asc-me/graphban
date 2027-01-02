@@ -23,6 +23,39 @@ const contributions = vi.fn(
 const requests = vi.fn(
   async (..._a: unknown[]): Promise<{ requests: ContributionRequest[] }> => ({ requests: [] }),
 );
+const sendRequest = vi.fn(
+  async (..._a: unknown[]): Promise<ContributionRequest> => ({
+    id: "req1",
+    repo: "github.com/acme/app",
+    status: "prepared",
+    target_repo: "github.com/upstream/project",
+    target_branch: "trunk",
+    items: [],
+    dependencies: [],
+    preview: {
+      title: "Add a feature",
+      description: "Adds the feature in plain words.",
+      files: [],
+      size: 0,
+      branch: "gbfleet/contribute/req1",
+      target_commit: "c".repeat(40),
+    },
+    file_versions: {},
+    approval: {
+      by: "u1",
+      at: "2027-01-02T12:00:00+00:00",
+      branch: "gbfleet/contribute/req1",
+      target_commit: "c".repeat(40),
+      title: "Add a feature",
+      description: "Adds the feature in plain words.",
+      target_repo: "github.com/upstream/project",
+      target_branch: "trunk",
+    },
+    approved: true,
+    created_at: null,
+    prepared_at: null,
+  }),
+);
 const createRequest = vi.fn(
   async (..._a: unknown[]): Promise<ContributionRequest> => ({
     id: "req1",
@@ -47,6 +80,7 @@ vi.mock("@/lib/api", () => ({
     contributions: (...a: unknown[]) => contributions(...a),
     contributionRequests: (...a: unknown[]) => requests(...a),
     createContributionRequest: (...a: unknown[]) => createRequest(...a),
+    sendContributionRequest: (...a: unknown[]) => sendRequest(...a),
   },
 }));
 
@@ -111,6 +145,7 @@ beforeEach(() => {
   requests.mockReset();
   requests.mockResolvedValue({ requests: [] });
   createRequest.mockReset();
+  sendRequest.mockReset();
 });
 
 describe("Contributions route", () => {
@@ -323,5 +358,76 @@ describe("ContributionsView", () => {
         "No repository in this project sends work to another one.",
       ),
     );
+  });
+
+  const previewRequest = (overrides: Partial<ContributionRequest> = {}): ContributionRequest => ({
+    id: "req1",
+    repo: "github.com/acme/app",
+    status: "prepared",
+    target_repo: "github.com/upstream/project",
+    target_branch: "trunk",
+    items: [{ id: "GRPH-1", title: "Add a feature" }],
+    dependencies: [],
+    preview: {
+      title: "Add a feature",
+      description: "Adds the feature in plain words.",
+      files: [{ path: "src/a.py", additions: 3, deletions: 1 }],
+      size: 4,
+      branch: "gbfleet/contribute/req1",
+      target_commit: "c".repeat(40),
+    },
+    file_versions: { "src/a.py": "a".repeat(40) },
+    approval: null,
+    approved: false,
+    created_at: null,
+    prepared_at: null,
+    ...overrides,
+  });
+
+  it("sends the exact prepared preview when a person presses Send", async () => {
+    requests.mockResolvedValue({ requests: [previewRequest()] });
+    sendRequest.mockResolvedValue(previewRequest({ approved: true }));
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("send-contribution-req1"));
+    await waitFor(() =>
+      expect(sendRequest).toHaveBeenCalledWith("core", "req1", "github.com/acme/app"),
+    );
+  });
+
+  it("says a sent preview is waiting for the watcher and needs Send again when changed", async () => {
+    requests.mockResolvedValue({
+      requests: [
+        previewRequest({ approved: true }),
+        previewRequest({ id: "req2", approved: false }),
+      ],
+    });
+    show();
+    expect(await screen.findByTestId("contribution-sent-req1")).toHaveTextContent(
+      "waiting for the target pull request",
+    );
+    expect(screen.queryByTestId("send-contribution-req1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("send-contribution-req2")).toBeInTheDocument();
+  });
+
+  it("shows the opened target pull request link", async () => {
+    requests.mockResolvedValue({
+      requests: [
+        previewRequest({
+          status: "opened",
+          approved: true,
+          pr_number: 42,
+          pr_url: "https://github.com/upstream/project/pull/42",
+        }),
+      ],
+    });
+    show();
+    const opened = await screen.findByTestId("contribution-opened-req1");
+    expect(opened).toHaveTextContent("#42");
+    expect(opened.querySelector("a")).toHaveAttribute(
+      "href",
+      "https://github.com/upstream/project/pull/42",
+    );
+    expect(screen.queryByTestId("send-contribution-req1")).not.toBeInTheDocument();
   });
 });

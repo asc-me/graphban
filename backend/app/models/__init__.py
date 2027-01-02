@@ -6424,6 +6424,23 @@ class Contribution(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     prepared_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True)
+    #: A signed-in person pressed Send on one exact preview (GRPH-3567). The snapshot is
+    #: what the watcher may open; a later preview that differs is not opened until another
+    #: press replaces this snapshot.
+    approved_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
+    approved_by: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_target_commit: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_title: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    approved_target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The target PR the watcher opened for the approved preview (GRPH-3567).
+    pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    pr_url: Mapped[str | None] = mapped_column(String, nullable=True)
+    opened_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class ContributionSentFile(Base):

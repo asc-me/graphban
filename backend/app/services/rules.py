@@ -667,6 +667,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "writing with a 403 naming this rule; any other member is refused too (GRPH-3555).",
          "enforced", _src("app/routers/projects.py", "_contribution_person"), "code",
          risk="standard"),
+    Rule("project.contribution_send_person_only", "build",
+         "A person presses Send on a contribution preview",
+         "Only a signed-in project writer can approve a prepared contribution preview "
+         "through POST /api/projects/{id}/contributions/requests/{contribution_id}/send. "
+         "An agent API key is refused with a 403 naming this rule, and the watcher opens "
+         "only the exact approved preview (GRPH-3567).",
+         "enforced", _src("app/routers/projects.py", "_contribution_sender"), "code",
+         risk="standard"),
     Rule("keys.arbiter_watcher_limited", "build",
          "The arbiter watcher's key reaches only its four calls",
          "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "
