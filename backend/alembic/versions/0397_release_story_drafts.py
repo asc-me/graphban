@@ -3,7 +3,7 @@
 Adds `release_story_drafts`: one row per (project, version) with its state, how many tickets are
 done, the drafted cards and the tickets a person edited. Reversible.
 
-Revision ID: 0396
+Revision ID: 0397
 Revises: 0396
 """
 from typing import Sequence, Union

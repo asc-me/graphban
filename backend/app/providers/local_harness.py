@@ -87,9 +87,10 @@ _HINTS = {
 }
 
 
-def call_timeout() -> float:
+def call_timeout(seconds: float | None = None) -> float:
     """The server's wait for one bridge call: always above the bridge's own timeout."""
-    return max(float(settings.llm_timeout_seconds), BRIDGE_TIMEOUT + _MARGIN)
+    budget = float(settings.llm_timeout_seconds if seconds is None else seconds)
+    return max(budget, BRIDGE_TIMEOUT + _MARGIN)
 
 
 def _bridge_error(exc: httpx.HTTPStatusError, model: str, endpoint: str):
@@ -128,14 +129,15 @@ class LocalHarnessChat:
             h["Authorization"] = f"Bearer {self.api_key}"
         return h
 
-    def _post(self, messages: list[dict], *, json_mode: bool = False) -> str:
+    def _post(self, messages: list[dict], *, json_mode: bool = False,
+              timeout: float | None = None) -> str:
         body: dict = {"model": self.model, "messages": messages}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         with provider_errors("local harness", model=self.model, endpoint=self.base_url):
             for attempt in range(1, BUSY_ATTEMPTS + 1):
                 r = httpx.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                               json=body, timeout=httpx.Timeout(call_timeout(), connect=5.0))
+                               json=body, timeout=httpx.Timeout(call_timeout(timeout), connect=5.0))
                 if attempt == BUSY_ATTEMPTS or not _is_busy(r):
                     break
                 _sleep(_busy_wait(r))
@@ -167,11 +169,11 @@ class LocalHarnessChat:
                               endpoint=self.base_url)
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
+             temperature: float | None = None, timeout: float | None = None) -> str:
         user = f"Project context:\n{context}\n\nQuestion: {question}" if context else question
         messages = ([{"role": "system", "content": system}] if system else []) + [
             {"role": "user", "content": user}]
-        return self._post(messages)
+        return self._post(messages, timeout=timeout)
 
 
 class LocalHarnessExtractor:

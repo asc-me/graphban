@@ -16,20 +16,26 @@ from app.providers.base import _tagged, require_answer
 from app.providers.toolcall import ToolCall, ToolResult, ToolSpec, ToolTurn
 
 
-def _timeout() -> httpx.Timeout:
-    return httpx.Timeout(settings.llm_timeout_seconds, connect=5.0)
+def _budget(seconds: float | None = None) -> float:
+    return float(settings.llm_timeout_seconds if seconds is None else seconds)
 
 
-def _check_deadline(deadline: float, *, endpoint: str, model: str) -> None:
-    """Enforce `llm_timeout_seconds` as a WALL-CLOCK budget across a whole streamed call.
+def _timeout(seconds: float | None = None) -> httpx.Timeout:
+    return httpx.Timeout(_budget(seconds), connect=5.0)
+
+
+def _check_deadline(deadline: float, *, endpoint: str, model: str,
+                    seconds: float | None = None) -> None:
+    """Enforce the call's WALL-CLOCK budget across a whole streamed call.
 
     httpx's timeout is per-read, so a stream that keeps sending tokens resets it on every
     chunk and one call ran 365s while the span said ok. A partial answer is never returned
     as ok: this raises the same retryable error a read timeout becomes, so the span records
     ok=false and the failover/retry path runs."""
+    budget = _budget(seconds)
     if time.monotonic() > deadline:
         raise _tagged(errors.Unavailable(
-            f"{endpoint or 'openai-compat'} exceeded the {settings.llm_timeout_seconds}s total "
+            f"{endpoint or 'openai-compat'} exceeded the {budget}s total "
             f"deadline for model {model!r}",
             hint="the model is generating too slowly (reasoning on?); this one IS worth "
                  "retrying, or raise LLM_TIMEOUT_SECONDS",
@@ -60,7 +66,7 @@ class OpenAICompatChat:
         return h
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
+             temperature: float | None = None, timeout: float | None = None) -> str:
         """Full completion as a string — assembled from the STREAM, not a blocking POST.
 
         A non-streaming completion returns nothing until the whole generation finishes,
@@ -69,8 +75,9 @@ class OpenAICompatChat:
         `grill_apply` is the worst case — gets severed mid-thought. Streaming makes the
         first byte immediate, so only the *total* duration matters, while callers keep
         the identical `-> str` contract."""
+        extra = {} if timeout is None else {"timeout": timeout}
         text = "".join(self.stream(system=system, context=context, question=question,
-                                   temperature=temperature))
+                                   temperature=temperature, **extra))
         # Blank is a failure, not an answer (see `EmptyAnswer`). Whether the stream reached
         # `[DONE]` is the one fact that separates "the model said nothing" from "something
         # upstream cut the stream" — the live case was the latter.
@@ -84,9 +91,9 @@ class OpenAICompatChat:
     last_stream_complete: bool = False
 
     def stream(self, *, system: str, context: str, question: str,
-               temperature: float | None = None):
+               temperature: float | None = None, timeout: float | None = None):
         self.last_stream_complete = False
-        deadline = time.monotonic() + settings.llm_timeout_seconds
+        deadline = time.monotonic() + _budget(timeout)
         # include_usage was already the tool-session convention (AL-179); the plain
         # stream is where most spend happens, and the tail chunk costs nothing extra.
         # A compat endpoint that rejects the field would surface here as a provider
@@ -99,11 +106,12 @@ class OpenAICompatChat:
                   "stream": True, "stream_options": {"include_usage": True},
                   **({"temperature": temperature} if temperature is not None else {}),
                   **self.extra_body},
-            timeout=_timeout(),
+            timeout=_timeout(timeout),
         ) as r:
             r.raise_for_status()
             for line in r.iter_lines():
-                _check_deadline(deadline, endpoint=self.base_url, model=self.model)
+                _check_deadline(deadline, endpoint=self.base_url, model=self.model,
+                                seconds=timeout)
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[len("data:"):].strip()

@@ -192,7 +192,7 @@ class ChatModel(Protocol):
     # classifier that returns a different verdict for identical input makes approval
     # depend on WHEN it ran. Providers that cannot honour it ignore it.
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str: ...
+             temperature: float | None = None, timeout: float | None = None) -> str: ...
 
 
 @runtime_checkable

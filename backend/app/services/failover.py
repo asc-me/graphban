@@ -188,10 +188,12 @@ class FailoverChat(_CredentialChain[ChatModel]):
     """
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
+             temperature: float | None = None, timeout: float | None = None) -> str:
         kwargs = {"system": system, "context": context, "question": question}
         if temperature is not None:
             kwargs["temperature"] = temperature
+        if timeout is not None:
+            kwargs["timeout"] = timeout
         return self._run(lambda model: model.chat(**kwargs))
 
 

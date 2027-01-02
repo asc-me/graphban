@@ -1,8 +1,8 @@
 """Starting, watching, stopping and saving a release story draft (GRPH-3779).
 
-Sabotage: drop the `running` early return in `start`, or stop tagging the call in `make_ask`, or
-drop the `mark_interrupted` call in main's lifespan, or skip `_draft_check`; the matching test
-fails.
+Sabotage: drop the `running` early return in `start`, or stop tagging the call in `make_ask`,
+or stop passing the batch timeout to `chat.chat`, or drop the `mark_interrupted` call in
+main's lifespan, or skip `_draft_check`; the matching test fails.
 """
 from __future__ import annotations
 
@@ -23,15 +23,16 @@ class FakeChat:
     """A chat model that answers every ticket in the prompt with a card."""
 
     def __init__(self):
-        self.calls, self.tags = 0, []
+        self.calls, self.tags, self.timeouts = 0, [], []
         self.only: set[str] | None = None
 
-    def chat(self, *, system, context, question):
+    def chat(self, *, system, context, question, timeout=None):
         import json
         import re
 
         self.calls += 1
         self.tags.append((llm_meter.feature_var.get(), llm_meter.project_var.get()))
+        self.timeouts.append(timeout)
         cards = []
         for n, key in enumerate(re.findall(r"<<<TICKET (\S+) \(data\)", question)):
             cards.append({"ticket": key, "group": rs.UNDER_THE_HOOD, "title": f"Drafted {key}",
@@ -88,14 +89,9 @@ def test_a_start_saves_a_ready_draft_of_95_cards(client, auth, proj, db, fake, m
 def test_the_call_uses_the_project_chat_model_tagged_and_with_the_batch_limit(
         client, auth, proj, db, fake, monkeypatch):
     _items(db, proj, 12, monkeypatch)
-    seen = []
-    real = rsd._ask_bounded
-    monkeypatch.setattr(rsd, "_ask_bounded",
-                        lambda ask, prompt, seconds: (seen.append(seconds),
-                                                      real(ask, prompt, seconds))[1])
     assert _start(client, auth, proj).status_code == 202
     assert fake.calls == 2  # two batches of at most ten
-    assert set(seen) == {rsd.BATCH_SECONDS}
+    assert set(fake.timeouts) == {rsd.BATCH_SECONDS}
     assert set(fake.tags) == {(runs.FEATURE, proj)}
 
 
@@ -141,9 +137,13 @@ def test_a_restart_marks_a_running_draft_failed(client, auth, proj, db):
     db.add(ReleaseStoryDraft(project_id=proj, version="x", state="running", cards=[],
                              edited=[], commits=[]))
     db.commit()
-    assert runs.mark_interrupted(db) == 1
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app):  # lifespan, as a new process start would run it
+        pass
+    db.expire_all()
     row = db.query(ReleaseStoryDraft).one()
-    db.refresh(row)
     assert row.state == "failed" and "restarted" in row.error
     assert runs.mark_interrupted(db) == 0
 

@@ -67,11 +67,13 @@ def _json_of(text: str):
 
 def make_ask(chat, project_id: str):
     """`ask(prompt, timeout=seconds)` over the project's chat model, tagged for the AI-call
-    record. `timeout` is the batch's own limit; the caller ends a call that passes it."""
+    record. `timeout` is the batch's own limit and is passed to `chat.chat`, so the provider
+    waits that long rather than `llm_timeout_seconds`; `_ask_bounded` still ends a hung call."""
 
     def ask(prompt: str, *, timeout: float):
         with llm_meter.llm_context(feature=FEATURE, project_id=project_id):
-            return _json_of(chat.chat(system=SYSTEM, context="", question=prompt))
+            return _json_of(chat.chat(system=SYSTEM, context="", question=prompt,
+                                      timeout=timeout))
 
     return ask
 
