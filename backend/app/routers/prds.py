@@ -410,6 +410,10 @@ def _final_check_out(db: Session, prd) -> dict:
             "final_check_stale": state["stale"], "unresolved_rules": state["unresolved_rules"]}
 
 
+#: A key that can read the project but not write it is refused the final check by this rule.
+FINAL_CHECK_WRITE_RULE = "spec_review.final_check_needs_write"
+
+
 @router.get("/{prd_id}/final-check")
 def prd_final_check(prd_id: str, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
@@ -432,10 +436,20 @@ def prd_record_final_check(prd_id: str, payload: FinalCheckIn, db: Session = Dep
     its own spec only."""
     slug = payload.slug
     if isinstance(who, ApiKey):
-        writable = authz.key_writable_ids(db, who)
-        prd = prd_svc.get_prd(db, prd_id, project_ids=writable)
-        if prd is None or prd.project_id not in writable:
-            raise HTTPException(404, "prd not found")
+        # The key's own reach decides, before anything is read or stored (GRPH-3415): a PRD
+        # outside the projects it reads is absent, one it can only read needs write, and a
+        # key limited to one PRD records that PRD's check only.
+        readable = authz.key_readable_ids(db, who)
+        prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
+        if prd is None or prd.project_id not in readable:
+            raise HTTPException(404, f"no such prd: {prd_id}")
+        if prd.project_id not in authz.key_writable_ids(db, who):
+            raise Refused(403, "write access on the project is required to record a final check",
+                          rule_id=FINAL_CHECK_WRITE_RULE)
+        if who.prd_id and who.prd_id != prd.id:
+            raise Refused(403, f"api key {who.name!r} is limited to PRD {who.prd_id} and "
+                          f"cannot record the final check of {prd.key}",
+                          rule_id=authz.PRD_KEY_RULE)
         recorded_by = f"agent:{who.name or who.id}"
         if who.spec_review_seat_id:
             if slug and spec_reviews_svc.named_spec(db, prd.project_id, slug) != who.spec_review_slug:

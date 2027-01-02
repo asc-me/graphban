@@ -893,6 +893,8 @@ def _path_ids(ids):
         "project_id": ids["project"],
         "rec_id": str(ids["rec"]),
         "item_id": str(ids["item"]),
+        # POST /api/prds/{prd_id}/final-check takes a key (GRPH-3475): aim it at the PRD.
+        "prd_id": str(ids["prd"]),
         "request_id": str(ids["request"]),
         "rule_id": str(ids["rule"]),
         "proposal_id": str(ids["proposal"]),

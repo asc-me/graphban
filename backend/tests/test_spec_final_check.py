@@ -240,7 +240,31 @@ def test_a_read_only_key_cannot_record_the_final_check(client, auth, db, pid):
     key = _key(client, auth, pid, name="reader", scopes=("read",))
     r = client.post(f"/api/prds/{prd.id}/final-check", headers={"X-API-Key": key},
                     json={"commit": COMMIT, "verdicts": [_match()]})
-    assert r.status_code == 404, r.text
+    assert r.status_code == 403 and "write access on the project is required" in r.text
+    assert db.query(SpecFinalCheck).count() == 0
+
+
+def test_a_key_for_another_project_is_told_the_prd_does_not_exist(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
+    key = _key(client, auth, other, name="elsewhere")
+    r = client.post(f"/api/prds/{prd.key}/final-check", headers={"X-API-Key": key},
+                    json={"commit": COMMIT, "verdicts": [_match()]})
+    # 404, not "needs write": a key that cannot read the project learns nothing about it.
+    assert r.status_code == 404 and "no such prd" in r.text, r.text
+    assert db.query(SpecFinalCheck).count() == 0
+
+
+def test_a_key_limited_to_another_prd_cannot_record_the_final_check(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    other = prd_svc.create_prd(db, title="Other", project_id=pid, body=BODY)
+    r = client.post("/api/api-keys", headers=auth, json={
+        "name": "one-prd", "prd_id": other.id, "scopes": ["read", "write"]})
+    assert r.status_code == 201, r.text
+    refused = client.post(f"/api/prds/{prd.id}/final-check",
+                          headers={"X-API-Key": r.json()["plaintext"]},
+                          json={"commit": COMMIT, "verdicts": [_match()]})
+    assert refused.status_code == 403 and refused.json()["rule_id"] == "keys.prd_limited"
     assert db.query(SpecFinalCheck).count() == 0
 
 

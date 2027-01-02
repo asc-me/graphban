@@ -535,6 +535,13 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3467).",
          "enforced", _src("app/services/spec_reviews.py", "_reviewer_standing"), "code",
          risk="standard"),
+    Rule("spec_review.final_check_needs_write", "build",
+         "Recording a final check needs project write",
+         "POST /api/prds/{id}/final-check is refused to a key that can read the PRD's project "
+         "but not write it (GRPH-3475). A key that cannot read the project is told the PRD "
+         "does not exist.",
+         "enforced", _src("app/routers/prds.py", "prd_record_final_check"), "code",
+         risk="standard"),
     Rule("spec_review.seat_only", "build", "Only a spec-review seat records a spec review",
          "record_spec_review is refused to a key with no spec_review_seat_id, and to a call "
          "that names an agent not registered on the calling key (GRPH-3467).",
