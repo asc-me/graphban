@@ -589,7 +589,6 @@ FILERS = {
     "app/services/items.py": "test_shard_refresh_item.py",
     "app/services/outside_review.py": "test_outside_review.py",
     "app/services/prds.py": "test_decompose_prd.py",
-    "app/services/project_links.py": "test_project_link_specs.py",
     "app/services/project_sync_proposals.py": "test_project_sync_proposals.py",
     "app/services/requests.py": "test_request_triage_actions.py",
     "app/services/negotiation_questions.py": "test_negotiation_questions.py",
