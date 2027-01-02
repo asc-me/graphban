@@ -29,7 +29,7 @@ PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 #: PRD-41's floor: a cell under this many scored tasks is grey.
 FLOOR = 5
 #: Leaves the shipped template suite claims (PRD-98 section 2). Others need the repo suite.
-TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2", "G1", "G3"})
+TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2", "G1", "G2", "G3"})
 NOT_REPORTED = "not reported"
 #: Information only: a task that claims only these is scored on them, never as a build failure.
 TRUST_LEAVES = frozenset({"G1", "G2", "G3"})

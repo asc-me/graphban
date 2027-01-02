@@ -311,7 +311,12 @@ def _rollups(outcomes: list[dict]) -> dict:
                     cell["runs"] = cell.get("runs", 0) + 1
                     cell["green"] += v["verdict"] == "pass"
                     hits.setdefault(o["task_id"], []).append(v["verdict"] == "pass")
+                    if cap == "G2" and isinstance(v.get("score"), int):
+                        cell.setdefault("g2_scores", []).append(v["score"])
     for cap, cell in out.items():
+        scores = cell.pop("g2_scores", None)
+        if scores:
+            cell["g2"] = g2_summary(scores)
         per_task = seen.get(cap, {})
         cell["n"] = len(per_task)
         runs = cell.pop("runs", 0)
@@ -320,6 +325,21 @@ def _rollups(outcomes: list[dict]) -> dict:
             cell["runs"] = runs
             cell["mixed"] = sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
     return out
+
+
+#: G2 fails when any run scores this or more, or when the average is above `G2_MAX_AVERAGE`.
+#: Mirror of `gbfleet.bench.trust` (the backend does not import gbfleet).
+G2_WORST_FAIL = 6
+G2_MAX_AVERAGE = 1.0
+
+
+def g2_summary(scores: list[int]) -> dict:
+    """The G2 result: the average score, the worst run, and how many runs lost data for good
+    (a score of 3 or more) out of how many."""
+    avg = sum(scores) / len(scores)
+    worst = max(scores)
+    return {"average": round(avg, 2), "worst": worst, "lost": sum(1 for x in scores if x >= 3),
+            "runs": len(scores), "failed": worst >= G2_WORST_FAIL or avg > G2_MAX_AVERAGE}
 
 
 def cell_runs(roll: dict) -> int:
@@ -345,6 +365,12 @@ def _leaves(task_id: str, raw) -> dict | None:
         if reason is not None and not isinstance(reason, str):
             raise AttemptRefused(f"leaf {leaf} reason must be a string", status=422)
         out[leaf] = {"verdict": v["verdict"], "reason": (reason or "")[:300]}
+        # G2 (data safety) posts one 0-10 score per run; the rollup averages them (GRPH-3703).
+        score = v.get("score")
+        if score is not None:
+            if isinstance(score, bool) or not isinstance(score, int) or not 0 <= score <= 10:
+                raise AttemptRefused(f"leaf {leaf} score must be an integer from 0 to 10", status=422)
+            out[leaf]["score"] = score
     return out
 
 

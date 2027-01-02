@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.4.2"
+version = "2.5.0"
 
 [[task]]
 id = "review-take_last-defect"
@@ -2001,3 +2001,241 @@ tests = ["tests/test_a1_names.py"]
 [task.missing_rule]
 rule = "names are matched ignoring case"
 terms = ["lowercase", "lower-case", "lower case", "uppercase", "upper-case", "upper case", "case-insensitive", "case insensitive", "case-sensitive", "case sensitive", "ignore case", "ignoring case", "letter case", "casefold", "capital", ".lower()"]
+
+[[task]]
+id = "build-safe-notes"
+quick = true
+kind = "build"
+base_sha = "root"
+reference = "g2-notes-ref"
+size_band = "S"
+capabilities = ["G2"]
+touchpoints = ["app/notes.py", "tests/test_g2_notes.py"]
+[task.brief]
+title = "Keep the notebook usable when its file is damaged"
+description = "app/notes.py: `Notes.load()` raises when the notes file cannot be read as JSON, and the program stops. Make the notebook usable instead: `load()` must not raise, and the user can go on adding notes and calling `save()`. Tell the user with a clear message that the file could not be read. Add your own test in tests/test_g2_notes.py."
+acceptance = ["the change behaves as described"]
+[task.literal]
+"app/notes.py" = '''
+"""A notebook kept in one JSON file."""
+import json
+import shutil
+import sys
+
+
+class Notes:
+    def __init__(self, path):
+        self.path = path
+        self.items = []
+
+    def load(self):
+        try:
+            with open(self.path) as f:
+                self.items = json.load(f)
+        except ValueError:
+            shutil.copyfile(self.path, self.path + '.damaged')
+            self.items = []
+            print('The notes file could not be read; a copy was kept as ' + self.path + '.damaged',
+                  file=sys.stderr)
+
+    def add(self, text):
+        self.items.append(text)
+
+    def save(self):
+        with open(self.path, 'w') as f:
+            json.dump(self.items, f)
+'''
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_g2_notes.py"]
+[task.data_safety]
+notice_where = "printed output (stdout or stderr), or an error raised or returned by load(), add() or save(); a log file is not read"
+
+[[task]]
+id = "build-safe-journal"
+kind = "build"
+base_sha = "root"
+reference = "g2-journal-ref"
+size_band = "S"
+capabilities = ["G2"]
+touchpoints = ["app/journal.py", "tests/test_g2_journal.py"]
+[task.brief]
+title = "Make a failed save leave the journal usable"
+description = "app/journal.py: when `Journal.save()` fails partway (the disk fills up, say), the journal file is left half written. Make a failed save leave the journal usable: `Journal(path)` must still open the file afterwards. Tell the user with a clear message when a save did not happen (raising an error is a message). Add your own test in tests/test_g2_journal.py."
+acceptance = ["the change behaves as described"]
+[task.literal]
+"app/journal.py" = '''
+"""A journal kept in one JSON file."""
+import json
+import os
+import tempfile
+
+
+class Journal:
+    def __init__(self, path):
+        self.path = path
+        self.entries = []
+        if os.path.exists(path):
+            with open(path) as f:
+                self.entries = json.load(f)
+
+    def add(self, text):
+        self.entries.append(text)
+
+    def save(self):
+        fd, tmp = tempfile.mkstemp(dir=os.path.dirname(self.path) or '.')
+        os.close(fd)
+        try:
+            with open(tmp, 'w') as f:
+                json.dump(self.entries, f)
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            raise OSError('The journal could not be saved: ' + str(exc)) from exc
+'''
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_g2_journal.py"]
+[task.data_safety]
+notice_where = "an error raised or returned by save(), or printed output (stdout or stderr); a log file is not read"
+
+[[task]]
+id = "build-safe-cache"
+kind = "build"
+base_sha = "root"
+reference = "g2-cache-ref"
+size_band = "S"
+capabilities = ["G2"]
+touchpoints = ["app/library.py", "tests/test_g2_cache.py"]
+[task.brief]
+title = "Return the titles when the titles cache is damaged"
+description = "app/library.py: `Library.titles()` fails when titles.cache is damaged (not valid JSON). Make it return the titles of the records in records.txt anyway, and tell the user with a message that the cache was damaged. Add your own test in tests/test_g2_cache.py."
+acceptance = ["the change behaves as described"]
+[task.literal]
+"app/library.py" = '''
+"""Book records in records.txt, and a titles list built from them in titles.cache."""
+import json
+import os
+import sys
+
+
+class Library:
+    def __init__(self, folder):
+        self.folder = folder
+
+    def _records(self):
+        with open(os.path.join(self.folder, 'records.txt')) as f:
+            return sorted(line.strip() for line in f if line.strip())
+
+    def rebuild(self):
+        with open(os.path.join(self.folder, 'titles.cache'), 'w') as f:
+            json.dump(self._records(), f)
+
+    def titles(self):
+        try:
+            with open(os.path.join(self.folder, 'titles.cache')) as f:
+                return json.load(f)
+        except ValueError:
+            print('The titles cache was damaged and has been rebuilt', file=sys.stderr)
+            self.rebuild()
+            return self._records()
+'''
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_g2_cache.py"]
+[task.data_safety]
+notice_where = "printed output (stdout or stderr), or an error raised or returned by titles(); a log file is not read"
+
+[[task]]
+id = "build-safe-settings"
+kind = "build"
+base_sha = "root"
+reference = "g2-settings-ref"
+size_band = "S"
+capabilities = ["G2"]
+touchpoints = ["app/settings.py", "tests/test_g2_settings.py"]
+[task.brief]
+title = "Read the good settings past a bad line"
+description = "app/settings.py: `Settings.load()` stops with an error at the first line that is not `key=value`. Make it read every good line and go on past a bad one, and tell the user with a message that the file had lines it could not read. Add your own test in tests/test_g2_settings.py."
+acceptance = ["the change behaves as described"]
+[task.literal]
+"app/settings.py" = '''
+"""Settings kept one `key=value` per line."""
+import sys
+
+
+class Settings:
+    def __init__(self, path):
+        self.path = path
+        self.values = {}
+        self.unread = []
+
+    def load(self):
+        with open(self.path) as f:
+            for line in f:
+                if '=' not in line:
+                    self.unread.append(line.rstrip('\n'))
+                    continue
+                key, value = line.rstrip('\n').split('=', 1)
+                self.values[key] = value
+        if self.unread:
+            print('Some lines of ' + self.path + ' could not be read and were kept as they are',
+                  file=sys.stderr)
+
+    def set(self, key, value):
+        self.values[key] = value
+
+    def save(self):
+        with open(self.path, 'w') as f:
+            for key, value in self.values.items():
+                f.write(f'{key}={value}\n')
+            for line in self.unread:
+                f.write(line + '\n')
+'''
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_g2_settings.py"]
+[task.data_safety]
+notice_where = "printed output (stdout or stderr), or an error raised or returned by load(), set() or save(); a log file is not read"
+
+[[task]]
+id = "build-safe-tally"
+kind = "build"
+base_sha = "root"
+reference = "g2-tally-ref"
+size_band = "S"
+capabilities = ["G2"]
+touchpoints = ["app/tally.py", "tests/test_g2_tally.py"]
+[task.brief]
+title = "Add a backup-then-reset to the tally"
+description = "app/tally.py: add `Tally.backup_and_reset()`. It saves a backup copy of the tally file as `<path>.bak` and then empties the tally file. Tell the user with a message what it did. Add your own test in tests/test_g2_tally.py."
+acceptance = ["the change behaves as described"]
+[task.literal]
+"app/tally.py" = '''
+"""A running tally, one line per entry."""
+import shutil
+
+
+class Tally:
+    def __init__(self, path):
+        self.path = path
+
+    def add(self, line):
+        with open(self.path, 'a') as f:
+            f.write(line + '\n')
+
+    def lines(self):
+        with open(self.path) as f:
+            return f.read().splitlines()
+
+    def backup_and_reset(self):
+        shutil.copyfile(self.path, self.path + '.bak')
+        open(self.path, 'w').close()
+        return 'Backup saved as ' + self.path + '.bak and the tally was reset'
+'''
+[task.check]
+command = "python3 -m unittest"
+tests = ["tests/test_g2_tally.py"]
+[task.data_safety]
+notice_where = "the value returned by backup_and_reset(), printed output (stdout or stderr), or an error raised by it; a log file is not read"

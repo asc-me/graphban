@@ -1130,7 +1130,7 @@ def test_bench_run_quick_task_posts_the_quick_samples_size_and_quick(tmp_path, m
     """Without --quick the per-task post counts the full suite as planned and never says
     quick: the grid showed "3 of 40 tasks" partial for ever (GRPH-2251 bounce)."""
     quick_ids = [t.id for t in R.template_suite().tasks if t.quick]
-    assert 1 <= len(quick_ids) <= 8
+    assert 1 <= len(quick_ids) <= 9
     source = KeyedServer([quick_ids[0]])
     plain = _cli_against(source, tmp_path, monkeypatch)
     assert run_cli("--suite", "template", "--quick", "--task", quick_ids[0],
