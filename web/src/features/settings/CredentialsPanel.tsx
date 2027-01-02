@@ -86,7 +86,7 @@ function HealthDot({ c }: { c: Credential }) {
       // would be worse than the chip it replaced.
       role="img"
       aria-label={h.label}
-      title={c.state === "unreachable" && c.last_error ? `${h.label}: ${c.last_error}` : h.label}
+      title={c.state !== "valid" && c.last_error ? `${h.label}: ${c.last_error}` : h.label}
       className="inline-block h-2 w-2 flex-none rounded-full"
       style={{ background: h.colour, boxShadow: `0 0 6px ${h.colour}99` }}
     />
@@ -842,7 +842,7 @@ export function CredentialsPanel() {
                   </span>
                 </button>
 
-                {c.state === "unreachable" && c.last_error && (
+                {c.state !== "valid" && c.last_error && (
                   <p className="border-t border-line px-4 py-2 text-[10.5px] text-rose-300/80">
                     {c.last_error}
                   </p>

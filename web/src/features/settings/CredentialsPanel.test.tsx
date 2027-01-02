@@ -257,6 +257,16 @@ describe("CredentialsPanel", () => {
     expect(await screen.findByText(/connection refused/)).toBeInTheDocument();
   });
 
+  it("shows the reason on a PENDING credential after Test connection (GRPH-3751)", async () => {
+    state.credentials = [cred({
+      state: "pending_validation",
+      last_error: "https://x/v1 is not an Ollama server. Use the type Custom (OpenAI-compat).",
+    })];
+    show();
+
+    expect(await screen.findByText(/is not an Ollama server/)).toBeInTheDocument();
+  });
+
   it("puts the tags on the RIGHT of the card", async () => {
     // Asserted on the class that does the pushing, which is admittedly brittle — but the
     // alternative was no coverage at all: dropping `ml-auto` passed all sixteen other tests,

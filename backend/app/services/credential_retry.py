@@ -215,13 +215,14 @@ def attempt(db: Session, credential_id: str, now: datetime | None = None) -> str
     if registry.kind(cred.kind) == "systemone":
         return _attempt_systemone(db, cred, api_key)
 
+    reasons: list[str] = []
     try:
-        known = probe.known_models(cred.kind, cred.base_url or "", api_key)
+        known = probe.known_models(cred.kind, cred.base_url or "", api_key, reasons=reasons)
+        exc_text = reasons[0] if reasons else ""
     except Exception as exc:  # noqa: BLE001 — a probe must never propagate into the loop
-        known, exc_text = None, str(exc)
+        known, exc_text = None, probe._scrub(str(exc), api_key)
+    if exc_text:
         _remember_miss(cred, exc_text)
-    else:
-        exc_text = ""
 
     if known is not None and (not cred.model or cred.model in known):
         cred.state = VALID
@@ -234,14 +235,14 @@ def attempt(db: Session, credential_id: str, now: datetime | None = None) -> str
         # It answered and does not have the model. Retrying cannot change that, so the budget
         # is spent immediately rather than five times over a settled answer.
         cred.state = UNREACHABLE
-        cred.last_error = f"{cred.kind} does not have model {cred.model!r}"
+        cred.last_error = probe.missing_model_message(cred.kind, cred.model, known)[:500]
         cred.next_attempt_at = None
         db.commit()
         return UNREACHABLE
 
-    if not cred.last_error:
+    if not exc_text:
         _remember_miss(
-            cred, exc_text or f"{cred.kind} at {cred.base_url or '(no endpoint)'} could not be asked")
+            cred, f"{cred.kind} at {cred.base_url or '(no endpoint)'} could not be asked")
     if cred.validation_attempts >= MAX_ATTEMPTS:
         # Budget spent. `next_attempt_at` is cleared so nothing reads this row as scheduled —
         # a row that says it will try again and will not is the thing this state prevents.
