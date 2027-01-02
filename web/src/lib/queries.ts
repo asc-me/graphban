@@ -742,11 +742,31 @@ export function useSpecReviewLevel(projectId: string) {
   });
 }
 
+/** What enforce would hold now, for every live spec (GRPH-3795). */
+export function useSpecEnforceHolds(projectId: string) {
+  return useQuery({
+    queryKey: ["spec-enforce-holds", projectId] as const,
+    queryFn: () => api.specEnforceHolds(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** Evidence, the Specs summary and what enforce would hold all change with the level. */
+function refreshSpecReviewReads(qc: ReturnType<typeof useQueryClient>, projectId: string) {
+  qc.invalidateQueries({ queryKey: ["spec-design-evidence", projectId] });
+  qc.invalidateQueries({ queryKey: ["spec-design-summary", projectId] });
+  qc.invalidateQueries({ queryKey: ["spec-enforce-holds", projectId] });
+}
+
 export function useSetSpecReviewLevel(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (level: "off" | "advise" | "enforce") => api.setSpecReviewLevel(projectId, level),
-    onSuccess: (saved) => qc.setQueryData(["spec-review-level", projectId], saved),
+    onSuccess: (saved) => {
+      qc.setQueryData(["spec-review-level", projectId], saved);
+      refreshSpecReviewReads(qc, projectId);
+    },
   });
 }
 
@@ -767,7 +787,10 @@ export function useAcceptSpecVerdictRisk(projectId: string, slug: string) {
   return useMutation({
     mutationFn: (v: { rule: string; reason: string; until: string }) =>
       api.acceptSpecVerdictRisk(projectId, slug, v.rule, v.reason, v.until),
-    onSuccess: () => qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) }),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.specSecurityReview(projectId, slug) });
+      refreshSpecReviewReads(qc, projectId);
+    },
   });
 }
 
