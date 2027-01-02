@@ -37,6 +37,7 @@ from pathlib import Path
 
 from gbfleet import until, until_delegate
 from gbfleet.scheduler import Scope
+from gbfleet.seat import TMPDIR_NOTE
 from gbfleet.seat import BOUND_INSTRUCTION, Seat, batch_of, instruction_for
 from gbfleet.until import _delegate_next
 from gbfleet.until_delegate import batch_mates
@@ -362,7 +363,7 @@ def test_the_declaration_still_rides_the_register_sentence(tmp_path: Path):
 def test_a_seat_that_is_not_a_batch_keeps_its_instruction(tmp_path: Path):
     plain = Seat(code="WORKER-A", server_url="http://s", api_key="k", item="A")
     expected = BOUND_INSTRUCTION.format(code="WORKER-A", worktree=str(tmp_path),
-                                        branch="gb/w", item="A")
+                                        branch="gb/w", item="A") + TMPDIR_NOTE
     assert instruction_for(plain, tmp_path, "gb/w") == expected
     lone = Seat(code="WORKER-A", server_url="http://s", api_key="k", item="A",
                 batch=(("A", "WORKER-A"),))

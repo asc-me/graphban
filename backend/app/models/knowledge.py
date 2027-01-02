@@ -390,3 +390,29 @@ class StackFirstSeen(Base):
     from_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     to_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     files: Mapped[list] = mapped_column(JSON, default=list)
+
+
+class SpecCauseDecision(Base):
+    """A person's answer on one possible cause (GRPH-3736, P176).
+
+    `decision` is `confirmed` or `rejected` ("That's not the cause"). `trail_hash` is the
+    hash of the trail as the person saw it: a rejection hides the tag only while the trail
+    still hashes the same, and a confirmation files nothing once the trail has moved.
+    `filed_item_id` is the ticket a filed cause became; `reported_request_id` the report
+    the person read and sent to Graphban. One row per gap; the last answer wins.
+    """
+
+    __tablename__ = "spec_cause_decisions"
+    __table_args__ = (UniqueConstraint("project_id", "kind", "key", name="uq_spec_cause_decision"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # part | connection
+    key: Mapped[str] = mapped_column(String(400))
+    cause: Mapped[str] = mapped_column(String(40))
+    decision: Mapped[str] = mapped_column(String(16))  # confirmed | rejected
+    trail_hash: Mapped[str] = mapped_column(String(64))
+    decided_by: Mapped[str] = mapped_column(String)  # user:<id>
+    decided_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    filed_item_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    reported_request_id: Mapped[str | None] = mapped_column(String, nullable=True)
