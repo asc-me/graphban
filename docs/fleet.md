@@ -967,6 +967,10 @@ A drain says it can mint those keys with a `review_keys` capability on its regis
 
 The key that counts is the one the agent registered on. The item keeps each author's key (`items.author_keys`), so the check still works after that key is renewed or revoked. A renewed key counts as the key it replaced. Every author counts: the builder, and anyone else who asked for the review. Today's other rules stay: an agent cannot review its own work, its parent's or its child's, or work it handed out. The same rule applies when a review is claimed, at sign-off, and when recording that an item's checks passed. An author with no recorded key is shown as "author's key not recorded" and is never reported as a different key.
 
+### The negotiation key (GRPH-3670)
+
+`negotiations.mint_key(negotiation_id, side)` mints the key one side's agent takes its turn with: read-and-write scope with no `gate`, no fleet role, 20 minutes. It is refused unless it is that side's turn. The key is an allowlist (`authz.require_negotiation_key_call`, rule `keys.negotiation_limited`) and is shown `get_negotiation` and `take_turn`; see `docs/mcp.md`. It ends when the turn is stored, when the negotiation stops, or at expiry.
+
 ## A pull request link that could not be recorded (GRPH-3741)
 
 When the server refuses the `pr_opened` post, the drain logs `pr_link_refused` with the
