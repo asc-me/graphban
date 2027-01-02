@@ -487,3 +487,37 @@ describe("Design evidence summary", () => {
     expect(screen.queryByTestId("design-summary")).toBeNull();
   });
 });
+
+describe("Cause tags (GRPH-3736)", () => {
+  const cause = {
+    gap: { kind: "part" as const, key: "app:web" }, need: "spec" as const, cause: "prd_gap_left_out",
+    tag: "Possible PRD gap" as const, possible: true as const, confirmed: false, trail_hash: "h",
+    decision: null, report_offer: null,
+    trail: { status: "traced", range: null, tickets: [{ id: "GRPH-1", title: "t" }], prd_section: null, instructions: null, missing: [] },
+  };
+
+  it("a tag sits beside who can do it, wrapping on one row; a member who cannot edit gets no buttons", () => {
+    const ev = { ...withTodo(clear(), ["settle_match", "agent"]), causes: [cause] };
+    render(<SpecEvidenceView ev={ev} canEdit={false} />);
+    const row = screen.getByTestId("todo-row");
+    const tags = screen.getByTestId("todo-tags");
+    expect(tags.className).toMatch(/flex-wrap/);
+    expect(tags.querySelector("[data-testid=who-tag]")).toBeTruthy();
+    expect(tags.querySelector("[data-testid=cause-tag]")?.textContent).toBe("Possible PRD gap");
+    expect(row.querySelector("[data-testid=cause-tag]")?.textContent).toBe("Possible PRD gap");
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    expect(screen.queryByTestId("cause-confirm")).toBeNull();
+    const panel = screen.getByTestId("cause-panel");
+    expect(tags.contains(panel)).toBe(true);
+    expect(panel.className).toMatch(/basis-full/);
+  });
+
+  it("the Specs page lists undecided causes and counts trails with a missing step", async () => {
+    const { UndecidedCauses } = await import("@/features/prds/SpecEvidence");
+    const query = { isError: false, data: { counts: { trails: 3, with_missing_step: 1, undecided: 1, rejected: 0 },
+      undecided: [{ gap: { kind: "part", key: "app:web" }, tag: "Possible PRD gap", label: "x", tickets: [{ id: "GRPH-1", title: "t" }] }] } };
+    render(<UndecidedCauses query={query as never} />);
+    expect(screen.getByTestId("causes-missing").textContent).toContain("1 of 3");
+    expect(screen.getAllByTestId("undecided-cause")).toHaveLength(1);
+  });
+});
