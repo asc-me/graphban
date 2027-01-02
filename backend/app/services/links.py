@@ -58,7 +58,19 @@ def create_link(
     _note_sync(db, [a, b], project_id)
     db.commit()
     db.refresh(link)
+    if type_ == "dependency":
+        _recheck_negotiations(db, a, b)
     return link
+
+
+def _recheck_negotiations(db: Session, a: str, b: str) -> None:
+    """A dependency between items of two projects may be shared work on a link (GRPH-3669)."""
+    from app.services import negotiations
+
+    projects = set(db.scalars(select(Item.project_id).where(Item.id.in_((a, b)))))
+    if len(projects) == 2:
+        for pid in projects:
+            negotiations.recheck_project(db, pid)
 
 
 def _aware(when: datetime) -> datetime:
@@ -623,6 +635,10 @@ def _decide_once(db: Session, link: PrdLink, **values) -> None:
         raise already_decided(f"link {link.id} is {link.status}, not pending")
     db.commit()
     db.refresh(link)
+    if values.get("status") == "accepted":
+        from app.services import negotiations
+        for pid in {link.project_a_id, link.project_b_id}:
+            negotiations.recheck_project(db, pid)
 
 
 def accept_prd_link(db: Session, caller: Caller, link_id: str) -> PrdLink:
