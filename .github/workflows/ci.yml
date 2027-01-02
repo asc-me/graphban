@@ -207,6 +207,9 @@ jobs:
               - 'ruff.toml'
             frontend:
               - 'web/**'
+              # GRPH-3777: the web image-context check reads this script, so a change to it
+              # must run the check that consumes it.
+              - 'scripts/image_context_check.sh'
               - '.github/workflows/ci.yml'
               - '.github/workflows/group-trial.yml'
             # graphban-fleet is a separate distribution (PRD-22 D-e) with its own
@@ -662,6 +665,35 @@ jobs:
           print(f"installed wheel ships {len(cases)} extract_lessons cases")
           EOF
 
+  # GRPH-3777: CI's tests run from the whole repository, but a server builds the API image
+  # from backend/ alone. Start the backend from a fresh copy of the files git tracks under
+  # backend/ and require /health to answer, so a file reaching outside the folder fails here
+  # instead of on every server's next update.
+  image-context-backend:
+    name: Backend starts from its own build context
+    needs: changes
+    if: needs.changes.outputs.backend == 'true'
+    runs-on: [self-hosted, graphban-ci]
+    # Measured 22s on a darwin seat with warm uv cache (2027-01-02) for the whole check:
+    # copying 1,680 tracked backend files, the non-editable install from that copy, the
+    # refusal coverage, startup and /health. 30 covers that and the 9-15 minute runner
+    # checkout (GRPH-2734) the same way the backend shards' job ceiling does.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
+      - uses: astral-sh/setup-uv@v5
+        with:
+          # Actions cache on GitHub-hosted runners only; uv's own directory on the
+          # self-hosted ones (GRPH-2823).
+          enable-cache: ${{ runner.environment == 'github-hosted' }}
+          cache-local-path: ~/.cache/uv
+          cache-dependency-glob: backend/uv.lock
+      - name: Start the backend from a copy of tracked backend/ files alone
+        timeout-minutes: 15
+        run: bash scripts/image_context_check.sh backend
+
   frontend:
     name: Frontend tests + typecheck + build
     needs: changes
@@ -759,6 +791,35 @@ jobs:
           python3 ../scripts/ci_bench_guard.py run --timeout 480 -- pnpm bench
       - run: pnpm typecheck
       - run: pnpm build
+
+  # GRPH-3777: build the web app from a copy of the files git tracks under web/ alone, in
+  # the order web/Dockerfile does. An import that reaches into the rest of the repository
+  # resolves in the frontend suite and then fails the next server build.
+  image-context-web:
+    name: Web builds from its own build context
+    needs: changes
+    if: needs.changes.outputs.frontend == 'true'
+    runs-on: [self-hosted, graphban-ci]
+    # Measured 33s on a darwin seat with a warm pnpm store (2027-01-02): copying 791 tracked
+    # web files, pnpm install from only package.json + lockfile, tsc/vite build. 30 covers
+    # that and the 9-15 minute runner checkout (GRPH-2734).
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.checkout_sha }}
+      - name: Per-runner pnpm store
+        run: echo "NPM_CONFIG_STORE_DIR=$RUNNER_TOOL_CACHE/pnpm-store" >> "$GITHUB_ENV"
+      - uses: pnpm/action-setup@v4 # version comes from web/package.json packageManager
+        with:
+          package_json_file: web/package.json
+          dest: ${{ runner.temp }}/setup-pnpm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build the web app from a copy of tracked web/ files alone
+        timeout-minutes: 15
+        run: bash scripts/image_context_check.sh web
 
   fleet:
     name: Fleet supervisor tests
@@ -1348,7 +1409,7 @@ jobs:
     # Every job defined above must appear here. A job that runs but is not needed by this
     # gate is worse than no job: it burns the minutes and reports nowhere.
     # `test_ci_gate_covers_every_job` in the backend suite is what enforces that.
-    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, frontend, fleet, fleet-instructions, cli-tests, windows-fleet, windows-cli, windows-shard-check]
+    needs: [changes, refusal-ratchet, backend-sqlite, backend-sqlite-ratchet, backend-postgres, backend-packaging, image-context-backend, frontend, image-context-web, fleet, fleet-instructions, cli-tests, windows-fleet, windows-cli, windows-shard-check]
     # `always()` so a failed/skipped suite still runs the gate (otherwise a broken
     # filter looks like a green PR). Fork PRs are excluded: this job talks to the
     # LAN ledger on ubuntu-srv, and a public repo must not run untrusted checkout
