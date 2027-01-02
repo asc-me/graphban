@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass
+import hashlib
 from typing import Any
 
 from fastapi import APIRouter, Depends, Request, Response
@@ -6790,18 +6791,76 @@ def tool_answer_grill(call: ToolCall) -> Any:
         raise errors.Validation("answer is empty; relay what the author actually said")
     # Current interrogation only (GRPH-322): this is fed straight back into
     # `record_grill_turns`, which appends whatever is past what it already holds.
-    history = prd_svc.grill_history(
-        db, prd.id, since=prd_svc.grill_window(db, prd.id, project_id=prd.project_id),
-        project_id=prd.project_id)
-    prd_svc.record_grill_turns(
-        db, prd.id, history + [{"role": "user", "text": answer}],
-        via="agent", actor=f"agent:{key.name or key.id}",
-        project_id=prd.project_id,
+    window = prd_svc.grill_window(db, prd.id, project_id=prd.project_id)
+    history = prd_svc.grill_history(db, prd.id, since=window, project_id=prd.project_id)
+    # GRPH-3803. Collect a pending grade rather than recording a second turn: the same
+    # answer is a retry while its job is still uncollected, or while that saved answer
+    # has not been graded (failed run, or a restart that lost the job). An identical
+    # answer after a delivered grade is a new turn.
+    answer_hash = hashlib.sha256(answer.encode()).hexdigest()[:16]
+    same_last = bool(history) and history[-1] == {"role": "user", "text": answer}
+    collecting = same_last and (
+        prd_svc.grill_job_known(f"answer:{prd.id}:{len(history)}:{answer_hash}")
+        or bool((prd.grill_ungraded_reason or "").strip())
     )
+    if not collecting:
+        prd_svc.record_grill_turns(
+            db, prd.id, history + [{"role": "user", "text": answer}],
+            via="agent", actor=f"agent:{key.name or key.id}",
+            project_id=prd.project_id,
+        )
+        history = history + [{"role": "user", "text": answer}]
+        prd_svc._set_ungraded(
+            db, prd, "this answer is saved and has not been graded yet")
+    # The answer is saved. Grading is a model call that can outlast the client's limit,
+    # so it runs as a job: a fast grader answers here, a slow one is reported as running
+    # and the same call sent again returns its outcome.
+    job_key = f"answer:{prd.id}:{len(history)}:{answer_hash}"
+    prd_id, project_id = prd.id, prd.project_id
+    state, value = prd_svc.grill_job(
+        job_key, lambda: _grade_grill_answer(prd_id, project_id))
+    if state == "done":
+        return value
+    done = prd_svc.completion(db, prd.id, project_id=prd.project_id)
+    running = state == "running"
+    return {
+        "prd_id": prd.key,
+        "answer_saved": True,
+        "grading": "running" if running else "failed",
+        "graded": False,
+        "ungraded_reason": (
+            "grading is still running; the answer is saved. Send the same answer again "
+            "to collect the result; do not record it as a new one." if running else
+            f"grading failed: {value}; the answer is saved. Send it again to retry."),
+        "complete": done["complete"],
+        "outstanding": done["outstanding"],
+        "outstanding_questions": done["outstanding_questions"],
+        "stalled": False,
+    }
+
+
+def _grade_grill_answer(prd_id: str, project_id: str) -> Any:
+    """`answer_grill`'s grading and reply, on a session of its own (GRPH-3803)."""
+    from app.db import SessionLocal
+
+    db = SessionLocal()
+    try:
+        prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
+        if prd is None:
+            raise errors.NotFound(f"prd not found: {prd_id}")
+        return _grill_answer_payload(db, prd)
+    except Exception as e:
+        db.rollback()
+        prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
+        if prd is not None:
+            prd_svc._set_ungraded(db, prd, f"grading failed: {e}")
+        raise
+    finally:
+        db.close()
+
+
+def _grill_answer_payload(db, prd) -> dict:
     done = prd_svc.classify_grill(db, prd)
-    # Told HERE, at the moment the gap opens, rather than left for somebody to discover
-    # downstream (GRPH-430). An answer is recorded against a body that does not yet say
-    # it, and the agent that just relayed it is the one positioned to fix that.
     absorption = prd_svc.grill_absorption(db, prd.id, project_id=prd.project_id)
     stalled = prd_svc.stall(db, prd.id, project_id=prd.project_id)
     return {
@@ -6859,7 +6918,34 @@ def tool_grill_prd(call: ToolCall) -> Any:
     # Not `ai_command_detail`. That call sends the body to `_COMMANDS["grill"]`
     # and never reads the transcript, so a settled grill was asked a fresh list
     # (GRPH-1123). This is the stream's prompt, and it still writes nothing.
-    questions, retried = prd_svc.grill_questions(db, prd.id, project_id=prd.project_id)
+    #
+    # GRPH-3803. The model run can outlast the client's limit, so it is a job: a fast one
+    # answers here; a slow one replies `running`, and the same call sent again returns the
+    # questions of that first run rather than starting another. Keyed on the PRD body and
+    # turn count, so a changed PRD asks afresh.
+    prd_id, project_id = prd.id, prd.project_id
+    turns_now = len(prd_svc.grill_turns(db, prd.id, project_id=prd.project_id))
+    job_key = "questions:" + prd.id + ":" + str(turns_now) + ":" + hashlib.sha256(
+        (prd.body or "").encode()).hexdigest()[:16]
+
+    def _ask():
+        from app.db import SessionLocal
+        sdb = SessionLocal()
+        try:
+            return prd_svc.grill_questions(sdb, prd_id, project_id=project_id)
+        finally:
+            sdb.close()
+
+    state, value = prd_svc.grill_job(job_key, _ask, keep=False)
+    if state == "running":
+        return {"prd_id": prd.key, "questions": [], "retried": 0,
+                "grading": "running", "questions_running": True,
+                "message": "the model is still writing the questions; send the same "
+                           "grill_prd call again to collect them (no second run starts).",
+                "records_answers": False}
+    if state == "failed":
+        raise value
+    questions, retried = value
     # Remembered, not recorded as a turn (GRPH-2184): the round's questions hold the
     # grill open until answers reach them. Only a key that may write this PRD does —
     # a read-only caller asking questions must not hold somebody else's grill.
