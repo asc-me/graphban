@@ -12,10 +12,14 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app import errors
+from app.services import documents as docs
+from app.services import prds as prd_svc
 from app.services import spec_checks as sc
 from app.services import spec_reviews as reviews
+from tests.prd_approve import approve
 from tests.test_documents import (  # noqa: F401
-    ACCEPT_COMMIT, _SPEC_DIAGRAM, _accept, _idea, db, pid)
+    ACCEPT_COMMIT, BODY as PRD_BODY, _SPEC_DIAGRAM, _accept, _idea, db, pid)
+from tests.test_prd_close import _defer_all
 
 SPEC = ("## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\n- only an admin can delete\n")
 SOON = datetime.now(timezone.utc) + timedelta(days=30)
@@ -279,6 +283,15 @@ def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid
     _level(db, pid, "enforce")
     assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
     approved = _accept(db, pid)["status"]
+    prd = prd_svc.create_prd(db, title="Cites auth", project_id=pid,
+                             body=PRD_BODY + "\n\nRelies on @spec:auth-flow.\n")
+    approve(db, prd)
+    cited = [s for s in docs.specs_for_prd(db, prd.id, pid) if s["slug"] == "auth-flow"]
+    assert cited and cited[0]["relation"] == "relies"
+    prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd), closed_by="user:1")
+    db.refresh(prd)
+    closed_status, closed_record = prd.status, dict(prd.close_record)
+    assert closed_status == "closed"
     from app.models import SpecFinding
     f = db.get(SpecFinding, fid)
     f.accepted_until = datetime.now(timezone.utc) - timedelta(days=1)
@@ -287,5 +300,7 @@ def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid
     assert shown["state"] == "open" and shown["accepted_by"] == "user:u1"
     assert shown["accepted_reason"] == "known"
     assert reviews.approval_holds(db, project_id=pid, slug="auth-flow")
-    from app.services import documents as docs
     assert docs._spec_rows(db, pid, "auth-flow")[-1].status == approved
+    db.refresh(prd)
+    assert prd.status == closed_status == "closed"
+    assert prd.close_record == closed_record
