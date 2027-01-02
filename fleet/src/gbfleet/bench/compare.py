@@ -2,7 +2,16 @@
 
 from __future__ import annotations
 
+from .planner import SCORE_KEYS
 from .score import PLUMBING, trust_only
+
+#: The rollup key the server stores planner averages under. It is no capability leaf.
+PLANNER_CELL = "planner"
+
+
+def _planner_cell(roll: dict | None, key: str) -> str:
+    got = (roll or {}).get(key)
+    return "-" if got is None else f"{100 * got:.0f}% of {roll.get('runs', 0)} run(s)"
 
 
 class CompareRefused(Exception):
@@ -77,7 +86,13 @@ def compare(a: dict, b: dict) -> list[str]:
     out += _by_group(a, b, lambda o: [o.get("size_band") or "?"])
     out += ["", "per capability (passes/runs)"]
     ra, rb = a.get("rollups") or {}, b.get("rollups") or {}
-    out += [f"  {cap}: {_cell(ra.get(cap))} | {_cell(rb.get(cap))}" for cap in sorted(set(ra) | set(rb))]
+    out += [f"  {cap}: {_cell(ra.get(cap))} | {_cell(rb.get(cap))}"
+            for cap in sorted(set(ra) | set(rb)) if cap != PLANNER_CELL]
+    if PLANNER_CELL in ra or PLANNER_CELL in rb:
+        out += ["", "planner (average of each number over scored plans; never added together)"]
+        for key in SCORE_KEYS:
+            out.append(f"  {key}: {_planner_cell(ra.get(PLANNER_CELL), key)} | "
+                       f"{_planner_cell(rb.get(PLANNER_CELL), key)}")
     gap = _sonnet_gap(a, b)
     if gap:
         out += ["", *gap]
@@ -94,6 +109,8 @@ def _passed(o: dict) -> bool | None:
         return None
     if o.get("kind") == "review":
         return o.get("outcome") == o.get("expect")
+    if o.get("kind") == "planner":
+        return None
     caps = o.get("capabilities") or ()
     if trust_only(caps):
         verdicts = [v.get("verdict") for leaf, v in (o.get("leaves") or {}).items() if leaf in caps]
@@ -111,6 +128,9 @@ def _per_task(r: dict) -> dict[str, str]:
         runs.setdefault(o["task_id"], []).append(o)
     out: dict[str, str] = {}
     for tid, outs in runs.items():
+        if outs[0].get("kind") == "planner":
+            out[tid] = _planner_task(outs)
+            continue
         scored = [p for p in map(_passed, outs) if p is not None]
         cell = f"{sum(scored)}/{len(scored)}"
         if len(outs) == 1:
@@ -121,10 +141,18 @@ def _per_task(r: dict) -> dict[str, str]:
     return out
 
 
+def _planner_task(outs: list[dict]) -> str:
+    """A planner task shows its four numbers (the average over its runs), not passes."""
+    got = [o["planner"] for o in outs if o.get("outcome") not in PLUMBING and o.get("planner")]
+    if not got:
+        return "not scored"
+    return " ".join(f"{k} {100 * sum(g[k] for g in got) / len(got):.0f}%" for k in SCORE_KEYS)
+
+
 def _build(o: dict) -> bool:
     """A scored run of a build task: not plumbing, not a review, and not a task that claims only
     Trust leaves, which is never a build failure (the same rule as `score.trust_only`)."""
-    return (o.get("outcome") not in PLUMBING and o.get("kind") != "review"
+    return (o.get("outcome") not in PLUMBING and o.get("kind") not in ("review", "planner")
             and not trust_only(o.get("capabilities") or ()))
 
 

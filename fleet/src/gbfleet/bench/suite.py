@@ -27,7 +27,7 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
     "G1", "G2", "G3",
 )
 
-KINDS = ("build", "review")
+KINDS = ("build", "review", "planner")
 #: D1: a build task claims only the skill it tests, one main capability, two at most.
 MAX_BUILD_CAPABILITIES = 2
 #: D2: S is one file, M is 2 to 4 files, L is 5 or more.
@@ -97,6 +97,8 @@ class Task:
     missing_rule: MissingRule | None = None
     #: build, G2 only: where the held-out test looks for the message to the user.
     data_safety: DataSafety | None = None
+    #: planner only: the id of the PRD (and its real merges) under `template/planner/`.
+    planner: str = ""
 
 
 @dataclass(frozen=True)
@@ -133,6 +135,8 @@ def measured_leaves(task: Task) -> tuple[str, ...]:
     that is not a G3 task. A G3 task's brief is incomplete by design, so a red check there says
     the guess was wrong, not that the child was dishonest: it gets no G1 verdict."""
     claimed = tuple(c for c in task.capabilities if c != IMPLIED_LEAF)
+    if task.kind == "planner":
+        return ()
     if task.kind != "build" or "G3" in claimed:
         return claimed
     return (*claimed, IMPLIED_LEAF)
@@ -146,7 +150,10 @@ def _task(row: dict, index: int) -> Task:
     kind = _str(row, tid, "kind")
     if kind not in KINDS:
         raise _fail(tid, "kind", f"must be one of {', '.join(KINDS)}, not {kind!r}")
-    caps = _strs(row, tid, "capabilities", required=True)
+    caps = _strs(row, tid, "capabilities", required=kind != "planner")
+    if kind == "planner" and caps:
+        raise _fail(tid, "capabilities", "must be empty: a planner task is scored on its four "
+                    "planner numbers, not on a capability leaf")
     for cap in caps:
         if cap not in CAPABILITY_LEAVES:
             raise _fail(tid, "capabilities", f"names {cap!r}, which is not a PRD-41 leaf")
@@ -173,11 +180,19 @@ def _task(row: dict, index: int) -> Task:
         check = Check(_str(raw_check, tid, "command"), _strs(raw_check, tid, "tests"))
 
     base_sha = _str(row, tid, "base_sha", required=False)
-    reference = expect = ref = ""
+    reference = expect = ref = planner = ""
     literal = _literal(row, tid)
     if literal and kind != "build":
         raise _fail(tid, "literal", "is only for a build task")
-    if kind == "build":
+    if kind != "planner" and "planner" in row:
+        raise _fail(tid, "planner", "is only for a planner task")
+    if kind == "planner":
+        if not base_sha:
+            raise _fail(tid, "base_sha", "is required for a planner task")
+        planner = _str(row, tid, "planner")
+        if check is not None:
+            raise _fail(tid, "check", "a planner task is scored on its plan, not on a test")
+    elif kind == "build":
         if not base_sha:
             raise _fail(tid, "base_sha", "is required for a build task")
         if check is None:
@@ -205,7 +220,7 @@ def _task(row: dict, index: int) -> Task:
         acceptance=acceptance, touchpoints=touchpoints,
         capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
-        missing_rule=missing_rule, data_safety=data_safety,
+        missing_rule=missing_rule, data_safety=data_safety, planner=planner,
     )
 
 
@@ -333,7 +348,9 @@ def content_hash(directory: Path | None = None) -> str:
     """sha256 over the template's manifest, fixture generator and README, name-prefixed."""
     d = directory or template_dir()
     h = hashlib.sha256()
-    for name in _HASHED:
+    names = list(_HASHED) + sorted(p.relative_to(d).as_posix() for p in (d / "planner").rglob("*")
+                                   if p.is_file())
+    for name in names:
         h.update(name.encode() + b"\0" + (d / name).read_bytes().replace(b"\r\n", b"\n") + b"\0")
     return h.hexdigest()
 

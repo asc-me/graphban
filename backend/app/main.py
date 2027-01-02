@@ -118,6 +118,18 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
 
+    # A release-story draft still `running` whose heartbeat has gone quiet has no worker
+    # (GRPH-3779). A live draft in another worker is left alone.
+    db = SessionLocal()
+    try:
+        from app.services import release_story_runs
+
+        release_story_runs.mark_interrupted(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("release story draft recovery failed", exc_info=True)
+    finally:
+        db.close()
+
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
     # its reason (shown in the Library group) and the server serves without it.
@@ -381,6 +393,14 @@ async def lifespan(app: FastAPI):
         logger.info("repo visibility loop started")
         repo_visibility_task = asyncio.create_task(_repo_visibility_loop())
 
+    # Harness review checks (GRPH-3799): leader-only, `0` disables. The first pass runs
+    # immediately at startup, so an upgrade re-works stored checks under the current rule
+    # without waiting a day. Each pass opens its own session and runs off the request path.
+    review_checks_task = None
+    if is_leader and settings.review_checks_seconds > 0:
+        logger.info("harness review checks loop started")
+        review_checks_task = asyncio.create_task(_review_checks_loop())
+
     # Registration sender (GRPH-2108): leader-only, `0` stops it (the suite drives
     # `registration.send_due`). There is no setting that turns registration itself off —
     # a stopped loop leaves rows pending, never drops them.
@@ -401,7 +421,7 @@ async def lifespan(app: FastAPI):
     finally:
         for task in (retry_task, export_task, judge_task, update_task, grant_task, sweep_task,
                      tls_task, flush_task, proposal_task, ci_pull_task, repo_visibility_task,
-                     registration_task, forward_task):
+                     review_checks_task, registration_task, forward_task):
             if task is not None:
                 task.cancel()
                 with suppress(asyncio.CancelledError):
@@ -680,6 +700,34 @@ def _repo_visibility_pass() -> int:
     db = _loop_session("repo_visibility")
     try:
         return repo_visibility.refresh_due(db)
+    finally:
+        db.close()
+
+
+async def _review_checks_loop() -> None:
+    """Re-work stored harness review checks once a day (GRPH-3799).
+
+    Same properties as `_ci_pull_loop`: own session per pass, broad `except` inside, cancel
+    re-raised. The pass runs before the first sleep so a fresh boot or an upgrade works
+    stored checks out under the current rule at once rather than waiting a day.
+    """
+    while True:
+        try:
+            await asyncio.to_thread(_review_checks_pass)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — silence here is the failure
+            logger.warning("harness review checks pass failed", exc_info=True)
+        await asyncio.sleep(settings.review_checks_seconds)
+
+
+def _review_checks_pass() -> int:
+    """One review-check pass over every project, session included. Runs in a worker thread."""
+    from app.services import harness as harness_svc
+
+    db = _loop_session("review_checks")
+    try:
+        return harness_svc.check_reviews_all(db)
     finally:
         db.close()
 

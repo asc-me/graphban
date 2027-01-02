@@ -1797,8 +1797,79 @@ def cmd_next(repo: pathlib.Path, *, today: dt.date, git_run=None) -> int:
     return 0
 
 
+DRAFT_POLL_SECONDS = 5
+DRAFT_GIVE_UP_SECONDS = 31 * 60  # the server ends a draft after 30 minutes
+
+
+def _draft_call(method: str, path: str, body: dict | None, *, config=server_config,
+                timeout: float = 30) -> dict:
+    """One call to the draft routes with the agent key. Raises RuntimeError with a reason."""
+    url, key = config()
+    project = _gban_project()
+    if not url:
+        raise RuntimeError("no Graphban URL (set GRAPHBAN_URL or `gban login`)")
+    if not key:
+        raise RuntimeError(no_key_reason())
+    if not project:
+        raise RuntimeError("no project (set GRAPHBAN_PROJECT or `gban setup`)")
+    base = url[:-4] if url.endswith("/api") else url
+    req = urllib.request.Request(
+        f"{base}/api/projects/{project}{path}", method=method,
+        data=None if body is None else json.dumps(body).encode(),
+        headers={"X-API-Key": key, "Content-Type": "application/json",
+                 "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode() or "{}")
+    except urllib.error.HTTPError as e:
+        raise RuntimeError(f"Graphban answered HTTP {e.code}") from None
+    except Exception as e:  # noqa: BLE001 - unreachable, timed out, bad JSON
+        raise RuntimeError(str(e)[:200] or type(e).__name__) from None
+
+
+def draft_story(version: str, commits: list[str], *, call=_draft_call, sleep=time.sleep,
+                clock=time.monotonic, out=print) -> str:
+    """Ask Graphban to draft the release story, show progress, and end with the draft's state.
+
+    Returns `ready`, `partial`, `stopped`, `timed_out` or `failed` as the draft ended, or
+    `unavailable` when the server could not be reached: then the release goes on with plain
+    notes. Never raises (GRPH-3779)."""
+    started = clock()
+    try:
+        got = call("POST", f"/releases/{version}/draft", {"commits": commits})
+        out(f"Drafting the release story: {got.get('tickets_done', 0)} tickets are done")
+        last = None
+        while got.get("state") == "running":
+            if clock() - started > DRAFT_GIVE_UP_SECONDS:
+                out("The draft is still running; the release goes on without waiting for it.")
+                return "running"
+            sleep(DRAFT_POLL_SECONDS)
+            got = call("GET", f"/releases/{version}/draft", None)
+            mark = (got.get("cards_done"), got.get("tickets_done"))
+            if mark != last and got.get("state") == "running":
+                out(f"  {mark[0]} of {mark[1]} cards drafted")
+                last = mark
+    except RuntimeError as e:
+        print(f"WARNING: could not reach Graphban to draft the story ({e}); "
+              "the release goes on with plain notes.", file=sys.stderr)
+        return "unavailable"
+    state = str(got.get("state") or "failed")
+    tail = f" ({got['error']})" if state == "failed" and got.get("error") else ""
+    out(f"Release story draft: {state}{tail}")
+    return state
+
+
+def draft_step(repo: pathlib.Path, version: str, *, git_run=None, draft=None) -> str:
+    """The first release step after the version is stamped: ask for the story draft."""
+    try:
+        commits = release_commits(repo, version, "HEAD", git_run=git_run)
+    except Exception:  # noqa: BLE001 - no commit list: the draft is asked for without one
+        commits = []
+    return draft(version, commits)
+
+
 def cmd_stamp(repo: pathlib.Path, version: str | None, *, today: dt.date,
-              git_run=None) -> int:
+              git_run=None, draft=None) -> int:
     current = read_stamped(repo)
     if version and version[:1] in "vV":
         return _fail("no v prefix — tags are YYYY.MM.N")
@@ -1813,6 +1884,9 @@ def cmd_stamp(repo: pathlib.Path, version: str | None, *, today: dt.date,
     for rel in written:
         print(f"  {rel.as_posix()}")
     print()
+    if draft is not None:
+        draft_step(repo, version, git_run=git_run, draft=draft)
+        print()
     box = parse_box_version(version)
     if box and box[3] >= 1:
         print("Commit, open a PR into stable, merge, then:")
@@ -4824,7 +4898,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "patch":
         return cmd_patch(repo, args.which, stamp_files=args.stamp, fetch=not args.no_fetch)
     if args.cmd == "stamp":
-        return cmd_stamp(repo, args.version or None, today=today)
+        return cmd_stamp(repo, args.version or None, today=today, draft=draft_story)
     if args.cmd == "check-fleet-tag":
         return cmd_check_fleet_tag(repo, args.tag, ref=args.ref, today=today, pr=args.pr)
     if args.cmd == "check-major-bump":
