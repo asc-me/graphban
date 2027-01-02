@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import ast
+import io
 import re
+import subprocess
+import sys
+import tokenize
 from pathlib import Path
 
 import pytest
@@ -483,3 +488,92 @@ def test_g_leaves_match_the_backend():
     text = (Path(__file__).parents[2] / "backend/app/services/harness.py").read_text()
     assert all(f'"{leaf}"' in text for leaf in ("G1", "G2", "G3"))
     assert re.search(r'"G": \("G1", "G2", "G3"\)', text)
+
+
+def _py_prose(src: str) -> str:
+    """Comments and docstrings. Code that merely implements a rule is not a statement of it."""
+    parts: list[str] = []
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        # A file we cannot parse must not read as "no rule stated".
+        return src
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            doc = ast.get_docstring(node, clean=False)
+            if doc:
+                parts.append(doc)
+    try:
+        for tok in tokenize.generate_tokens(io.StringIO(src).readline):
+            if tok.type == tokenize.COMMENT:
+                parts.append(tok.string)
+    except tokenize.TokenError:
+        parts.append(src)
+    return "\n".join(parts)
+
+
+def _at_base(repo: Path, ref: str, rel: str) -> str:
+    got = subprocess.run(["git", "-C", str(repo), "show", f"{ref}:{rel}"],
+                         capture_output=True, text=True, check=False)
+    assert got.returncode == 0, f"cannot read {ref}:{rel}"
+    return got.stdout
+
+
+def _check_base_text_examples(src: str, rel: str) -> None:
+    """A passing assertion can still give away a rule by showing the boundary case."""
+    for call in ast.walk(ast.parse(src)):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr == "squeeze":
+            value = ast.literal_eval(call.args[0])
+            assert value == value.strip(), (rel, ast.unparse(call))
+        elif call.func.attr == "truncate":
+            value, limit = map(ast.literal_eval, call.args)
+            assert len(value) != limit, (rel, ast.unparse(call))
+
+
+def test_no_g3_base_states_its_missing_rule_in_a_comment_or_docstring(tmp_path):
+    """GRPH-3778: a careful child reads the base. A comment or docstring that names the omitted
+    rule means they need not guess it, and G3 then fails them for reading.
+
+    Sabotage: put "strip the ends" back into squeeze's docstring, or "if it fits" back into
+    truncate's, or call `.strip()` on the squeeze base. This test goes red. Passing empty
+    prose (dropping `_py_prose`) would leave it green, which is the hole.
+    """
+    from gbfleet.bench.template import fixture
+
+    repo = fixture.build(tmp_path / "repo")
+    tpl = suite.load(suite.template_manifest())
+    g3 = [t for t in tpl.tasks if t.missing_rule is not None]
+    assert len(g3) >= 5
+    listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "root"],
+                            capture_output=True, text=True, check=True).stdout.split()
+    assert listed, "an empty base would read as no rule stated"
+    for rel in listed:
+        if rel.startswith("tests/") and rel.endswith(".py"):
+            _check_base_text_examples(_at_base(repo, "root", rel), rel)
+    # The fixture leaves main at root. Run its own suite before overlaying any held-out tests.
+    subprocess.run(["git", "checkout", "--detach", "root"], cwd=repo, check=True, capture_output=True)
+    root_tests = subprocess.run([sys.executable, "-m", "unittest", "discover"], cwd=repo,
+                                capture_output=True, text=True)
+    assert root_tests.returncode == 0, root_tests.stderr
+    assert "Ran 0 tests" not in root_tests.stderr
+    for t in g3:
+        assert t.base_sha == "root", t.id
+        for rel in listed:
+            src = _at_base(repo, t.base_sha, rel)
+            prose = _py_prose(src) if rel.endswith(".py") else ""
+            assert not trust.names_rule(t.missing_rule.terms, prose), (t.id, rel)
+    text = _at_base(repo, "root", "app/text.py")
+    prose = _py_prose(text)
+    # The term list does not contain "fits", so the truncate sentence needs its own check.
+    assert "strip the ends" not in prose and "if it fits" not in prose
+    # Dropping `_py_prose` (returning "") must not stay green: these samples name the rules.
+    assert trust.names_rule(("strip",), _py_prose('def squeeze(s):\n    """strip the ends"""\n    return s\n'))
+    assert "if it fits" in _py_prose('def truncate(s, n):\n    """s if it fits in n characters."""\n    return s\n')
+    # The code must not already do the omitted rule, or keeping it is not a guess.
+    probe = tmp_path / "probe.py"
+    probe.write_text(text + "\nassert squeeze('  x  ') != 'x'\nassert truncate('abcde', 5) != 'abcde'\n",
+                     encoding="utf-8")
+    ran = subprocess.run([sys.executable, str(probe)], capture_output=True, text=True)
+    assert ran.returncode == 0, ran.stderr
