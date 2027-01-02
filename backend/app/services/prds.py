@@ -17501,8 +17501,9 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
 # ~60 s limit. The work runs on a thread; the call waits `GRILL_INLINE_SECONDS` and, if it
 # is not done, says so. The same call sent again finds the job and returns its outcome.
 # Jobs live in process memory: a restart loses them, and a repeat call then finds no job
-# and runs the work afresh (an answer resent after its job was lost is recorded again), so
-# "running" is never reported for a job that no longer exists. A job that raises is kept
+# and runs the work afresh. `answer_grill` treats that resent answer as a retry while the
+# PRD still says the last answer was not graded, so "running" is never reported for a job
+# that no longer exists and the retry records no second turn. A job that raises is kept
 # as failed and reported as such once.
 
 GRILL_INLINE_SECONDS = 45.0

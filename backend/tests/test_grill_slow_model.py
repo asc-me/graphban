@@ -42,11 +42,15 @@ def _call(client, key, name, **args):
 def _slow(monkeypatch, attr):
     gate, calls = threading.Event(), []
     real = getattr(prd_svc, attr)
+    lock = threading.Lock()
 
     def slow(*a, **kw):
         calls.append(1)
         gate.wait(10)
-        return real(*a, **kw)
+        # A fake restart leaves the first grader thread alive; serialise the real
+        # call so Postgres does not see two classify_grill writes at once.
+        with lock:
+            return real(*a, **kw)
 
     monkeypatch.setattr(prd_svc, attr, slow)
     return gate, calls
@@ -66,6 +70,9 @@ def test_fast_grader_returns_result_in_first_reply(client, mcp_key, prd):
     assert out["graded"] in (True, False) and "grading" not in out
     for k in ("stalled", "complete", "outstanding_questions"):
         assert k in out
+    # A delivered grade is collected: the same text sent again is the next turn.
+    _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    assert _stored(prd) == 2
 
 
 def test_slow_grader_replies_saved_and_running_then_collects(client, mcp_key, prd, monkeypatch):
@@ -96,15 +103,31 @@ def test_failed_grading_is_reported_not_running(client, mcp_key, prd, monkeypatc
     assert out["grading"] == "failed" and out["graded"] is False
     assert "grader down" in out["ungraded_reason"]
     assert _stored(prd) == 1
+    again = _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    assert again["grading"] == "failed" and _stored(prd) == 1
 
 
 def test_lost_job_is_regraded_not_reported_running(client, mcp_key, prd, monkeypatch):
     gate, _ = _slow(monkeypatch, "classify_grill")
-    _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    first = _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    assert first["grading"] == "running" and _stored(prd) == 1
     prd_svc._GRILL_JOBS.clear()  # a restart forgets the job
+    # Retry while the grader is still blocked: the lost job is not "running", and the
+    # saved answer is not recorded again.
+    again = _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    assert _stored(prd) == 1
     gate.set()
-    out = _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
-    assert "grading" not in out  # graded afresh; never "running" for a job that is gone
+    if again.get("grading") == "running":
+        for job in list(prd_svc._GRILL_JOBS.values()):
+            assert job.done.wait(10)
+        out = _call(client, mcp_key, "answer_grill", prd_id=prd, answer="Because of X.")
+    else:
+        out = again
+    assert "grading" not in out, out  # graded afresh; never "running" for a job that is gone
+    assert _stored(prd) == 1
+    # Drain the abandoned first grader so it cannot write into the next test.
+    for job in list(prd_svc._GRILL_JOBS.values()):
+        job.done.wait(10)
 
 
 def test_grill_prd_slow_model_runs_once(client, mcp_key, prd, monkeypatch):

@@ -6793,19 +6793,25 @@ def tool_answer_grill(call: ToolCall) -> Any:
     # `record_grill_turns`, which appends whatever is past what it already holds.
     window = prd_svc.grill_window(db, prd.id, project_id=prd.project_id)
     history = prd_svc.grill_history(db, prd.id, since=window, project_id=prd.project_id)
-    # GRPH-3803. The same answer sent again, because the first reply never reached the
-    # caller, is not a second turn: its grading job is still there, running or finished
-    # and not yet collected. An identical answer after a collected result is a new one.
+    # GRPH-3803. Collect a pending grade rather than recording a second turn: the same
+    # answer is a retry while its job is still uncollected, or while that saved answer
+    # has not been graded (failed run, or a restart that lost the job). An identical
+    # answer after a delivered grade is a new turn.
     answer_hash = hashlib.sha256(answer.encode()).hexdigest()[:16]
     same_last = bool(history) and history[-1] == {"role": "user", "text": answer}
-    if not (same_last and prd_svc.grill_job_known(
-            f"answer:{prd.id}:{len(history)}:{answer_hash}")):
+    collecting = same_last and (
+        prd_svc.grill_job_known(f"answer:{prd.id}:{len(history)}:{answer_hash}")
+        or bool((prd.grill_ungraded_reason or "").strip())
+    )
+    if not collecting:
         prd_svc.record_grill_turns(
             db, prd.id, history + [{"role": "user", "text": answer}],
             via="agent", actor=f"agent:{key.name or key.id}",
             project_id=prd.project_id,
         )
         history = history + [{"role": "user", "text": answer}]
+        prd_svc._set_ungraded(
+            db, prd, "this answer is saved and has not been graded yet")
     # The answer is saved. Grading is a model call that can outlast the client's limit,
     # so it runs as a job: a fast grader answers here, a slow one is reported as running
     # and the same call sent again returns its outcome.
@@ -6843,6 +6849,12 @@ def _grade_grill_answer(prd_id: str, project_id: str) -> Any:
         if prd is None:
             raise errors.NotFound(f"prd not found: {prd_id}")
         return _grill_answer_payload(db, prd)
+    except Exception as e:
+        db.rollback()
+        prd = prd_svc.get_prd(db, prd_id, project_ids=[project_id])
+        if prd is not None:
+            prd_svc._set_ungraded(db, prd, f"grading failed: {e}")
+        raise
     finally:
         db.close()
 
