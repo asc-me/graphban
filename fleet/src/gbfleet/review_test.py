@@ -78,7 +78,7 @@ def _linux_argv(argv: list[str], project: Path, tmp: Path) -> list[str] | None:
                            *([str(path)] if path.is_dir() else ["/dev/null", str(path)])]
     return [bwrap, "--unshare-all", "--die-with-parent", "--new-session",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            *hidden, "--tmpfs", "/tmp",
+            *hidden, "--tmpfs", "/tmp",  # nosec B108 - an empty mount over /tmp, not a file there
             "--ro-bind", str(project), str(project),
             "--bind", str(tmp), str(tmp), "--setenv", "TMPDIR", str(tmp),
             "--chdir", str(project), *argv]
