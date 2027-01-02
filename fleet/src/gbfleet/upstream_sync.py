@@ -245,13 +245,16 @@ def _target_url(target_repo: str) -> str:
 
 def _git(repo_path: Path | str, *args: str, timeout: float = 120.0,
          env: dict | None = None) -> subprocess.CompletedProcess[str]:
-    # Git writes paths as UTF-8, including `merge-tree -z` and `ls-tree -z`. On Windows
-    # `text=True` alone decodes that with the ANSI code page (cp1252), so `naïve.txt`
-    # misses the sent record and the `named != path` check (GRPH-3561).
-    return subprocess.run(
+    # Decode Git's UTF-8 independently of the Windows code page. Subprocess text mode
+    # also turns CR and CRLF into LF, collapsing distinct paths in NUL-delimited output.
+    result = subprocess.run(
         ["git", "-C", str(repo_path), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
-        timeout=timeout, env=env,
+        capture_output=True, timeout=timeout, env=env,
+    )
+    return subprocess.CompletedProcess(
+        result.args, result.returncode,
+        result.stdout.decode("utf-8", errors="surrogateescape"),
+        result.stderr.decode("utf-8", errors="surrogateescape"),
     )
 
 

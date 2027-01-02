@@ -423,6 +423,35 @@ def test_squash_conflict_keeps_our_version_only_when_target_equals_what_we_sent(
     assert "kept.txt" in other.ticket
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows forbids CR and LF in filenames")
+@pytest.mark.parametrize("kept", ["kept\r1.txt", "kept\r\n1.txt"])
+def test_squash_preserves_distinct_git_paths_with_line_breaks(tmp_path, kept):
+    repo = _init_git(tmp_path / "squash", "main")
+    other = "kept\n1.txt"
+    for name in (kept, other):
+        _commit_file(repo, name, "base\n", "base")
+    _git(repo, "switch", "-q", "-c", "trunk")
+    _commit_file(repo, kept, "sent\n", "target squash")
+    _commit_file(repo, other, "owner\n", "owner edit")
+    _git(repo, "switch", "-q", "main")
+    _commit_file(repo, kept, "sent plus ours\n", "later edit")
+    _commit_file(repo, other, "our other edit\n", "independent edit")
+
+    sent = {kept: _git(repo, "rev-parse", f"trunk:{kept}")}
+    mixed = upstream_sync.resolve_squash_conflicts(repo, "trunk", "main", sent)
+    assert mixed.conflicts == (other, kept)
+    assert mixed.kept == (kept,)
+    assert mixed.ticket == (other,)
+
+    # When both target blobs were sent, the merge must restore both distinct local blobs.
+    sent[other] = _git(repo, "rev-parse", f"trunk:{other}")
+    resolved = upstream_sync.resolve_squash_conflicts(repo, "trunk", "main", sent)
+    assert resolved.clean
+    assert resolved.kept == (other, kept)
+    assert resolved.ticket == ()
+    assert resolved.tree == _git(repo, "rev-parse", "main^{tree}")
+
+
 def test_target_moved_is_a_watcher_event_and_a_cli_choice(tmp_path):
     assert watcher.TARGET_MOVED == "target-moved"
     assert watcher.TARGET_MOVED in watcher.EVENTS
@@ -746,36 +775,36 @@ def test_a_non_ascii_conflict_stays_kept_when_git_bytes_would_be_read_as_cp1252(
         cmd = args[3] if len(args) > 3 and args[0] == "git" and args[1] == "-C" else ""
         # Skip `git -C <path> <cmd>`: the path itself contains ':' on Windows.
         tail = args[4:] if cmd else args
-        encoding = kw.get("encoding")
-        errors = kw.get("errors") or "strict"
-        if kw.get("text") and not encoding:
-            encoding = "cp1252"
-
-        def dec(payload: bytes) -> str:
-            return payload.decode(encoding or "utf-8", errors=errors)
+        def result(status: int, stdout: bytes, stderr: bytes = b""):
+            if kw.get("text") or kw.get("encoding") or kw.get("errors"):
+                encoding = kw.get("encoding") or "cp1252"
+                errors = kw.get("errors") or "strict"
+                return subprocess.CompletedProcess(
+                    argv, status, stdout.decode(encoding, errors), stderr.decode(encoding, errors))
+            return subprocess.CompletedProcess(argv, status, stdout, stderr)
 
         if cmd == "rev-parse":
             spec = next((part for part in tail if ":" in part), "")
             if spec:
                 path = spec.split(":", 1)[1]
                 if path == name:
-                    return subprocess.CompletedProcess(argv, 0, blob + "\n", "")
-                return subprocess.CompletedProcess(argv, 1, "", "missing")
-            return subprocess.CompletedProcess(argv, 0, "abc123\n", "")
+                    return result(0, f"{blob}\n".encode())
+                return result(1, b"", b"missing")
+            return result(0, b"abc123\n")
         if cmd == "merge-tree" and "-z" in args:
-            return subprocess.CompletedProcess(argv, 1, dec(merge_z), "")
+            return result(1, merge_z)
         if cmd == "merge-tree":
-            return subprocess.CompletedProcess(argv, 1, tree_id + "\n", "")
+            return result(1, f"{tree_id}\n".encode())
         if cmd == "read-tree":
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return result(0, b"")
         if cmd == "ls-tree":
-            return subprocess.CompletedProcess(argv, 0, dec(listed), "")
+            return result(0, listed)
         if cmd == "update-index":
             assert name in args
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return result(0, b"")
         if cmd == "write-tree":
-            return subprocess.CompletedProcess(argv, 0, "written\n", "")
-        return subprocess.CompletedProcess(argv, 1, "", f"unhandled {args}")
+            return result(0, b"written\n")
+        return result(1, b"", f"unhandled {args}".encode())
 
     monkeypatch.setattr(upstream_sync.subprocess, "run", run)
     resolved = upstream_sync.resolve_squash_conflicts(
