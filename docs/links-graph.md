@@ -128,7 +128,8 @@ Each owner has a Triage row (`contract_signature`) until they sign or the contra
 
 A clause becomes `needs_person` when it has had three rounds without agreement (six stored
 turns that are not acceptances), when the negotiation reaches 20 clauses or one side its 12th
-turn (the turn that crosses the limit stops the first open clause), when a side refuses it,
+turn (the turn that crosses the limit stops the first open clause; a 21st clause and a 13th
+turn from that side are refused), when a side refuses it,
 when a refusal carries `needs_action` (a link action that is off in a direction), or when it
 carries `contradicts_prd` `{prd_id, section}` (an approved PRD of that side's project with that
 section). `services/negotiation_questions.py:ask` files one `wait:decision` item in the linking

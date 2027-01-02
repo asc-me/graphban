@@ -87,6 +87,65 @@ def test_limits_ask_one_question(db):
     _shown_in_both(db, qs[0].decision["negotiation"]["clause_id"])
 
 
+def test_clause_21_is_refused(db):
+    n = _neg(db)
+    with pytest.raises(Validation):
+        neg_svc.take_turn(db, negotiation_id=n.id, side="from",
+                          new_clauses=[f"c{i}" for i in range(21)])
+    assert neg_svc.clauses(db, n.id) == []
+    neg_svc.take_turn(db, negotiation_id=n.id, side="from",
+                      new_clauses=[f"c{i}" for i in range(20)])
+    assert len(neg_svc.clauses(db, n.id)) == 20
+    waiting = [{"clause_id": c.id, "verb": "accept"} for c in neg_svc.clauses(db, n.id)
+               if neg_svc.waiting_for(c, "to")]
+    with pytest.raises(Validation):
+        neg_svc.take_turn(db, negotiation_id=n.id, side="to", answers=waiting,
+                          new_clauses=["c21"])
+    db.expire_all()
+    assert len(neg_svc.clauses(db, n.id)) == 20
+
+
+def _keep_open(db, n, side, i):
+    """Answer waiting clauses with a counter so at least one stays open, then add one."""
+    answers = []
+    for c in neg_svc.clauses(db, n.id):
+        if c.state == "needs_person":
+            continue
+        if neg_svc.waiting_for(c, side):
+            answers.append({"clause_id": c.id, "verb": "counter",
+                            "text": f"{side}-{i}-{c.id}", "reason": "still open"})
+    neg_svc.take_turn(db, negotiation_id=n.id, side=side, answers=answers,
+                      new_clauses=[f"{side}-new-{i}"])
+
+
+def test_a_thirteenth_turn_from_one_side_is_refused(db, monkeypatch):
+    monkeypatch.setattr(nq, "CLAUSE_LIMIT", 100)
+    monkeypatch.setattr(nq, "ROUNDS_LIMIT", 100)  # counters must not stop the clause first
+    n = _neg(db)
+    side = "from"
+    from_turns = 0
+    i = 0
+    while from_turns < nq.SIDE_TURN_LIMIT:
+        _keep_open(db, n, side, i)
+        if side == "from":
+            from_turns += 1
+        side = "to" if side == "from" else "from"
+        i += 1
+    db.expire_all()
+    row = _neg_row(db, n.id)
+    assert row.state == "running"
+    if row.turn_side == "to":
+        _keep_open(db, n, "to", i)
+        db.expire_all()
+        row = _neg_row(db, n.id)
+    before = len(neg_svc.clauses(db, n.id))
+    with pytest.raises(Validation):
+        _keep_open(db, n, "from", i + 1)
+    db.expire_all()
+    assert len(neg_svc.clauses(db, n.id)) == before
+    assert len({t.round for t in neg_svc.turns(db, n.id) if t.side == "from"}) == 12
+
+
 def test_twelve_turns_for_one_side_ask_one_question(db, monkeypatch):
     monkeypatch.setattr(nq, "CLAUSE_LIMIT", 100)  # 24 turns add 24 clauses
     n = _neg(db)

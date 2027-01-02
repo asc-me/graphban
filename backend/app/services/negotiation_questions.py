@@ -7,9 +7,10 @@ row (`triage._negotiation_question_rows`), so there is one question, not two.
 Rules:
 - Stops: a clause with three rounds and no agreement (a round is one turn from each side, so
   six stored turns on the clause); a negotiation that reaches 20 clauses or 12 turns for one
-  side (the turn that crosses the limit stops the first open clause); a clause an agent says
-  needs an action that is off; a clause an agent says contradicts an approved PRD, named by
-  PRD and section and checked here; a clause an agent refuses.
+  side (the turn that crosses the limit stops the first open clause; a 21st clause and a
+  13th turn from that side are refused); a clause an agent says needs an action that is off;
+  a clause an agent says contradicts an approved PRD, named by PRD and section and checked
+  here; a clause an agent refuses.
 - Only the clause is `needs_person`; the negotiation is, when no other clause can move.
 - Nobody answering changes nothing: no timer, nothing agreed by default, and the contract in
   force stays. Answering the question is GRPH-3672.
@@ -17,7 +18,7 @@ Rules:
 # area: core
 from __future__ import annotations
 
-from sqlalchemy import select
+from sqlalchemy import String, cast, select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
@@ -135,9 +136,17 @@ def ask(db: Session, neg: ContractNegotiation, clause: ContractClause, *, cause:
 
 
 def _clause_questions(db: Session, project_ids) -> list[Item]:
+    ids = list(project_ids)
+    if not ids:
+        return []
+    # Tags and the negotiation payload are JSON; filter in SQL so a Triage feed does not
+    # load every unfinished item of the linking project(s).
     out = []
     for it in db.scalars(select(Item).where(
-            Item.project_id.in_(list(project_ids)), Item.status != "done")):
+            Item.project_id.in_(ids), Item.status != "done",
+            Item.decision.isnot(None),
+            cast(Item.tags, String).like('%"contract-clause"%'),
+            cast(Item.decision, String).like('%"negotiation"%'))):
         d = it.decision if isinstance(it.decision, dict) else {}
         if isinstance(d.get("negotiation"), dict) and not d.get("answer"):
             out.append(it)

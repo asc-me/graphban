@@ -217,6 +217,12 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         found: dict[int, tuple[str, dict]] = {}  # clause -> (cause, detail) for a question
         kept_before = sum(1 for c in rows.values() if c.state != "dropped")
         side_turns = len({t.round for t in turns(db, neg.id) if t.side == side})
+        if side_turns >= nq.SIDE_TURN_LIMIT:
+            raise Validation(
+                f"the {side} side has taken {nq.SIDE_TURN_LIMIT} turns; no further turn")
+        if new_clauses and kept_before + len(new_clauses) > nq.CLAUSE_LIMIT:
+            raise Validation(
+                f"a negotiation keeps at most {nq.CLAUSE_LIMIT} clauses")
         for a in answers:
             cid = a.get("clause_id")
             if cid not in rows:
@@ -309,13 +315,18 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
             nq.ask(db, neg, rows[cid], cause=cause, agent_id=agent_id, **detail)
         live = [c for c in kept if c.state != "needs_person"]
         stopped = len(live) != len(kept)
+        next_side = _other(side)
+        next_turns = len({t.round for t in turns(db, neg.id) if t.side == next_side})
         if stopped and all(c.state == "agreed" for c in live):
             # Nothing else can move: only a person can.
             neg.state, neg.turn_side = "needs_person", None
         elif not stopped and kept and all(c.state == "agreed" for c in kept):
             neg.state, neg.turn_side = "ready_to_sign", None
+        elif next_turns >= nq.SIDE_TURN_LIMIT:
+            # The side whose turn it would be has used its 12; nothing else can move.
+            neg.state, neg.turn_side = "needs_person", None
         else:
-            neg.state, neg.turn_side = "running", _other(side)
+            neg.state, neg.turn_side = "running", next_side
         neg.updated_at = now
         # A change to any clause clears the signatures in this same transaction (GRPH-3673).
         from app.services import contract_signing
