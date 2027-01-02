@@ -566,7 +566,7 @@ def put_review_level(body: LevelIn, db: Session = Depends(get_db),
                      level=body.level, actor=f"user:{user.id}",
                      role=authz.project_role(db, user.id, body.project_id))
     except reviews_svc.NotPermitted as e:
-        raise HTTPException(403, str(e)) from e
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
 
 
 class RatingIn(BaseModel):
@@ -584,7 +584,7 @@ def rate_security_finding(slug: str, finding_id: str, body: RatingIn,
         return _call(reviews_svc.rate_finding, db, project_id=body.project_id, slug=slug,
                      finding_id=finding_id, rating=body.rating, actor=f"user:{user.id}")
     except reviews_svc.NotPermitted as e:
-        raise HTTPException(403, str(e)) from e
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
 
 
 class VerdictRiskIn(BaseModel):
@@ -605,4 +605,4 @@ def accept_verdict_risk(slug: str, body: VerdictRiskIn, db: Session = Depends(ge
                      actor=f"user:{user.id}",
                      role=authz.project_role(db, user.id, body.project_id))
     except reviews_svc.NotPermitted as e:
-        raise HTTPException(403, str(e)) from e
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
