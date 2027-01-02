@@ -1556,6 +1556,8 @@ def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
     saved = contrib.list_contributions(db, "core", status="prepared")[0]
     assert saved["file_versions"] == expected
     assert {entry["path"] for entry in saved["preview"]["files"]} == set(expected)
+    assert contrib.sent_files(db, "core", REPO) == {}
+    contrib.record_contribution_opened(db, "core", req["id"], repo=REPO)
     assert contrib.sent_files(db, "core", REPO) == {k: [v] for k, v in expected.items()}
 
 
@@ -1589,9 +1591,7 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
         "target_commit": "c" * 40,
     }
     assert saved["file_versions"] == versions
-    assert contrib.sent_files(db, "core", REPO) == {
-        "src/a.py": ["a" * 40], "src/gone.py": ["deleted"],
-    }
+    assert contrib.sent_files(db, "core", REPO) == {}
     listed = contrib.list_contributions(db, "core", status="prepared")
     assert [row["id"] for row in listed] == [req["id"]]
     assert listed[0]["file_versions"] == versions
@@ -1604,13 +1604,54 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
         file_versions={"src/a.py": "b" * 40},
     )
     assert updated["file_versions"] == {"src/a.py": "b" * 40}
-    assert contrib.sent_files(db, "core", REPO) == {"src/a.py": ["b" * 40]}
+    assert contrib.sent_files(db, "core", REPO) == {}
 
     with pytest.raises(Validation):
         contrib.record_contribution_preview(
             db, "core", "missing", repo=REPO, branch="b", target_commit="c",
             files=[], size=0, title="x", description="",
         )
+
+
+def test_only_the_opened_contribution_supplies_versions_for_squash_resolution(client, auth, db):
+    item = _request_fixture(db)("Add work")
+    first = contrib.request_contribution(db, "core", REPO, [item.key])
+    second = contrib.request_contribution(db, "core", REPO, [item.key])
+    with pytest.raises(Validation, match="prepared"):
+        contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    blob = "5626abf0f72e58d7a153368ba57db4c673c0e171"
+    preview = dict(repo=REPO, branch="preview", target_commit="c" * 40,
+                   files=[{"path": "work.py"}], size=1, title="Add work", description="")
+    for request, version in ((first, blob), (second, "b" * 40)):
+        contrib.record_contribution_preview(
+            db, "core", request["id"], **preview, file_versions={"work.py": version})
+    db.commit()
+
+    def sent():
+        response = client.get("/api/projects/core/contributions/sent-files",
+                              params={"repo": REPO}, headers=auth)
+        assert response.status_code == 200, response.text
+        return response.json()["files"]
+
+    assert sent() == {}
+    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    db.commit()
+    assert sent() == {"work.py": [blob]}
+    opened, = contrib.list_contributions(db, "core", status="opened")
+    assert opened["file_versions"] == {"work.py": blob}
+    assert opened["preview"]["files"][0]["path"] == "work.py"
+    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.record_contribution_failure(db, "core", second["id"], repo=REPO, reason="failed")
+    with pytest.raises(Validation, match="prepared"):
+        contrib.record_contribution_opened(db, "core", second["id"], repo=REPO)
+
+    # A late watcher report cannot replace or hide the versions already sent.
+    with pytest.raises(Validation, match="opened"):
+        contrib.record_contribution_preview(
+            db, "core", first["id"], **preview, file_versions={"work.py": "d" * 40})
+    with pytest.raises(Validation, match="opened"):
+        contrib.record_contribution_failure(db, "core", first["id"], repo=REPO, reason="late")
+    assert sent() == {"work.py": [blob]}
 
 
 def test_the_contribution_request_and_preview_routes(client, auth, db):

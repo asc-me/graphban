@@ -5934,8 +5934,8 @@ export interface ContributionWrite {
 }
 
 /** A contribution request's state (GRPH-3566, P170): picked and waiting for the watcher,
- * built with a preview ready for a person to check, or failed with a plain reason. */
-export type ContributionRequestStatus = "requested" | "prepared" | "failed";
+ * built with a preview, failed with a plain reason, or opened as a target PR. */
+export type ContributionRequestStatus = "requested" | "prepared" | "failed" | "opened";
 
 /** One file changed in a prepared contribution preview. */
 export interface ContributionPreviewFile {
@@ -5976,7 +5976,7 @@ export interface ContributionRequest {
   preview: ContributionPreview | null;
   /** Plain reason the watcher could not prepare the branch, when status is `failed`. */
   failure_reason?: string;
-  /** The exact blob version of every file sent with this contribution. */
+  /** Exact file versions in the preview, retained after the target PR opens. */
   file_versions: Record<string, string>;
   created_at: string | null;
   prepared_at: string | null;

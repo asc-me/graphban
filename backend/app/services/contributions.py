@@ -19,7 +19,7 @@ import re
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import delete, select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
@@ -86,6 +86,14 @@ def _branch(raw) -> str | None:
     return value or None
 
 
+def _lock_sqlite_writer(db: Session) -> None:
+    # SQLite ignores FOR UPDATE and defers taking its writer lock until the first write.
+    if db.get_bind().dialect.name == "sqlite":
+        connection = db.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def row_for(db: Session, project_id: str, repo: str, *,
             for_update: bool = False) -> RepoContribution | None:
     """The stored row for one repository, or None when the repository has no setting."""
@@ -95,14 +103,9 @@ def row_for(db: Session, project_id: str, repo: str, *,
     )
     if for_update:
         # Serialise the ticket lookup and write on the setting, which exists even
-        # when there is no ticket to lock. SQLite ignores FOR UPDATE and defers
-        # taking its writer lock until the first write.
-        if db.get_bind().dialect.name == "sqlite":
-            connection = db.connection()
-            if not connection.connection.driver_connection.in_transaction:
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
-        else:
-            query = query.with_for_update()
+        # when there is no ticket to lock.
+        _lock_sqlite_writer(db)
+        query = query.with_for_update()
         query = query.execution_options(populate_existing=True)
     return db.scalar(query)
 
@@ -612,15 +615,23 @@ def sent_files(db: Session, project_id: str, repo: str) -> dict[str, list[str]]:
     """Every version of every file sent for this repository, as `{path: [file_version, …]}`.
 
     All versions are kept: if v1 was squashed while v2 is still open, the target holding
-    exactly v1 still matches a version we sent. No row for a path means nothing was sent
-    for it, which is not the same as agreeing with the target.
+    exactly v1 still matches a version we sent. A preview alone gives no evidence that
+    the target got the file.
     """
     normalized = _key(repo)
+    # Sent records predate contribution requests. Keep those standalone records, but
+    # require a confirmed PR opening for versions belonging to a request.
     rows = db.scalars(
         select(ContributionSentFile)
+        .outerjoin(Contribution, and_(
+            Contribution.id == ContributionSentFile.contribution_id,
+            Contribution.project_id == ContributionSentFile.project_id,
+            Contribution.repo == ContributionSentFile.repo,
+        ))
         .where(
             ContributionSentFile.project_id == project_id,
             ContributionSentFile.repo == normalized,
+            or_(Contribution.id.is_(None), Contribution.status == "opened"),
         )
         .order_by(ContributionSentFile.created_at, ContributionSentFile.id)
     ).all()
@@ -1156,7 +1167,8 @@ def file_update_problem(
 
 #: A contribution request waits for the watcher (`requested`), then carries its built
 #: branch and preview (`prepared`) or the plain reason it could not be prepared (`failed`).
-CONTRIBUTION_REQUEST_STATES = ("requested", "prepared", "failed")
+#: A confirmed target PR opening moves the prepared request to `opened`.
+CONTRIBUTION_REQUEST_STATES = ("requested", "prepared", "failed", "opened")
 
 
 def _request_keys(raw) -> list[str]:
@@ -1444,7 +1456,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
     from app.config import settings
 
     preview = None
-    if row.status == "prepared":
+    if row.status in ("prepared", "opened"):
         preview = {
             "title": row.title or "",
             "description": row.description or "",
@@ -1676,6 +1688,36 @@ def _preview_dependencies(raw) -> list[dict]:
     return out
 
 
+def _contribution_for_report(
+    db: Session, project_id: str, contribution_id: str, repo: str,
+) -> Contribution:
+    # Serialize a PR confirmation with a concurrent preview or failure report.
+    _lock_sqlite_writer(db)
+    row = db.get(Contribution, contribution_id, with_for_update=True, populate_existing=True)
+    if row is None or row.project_id != project_id:
+        raise Validation(f"no contribution {contribution_id!r} in this project")
+    normalized = _key(repo)
+    if normalized != row.repo:
+        raise Validation(f"this report was for {normalized}, and the contribution is for {row.repo}")
+    return row
+
+
+def record_contribution_opened(
+    db: Session, project_id: str, contribution_id: str, *, repo: str,
+) -> dict:
+    """Confirm that the target PR opened for this prepared branch.
+
+    Only a successful opening makes its versions eligible for squash resolution.
+    Repeated confirmations preserve the original preview and versions.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status not in ("prepared", "opened"):
+        raise Validation("only a prepared contribution can be opened")
+    row.status = "opened"
+    db.flush()
+    return contribution_view(db, row)
+
+
 def record_contribution_preview(
     db: Session,
     project_id: str,
@@ -1692,21 +1734,14 @@ def record_contribution_preview(
     file_versions: dict[str, str] | None = None,
     prepared_at: datetime | None = None,
 ) -> dict:
-    """Store the branch and preview the watcher built, and the exact file versions sent.
+    """Store the branch and preview the watcher built, and its exact file versions.
 
-    The versions are written to `contribution_sent_files` keyed by this contribution, so a
-    later update can compare the target's version with the one we sent and the contribution
-    can read back every file version it carries. Re-reporting a contribution replaces its
-    versions instead of duplicating them.
+    The contribution can read its versions immediately. Re-reporting replaces the
+    preview's versions until the target PR opens.
     """
-    row = db.get(Contribution, contribution_id)
-    if row is None or row.project_id != project_id:
-        raise Validation(f"no contribution {contribution_id!r} in this project")
-    normalized = _key(repo)
-    if normalized != row.repo:
-        raise Validation(
-            f"this preview was for {normalized}, and the contribution is for {row.repo}"
-        )
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        raise Validation("cannot replace the preview of an opened contribution")
     branch_name = str(branch or "").strip()
     if not branch_name or any(ch.isspace() for ch in branch_name):
         raise Validation("branch must be one branch name")
@@ -1774,14 +1809,9 @@ def record_contribution_failure(
     shows `failure_reason` instead. The reason is a short plain-language explanation from
     the watcher, never raw Git output or file contents.
     """
-    row = db.get(Contribution, contribution_id)
-    if row is None or row.project_id != project_id:
-        raise Validation(f"no contribution {contribution_id!r} in this project")
-    normalized = _key(repo)
-    if normalized != row.repo:
-        raise Validation(
-            f"this failure was for {normalized}, and the contribution is for {row.repo}"
-        )
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        raise Validation("cannot mark an opened contribution as failed")
     plain_reason = str(reason or "").strip()
     if not plain_reason:
         raise Validation("a failed contribution needs a reason")

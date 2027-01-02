@@ -6400,7 +6400,7 @@ class Contribution(Base):
     repo: Mapped[str] = mapped_column(String, nullable=False)
     target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
     target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
-    #: requested | prepared | failed (services/contributions.CONTRIBUTION_REQUEST_STATES)
+    #: requested | prepared | failed | opened (services/contributions.CONTRIBUTION_REQUEST_STATES)
     status: Mapped[str] = mapped_column(
         String, nullable=False, default="requested", server_default="requested")
     requested_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6427,13 +6427,13 @@ class Contribution(Base):
 
 
 class ContributionSentFile(Base):
-    """The exact version of one file sent in a contribution (GRPH-3563, P170).
+    """The exact version of one file in a contribution (GRPH-3563, P170).
 
     Recorded per `(project_id, repo, contribution_id, path)`. A later update reads these
     versions to tell whether the target's version of a conflicting file is exactly the
     version we sent, so that conflict can keep our version instead of filing a ticket.
-    No row for a file means nothing was sent for it. Written by
-    `services/contributions`."""
+    A request's versions count as sent only after its target PR opens. Standalone sent
+    records predate requests. Written by `services/contributions`."""
 
     __tablename__ = "contribution_sent_files"
     __table_args__ = (
@@ -6448,10 +6448,10 @@ class ContributionSentFile(Base):
     project_id: Mapped[str] = mapped_column(
         String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
     repo: Mapped[str] = mapped_column(String, nullable=False)
-    #: The contribution this file version was sent with.
+    #: The contribution this file version belongs to.
     contribution_id: Mapped[str] = mapped_column(String, nullable=False)
     path: Mapped[str] = mapped_column(String, nullable=False)
-    #: The git blob id of the file version sent (never its bytes).
+    #: The git blob id of the file version (never its bytes).
     file_version: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
