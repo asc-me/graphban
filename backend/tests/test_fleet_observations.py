@@ -45,6 +45,7 @@ from gbfleet.heartbeat import keep  # noqa: E402
 from gbfleet.supervisor import Wave, _record_cut_from  # noqa: E402
 
 from app.models import Agent, ApiKey, Item  # noqa: E402
+from app.services import drains as drains_svc  # noqa: E402
 from app.services import fleet as fleet_svc  # noqa: E402
 from app.services.items import (  # noqa: E402
     COMMITTED_MARKER, CUT_FROM_MARKER, DEFAULT_LEASE_SECONDS, _aware, claimable,
@@ -1439,11 +1440,11 @@ def test_a_cut_from_with_commits_beyond_the_base_names_them():
     assert plain["detail"].endswith("the base, which carries none of this item's work")
 
 
-def test_a_drain_on_a_later_wave_records_for_an_item_an_earlier_wave_cut(client, auth, db):
-    """GRPH-3741. The drain restarted on wave-2's key; wave-1 built the ticket. Its PR link
-    lands. A hand-labelled wave and another project's key are still refused.
+def test_a_later_wave_without_the_drain_host_is_still_404(client, auth, db):
+    """GRPH-3741. Confirmed 404: wave-2's key did not mint the seat, so `pr_opened` is refused
+    until that key is a declared host of the drain covering the item.
 
-    Sabotage: make `_earlier_wave_of_this_drain` return False and the first post is 404.
+    Sabotage: drop the drain-host check and this post is 200.
     """
     proj, hand, _planner1 = _project(client, auth)
     _worker, item = _item(client, hand, title="earlier-wave")
@@ -1454,10 +1455,97 @@ def test_a_drain_on_a_later_wave_records_for_an_item_an_earlier_wave_cut(client,
                          json={"project_id": proj, "role": "planner", "wave": "wave-2"},
                          headers=auth).json()["plaintext"]
     minter = _ok(client, first, "register_agent", {"label": "drain-1", "branch": "gb/obs"})
+    _ok(client, second, "register_agent", {"label": "drain-2", "branch": "gb/obs"})
     _bind(db, proj, item, wave="wave-1", minted_by=minter["agent_id"])
     got = _post(client, second, item_id=item, kind="pr_opened", branch="gb/obs",
                 url="https://github.com/o/r/pull/5")
+    assert got.status_code == 404, got.text
+    assert "no such item" in got.text
+
+
+def test_a_drain_on_a_later_wave_records_for_an_item_an_earlier_wave_cut(client, auth, db):
+    """GRPH-3741. Wave-1 built the ticket; wave-2 of the same drain declared as its host.
+    The PR link lands, `cut_from` from wave-2 is still refused, and a reviewer then gets
+    the ticket. Another project's key is still refused.
+
+    Sabotage: skip `_drain_may_record_pr` in `record_observation` and the host's post is 404.
+    """
+    proj, hand, _planner1 = _project(client, auth)
+    first = client.post("/api/fleet/keys",
+                        json={"project_id": proj, "role": "planner", "wave": "wave-1"},
+                        headers=auth).json()["plaintext"]
+    second = client.post("/api/fleet/keys",
+                         json={"project_id": proj, "role": "planner", "wave": "wave-2"},
+                         headers=auth).json()["plaintext"]
+    minter = _ok(client, first, "register_agent",
+                 {"label": "drain-1", "branch": "gb/obs", "role_hint": "planner"})
+    later = _ok(client, second, "register_agent",
+                {"label": "drain-2", "branch": "gb/obs", "role_hint": "planner"})
+    line = _ok(client, first, "create_line", {"agent_id": minter["agent_id"]})
+    made = _ok(client, hand, "create_item",
+               {"title": "earlier-wave", "status": "next", "effort": 1, "kind": "fix",
+                "line_id": line["id"], "touchpoints": ["backend/app/x.py"],
+                "description": "## Acceptance\n- the pull request link is recorded"})
+    item = made["id"]
+    joined = _ok(client, first, "add_to_drain",
+                 {"agent_id": minter["agent_id"], "drain": "main", "scope": line["id"]})
+    assert joined["name"] == "main"
+    builder_key = client.post(
+        "/api/fleet/keys", json={"project_id": proj, "role": "worker", "wave": "wave-1"},
+        headers=auth).json()["plaintext"]
+    reviewer_key = client.post(
+        "/api/fleet/keys", json={"project_id": proj, "role": "worker", "wave": "wave-2"},
+        headers=auth).json()["plaintext"]
+    worker = _ok(client, builder_key, "register_agent",
+                 {"label": "builder", "branch": "gb/obs",
+                  "capabilities": {"instance": "earlier-wave", "vendor": "cursor"}})
+    claimed = _ok(client, builder_key, "claim_next", {"agent_id": worker["agent_id"]})
+    assert claimed["item"]["id"] == item
+    _bind(db, proj, item, wave="wave-1", minted_by=minter["agent_id"])
+    _ok(client, builder_key, "update_item",
+        {"id": item, "status": "review", "agent_id": worker["agent_id"]})
+
+    bare = _post(client, second, item_id=item, kind="pr_opened", branch="gb/obs",
+                 url="https://github.com/o/r/pull/5")
+    assert bare.status_code == 404, bare.text
+
+    drains_svc.ensure(db, proj, "other")
+    db.commit()
+    stranger = client.post("/api/fleet/drain-host", headers={"X-API-Key": second}, json={
+        "project_id": proj, "agent_id": later["agent_id"], "drain": "other", "host": "box-b"})
+    assert stranger.status_code == 200, stranger.text
+    wrong_drain = _post(client, second, item_id=item, kind="pr_opened", branch="gb/obs",
+                        url="https://github.com/o/r/pull/5")
+    assert wrong_drain.status_code == 404, wrong_drain.text
+
+    hosted = client.post("/api/fleet/drain-host", headers={"X-API-Key": second}, json={
+        "project_id": proj, "agent_id": later["agent_id"], "drain": "main", "host": "box"})
+    assert hosted.status_code == 200, hosted.text
+
+    planted = _post(client, second, item_id=item, kind="cut_from", branch="gb/obs", base=BASE)
+    assert planted.status_code == 404, planted.text
+
+    _reviewer_seat, reviewer_code = fleet_svc.issue_enrolment(
+        db, project_id=proj, role="worker", minted_by=minter["agent_id"], review_only=True)
+    reviewer = _ok(client, reviewer_key, "register_agent",
+                   {"label": "reviewer", "enrolment_code": reviewer_code,
+                    "capabilities": {"vendor": "anthropic"}})
+    withheld = _ok(client, reviewer_key, "claim_review", {"agent_id": reviewer["agent_id"]})
+    assert withheld.get("claimed") is False, withheld
+    assert any(w.get("rule") == fleet_svc.WITHHELD_PR_UNLINKED
+               for w in withheld.get("withheld") or []), withheld
+
+    got = _post(client, second, item_id=item, kind="pr_opened", branch="gb/obs",
+                url="https://github.com/o/r/pull/5")
     assert got.status_code == 200, got.text
+    details = _ok(client, hand, "get_item_details", {"id": item})
+    assert any(e.get("kind") == "url" and e.get("url") == "https://github.com/o/r/pull/5"
+               for e in details["evidence"])
+
+    taken = _ok(client, reviewer_key, "claim_review", {"agent_id": reviewer["agent_id"]})
+    assert taken.get("claimed") is True, taken
+    assert taken["item"]["id"] == item
+
     other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
     foreign = client.post("/api/fleet/keys",
                           json={"project_id": other, "role": "planner", "wave": "wave-2"},

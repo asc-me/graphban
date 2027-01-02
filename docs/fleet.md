@@ -970,6 +970,8 @@ The key that counts is the one the agent registered on. The item keeps each auth
 When the server refuses the `pr_opened` post, the drain logs `pr_link_refused` with the
 ticket, the pull request and the server's own reason, and the `review_waits_on_pr` line
 carries the same reason. A ticket that stays in this wait for more than three cycles raises
-one `drain_notice` event naming what is missing. A drain restarted on a later numbered wave
-key (same user, same project) may record links for tickets an earlier wave built; a key of
-another project or a hand-labelled wave is still refused.
+one `drain_notice` event naming what is missing. A later wave of the same drain may record
+the pull request link when its key has declared as a host of that drain (`POST
+/api/fleet/drain-host`); `_key_supervises_seat` is unchanged, so a later wave still cannot
+plant `cut_from` on an item an earlier wave cut. A key of another project, or a later wave
+that has not declared on that drain, is still refused.
