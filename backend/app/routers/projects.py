@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
@@ -1277,6 +1277,7 @@ def send_back_link_contract(
 def answer_link_clause(
     link_id: str,
     body: ClauseAnswerIn,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -1290,7 +1291,8 @@ def answer_link_clause(
         return nq.answer(
             db, user=user, neg_id=neg.id, clause_id=body.clause_id, option=body.option,
             text=body.text, accept_ruling=body.accept_ruling,
-            turn_on=body.turn_on.model_dump() if body.turn_on else None)
+            turn_on=body.turn_on.model_dump() if body.turn_on else None,
+            defer=background.add_task)
     except nq.NotOwner as e:
         raise Refused(403, str(e), rule_id="project_links.clause_answer_owner_only") from e
     except NotFound as e:

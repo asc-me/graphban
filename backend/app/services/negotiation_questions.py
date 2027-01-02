@@ -217,7 +217,7 @@ def find_question(db: Session, neg: ContractNegotiation, clause_id: int) -> Item
 
 def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None = None,
            text: str | None = None, accept_ruling: int | None = None,
-           turn_on: dict | None = None) -> dict:
+           turn_on: dict | None = None, defer=None) -> dict:
     """A person answers the question on a clause. One transaction; a refusal stores nothing.
 
     `option` is one of the question's options (or `from` / `to`), `text` is their own words;
@@ -316,7 +316,7 @@ def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None
             rulings_svc.settle(db, item, answer_doc, accepted=accepted, agent=None,
                                says_same=None)
             db.flush()
-            items_svc.update_item(db, item.id, status="done", blocker="")
+            items_svc.update_item(db, item.id, defer=defer, status="done", blocker="")
         else:
             picks = [p for p in (info.get("picks") or []) if p.get("user_id") != user_id]
             info = {**info, "picks": [*picks, record]}
