@@ -178,3 +178,83 @@ def test_grill_prd_reports_whether_it_needed_a_second_attempt(client, auth, db):
     body = out["structuredContent"]
     assert "questions" in body
     assert body["retried"] is False, "the stub provider answers first time"
+
+
+def test_a_timed_out_request_at_180_returns_graphbans_message(client, auth, db, monkeypatch):
+    """GRPH-3791. A call configured for 180s that hits that limit returns Graphban's
+    deadline message to the caller. A 504 or a generic error at this boundary is the
+    defect: the proxy tests only read the Caddyfile, and the provider test at 0.5s
+    never leaves the adapter.
+
+    The clock steps past the budget, so the request takes the real provider path
+    and does not wait 180 seconds.
+    """
+    import httpx
+
+    from app.config import settings
+    from app.providers import openai_compat
+    from app.services.platform import Resolved
+
+    budget = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", budget)
+    now = {"t": 0.0}
+
+    def monotonic():
+        # Each read moves further than the budget, so the deadline set on one read
+        # is already past on the next. Extra reads in between still fire it.
+        now["t"] += budget + 1
+        return now["t"]
+
+    monkeypatch.setattr(openai_compat.time, "monotonic", monotonic)
+
+    seen: dict = {}
+
+    class _Chunk:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self):
+            yield 'data: {"choices": [{"delta": {"content": "x"}}]}'
+
+    def fake_stream(method, url, **kw):
+        seen["timeout"] = kw.get("timeout")
+        seen["url"] = url
+        return _Chunk()
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    chat = openai_compat.OpenAICompatChat("https://gw.example/v1", "k", "slow-model")
+    monkeypatch.setattr(
+        prd_svc.platform_svc, "resolve_role",
+        lambda *_a, **_k: Resolved("openai", chat, model="slow-model"),
+    )
+
+    key = client.post("/api/api-keys", json={"name": "timeout-180"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Spec", project_id="core",
+                             body="# Spec\n\n## 1. Overview\n\nSomething.\n")
+    response = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "grill_prd", "arguments": {"prd_id": prd.id}}},
+        headers={"X-API-Key": key},
+    )
+
+    assert response.status_code != 504
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result.get("isError") is True, result
+    text = result["content"][0]["text"]
+    err = result["structuredContent"]["error"]
+    assert err["code"] != "internal", text
+    assert f"exceeded the {budget}s total deadline" in err["message"], err
+    assert "slow-model" in err["message"]
+    assert f"exceeded the {budget}s total deadline" in text
+    assert "LLM_TIMEOUT_SECONDS" in text
+    assert seen["timeout"] is not None and seen["timeout"].read == budget
+    assert str(seen["url"]).endswith("/chat/completions")
