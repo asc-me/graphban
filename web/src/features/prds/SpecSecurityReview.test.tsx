@@ -33,6 +33,10 @@ describe("Security review section", () => {
   it("shows what was reviewed, untrue statements, findings and decisions", () => {
     render(<SpecSecurityReviewView review={reviewed} />);
     expect(screen.getByTestId("security-review-reviewed").textContent).toMatch(/opus.*independent/);
+    cleanup();
+    render(<SpecSecurityReviewView review={{ ...reviewed, independent: false }} />);
+    expect(screen.getByTestId("security-review-reviewed").textContent).toMatch(
+      /not independent: at enforce a review that shares only the vendor and model still counts; one that shares an agent or access key does not/);
     expect(screen.getByTestId("security-not-true").textContent).toMatch(/only an admin can delete.*GRPH-1/);
     expect(screen.getByTestId("security-finding").textContent).toMatch(/high.*delete is open.*confirmed by test/);
     expect(screen.getByTestId("security-decisions").textContent).toMatch(/SSO/);

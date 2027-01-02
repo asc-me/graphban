@@ -799,10 +799,9 @@ def _security_review_counts(db: Session, project_id: str) -> dict:
         if not setting.get("required"):
             continue
         required += 1
-        newest = db.scalars(select(SpecReview).where(
-            SpecReview.project_id == project_id, SpecReview.slug == doc.slug
-        ).order_by(SpecReview.created_at.desc())).first()
-        if newest is not None and newest.spec_version == documents_svc.spec_label(doc):
+        # GRPH-3796: `current` is a review that counts, the answer approval and the watcher read.
+        if reviews.review_standing(db, project_id=project_id, slug=doc.slug,
+                                   version=documents_svc.spec_label(doc)) == reviews.COUNTS:
             current += 1
 
     open_by = {s: 0 for s in reviews.SEVERITIES}
@@ -921,9 +920,13 @@ def _security_review_state(db: Session, project_id: str, slug: str) -> dict:
     matched = list((setting.get("proposal") or {}).get("matched") or [])
     required = bool(setting.get("required"))
     turned_off = (not required) and setting.get("source") == "person"
-    reviewed = review.get("status") == "Reviewed"
-    stale = reviewed and review.get("spec_version") != review.get("current_version")
-    done = reviewed and not stale
+    # GRPH-3796: done is a review of the newest version that counts, the answer approval and
+    # the watcher read. One that is there and is not independent leaves the review needed.
+    rows = documents_svc._spec_rows(db, project_id, slug)
+    standing = reviews.review_standing(
+        db, project_id=project_id, slug=slug,
+        version=documents_svc.spec_label(rows[-1])) if rows else reviews.NOT_REVIEWED
+    done = standing == reviews.COUNTS
     if turned_off:
         status = "turned_off"
     elif not required:
@@ -934,6 +937,7 @@ def _security_review_state(db: Session, project_id: str, slug: str) -> dict:
         status = "needed"
     return {
         "status": status, "required": required, "needed": status == "needed",
+        "not_independent": status == "needed" and standing == reviews.NOT_INDEPENDENT,
         "matched": matched, "reason": setting.get("reason") or "",
         "set_by": setting.get("set_by"), "set_at": setting.get("set_at"),
         "source": setting.get("source"), "review": review,
@@ -1015,6 +1019,9 @@ def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict,
     if sec and sec.get("needed"):
         why = ("Needed because " + ", ".join(sec.get("matched") or []) + "."
                if sec.get("matched") else "This spec needs a security review.")
+        if sec.get("not_independent"):
+            why += (" The review of this version is not independent, so it does not count: "
+                    "another agent reviews it.")
         add("security_review", "Get the security review done", why)
     return out
 

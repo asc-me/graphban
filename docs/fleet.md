@@ -684,8 +684,10 @@ The watcher uses a merge commit only after this repository's CI has passed on th
 ### The spec reviewer (`--on spec-review`, GRPH-P165)
 
 `gbfleet until --on spec-review --project <id>` starts one reviewer child for each system spec
-waiting for its security review: the spec's `security review` setting is required and no review
-is recorded on its newest version (`GET /api/specs/reviews/waiting?project_id=`). Each child
+waiting for its security review: the spec's `security review` setting is required and its
+newest version has no review that counts (`GET /api/specs/reviews/waiting?project_id=`). A
+review that is not independent by agent or access key does not count (GRPH-3796), so its spec
+stays waiting and the 30-minute wait below applies to it as it does to no review at all. Each child
 runs on a review-only seat and a key limited to that one spec (GRPH-3467), so it can read and
 record that one review and do nothing else. A spec whose reviewer is still running is not
 started again. A reviewer that ends without recording a review leaves its spec waiting, and the
