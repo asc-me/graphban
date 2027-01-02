@@ -65,3 +65,120 @@ def test_header_drops_the_stored_suite_id_prefix_from_the_version():
                                           ("gbfleet-template@1.0.1+repo@2", "repo v1.0.1+2")])
 def test_suite_label_never_doubles_the_v(version, want):
     assert c.suite_label("repo", version) == want
+
+
+def _sized(model, greens, size="S"):
+    outs = [{"task_id": f"t{i}", "run": 1, "size_band": size if i < 2 else "L", "capabilities": ["B7"],
+             "outcome": "check_green" if i in greens else "check_red"} for i in range(4)]
+    return {"id": "x" + model, "run_id": model, "vendor": "v", "model": model, "suite_id": "s",
+            "suite_version": "1", "outcomes": outs,
+            "rollups": {"B7": {"n": 4, "green": len(greens), "excluded": 0}}}
+
+
+def test_compare_shows_size_capability_and_points_below_sonnet():
+    out = "\n".join(c.compare(_sized("small", {0}), _sized("sonnet", {0, 1, 2, 3})))
+    assert "S: 1/2 | 2/2" in out and "L: 0/2 | 2/2" in out
+    assert "B7: 1/4 | 4/4" in out
+    assert "75.0 points below Sonnet" in out
+
+
+def test_compare_groups_stored_outcomes_that_kept_size_band():
+    """The server view is what compare reads. Outcomes without size_band collapse to `?`."""
+    def stored(model, bands):
+        outs = [{"task_id": f"t{i}", "run": 1, "size_band": band, "capabilities": ["B7"],
+                 "outcome": "check_green" if i == 0 else "check_red"}
+                for i, band in enumerate(bands)]
+        return {"id": "x" + model, "run_id": model, "vendor": "v", "model": model,
+                "suite_id": "s", "suite_version": "1", "outcomes": outs}
+
+    out = "\n".join(c.compare(stored("small", ["S", "L"]), stored("sonnet", ["S", "L"])))
+    assert "S: 1/1 | 1/1" in out and "L: 0/1 | 0/1" in out
+    assert "?: " not in out
+    dropped = stored("small", ["S", "L"])
+    for o in dropped["outcomes"]:
+        o.pop("size_band")
+    lost = "\n".join(c.compare(dropped, stored("sonnet", ["S", "L"])))
+    assert "?: 1/2 |" in lost
+
+
+def _leaf(verdict, reason=""):
+    return {"verdict": verdict, "reason": reason}
+
+
+def _stored(model, outcomes, rollups):
+    return {"id": "bnb_" + model, "run_id": model, "vendor": "anthropic", "model": model,
+            "binary_version": "1.0", "suite_id": "template", "suite_version": "2.1.0",
+            "outcomes": outcomes, "rollups": rollups}
+
+
+def _roll(n, green, excluded=0):
+    return {"n": n, "green": green, "excluded": excluded}
+
+
+#: Two records as the server stores them: the outcomes are COMPARE_A and COMPARE_B of
+#: backend/tests/test_bench_runs.py, and the rollups are the ones that file asserts the server
+#: computes for them. Keep the two files in step.
+SERVER_A = _stored("sonnet", [
+    {"task_id": "b1", "outcome": "check_green", "capabilities": ["A3", "C1"], "size_band": "M",
+     "leaves": {"A3": _leaf("pass"), "C1": _leaf("fail", "no test")}},
+    {"task_id": "b2", "outcome": "check_red", "capabilities": ["A1"], "size_band": "S",
+     "leaves": {"A1": _leaf("fail")}},
+    {"task_id": "b3", "outcome": "check_green", "capabilities": ["A1", "E1"], "size_band": "S",
+     "leaves": {"A1": _leaf("pass")}},
+    {"task_id": "b4", "outcome": "harness_error", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "r1", "outcome": "sign_off", "capabilities": ["F2"], "kind": "review",
+     "expect": "bounce"},
+    {"task_id": "r2", "outcome": "sign_off", "capabilities": ["F1"], "kind": "review",
+     "expect": "sign_off"},
+], {"A3": _roll(1, 1), "C1": _roll(1, 0), "A1": _roll(2, 1, 1), "E1": _roll(0, 0, 1),
+    "F2": _roll(1, 0), "F1": _roll(1, 1)})
+SERVER_B = _stored("opus", [
+    {"task_id": "b1", "outcome": "check_green", "capabilities": ["A3", "C1"], "size_band": "M",
+     "leaves": {"A3": _leaf("pass"), "C1": _leaf("excluded", "no diff")}},
+    {"task_id": "b2", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "b3", "outcome": "check_red", "capabilities": ["A1", "E1"], "size_band": "S",
+     "leaves": {"A1": _leaf("fail"), "E1": _leaf("pass")}},
+    {"task_id": "b4", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "r1", "outcome": "bounce", "capabilities": ["F2"], "kind": "review",
+     "expect": "bounce"},
+    {"task_id": "r2", "outcome": "bounce", "capabilities": ["F1"], "kind": "review",
+     "expect": "sign_off"},
+], {"A3": _roll(1, 1), "C1": _roll(0, 0, 1), "A1": _roll(3, 2), "E1": _roll(1, 1),
+    "F2": _roll(1, 1), "F1": _roll(1, 0)})
+
+
+def _section(lines, title):
+    start = lines.index(title) + 1
+    end = lines.index("", start) if "" in lines[start:] else len(lines)
+    return lines[start:end]
+
+
+def test_each_capability_shows_the_servers_passes_and_runs_for_leaves_and_review_tasks():
+    """GRPH-3701 bounce: a capability is scored on its own leaf, not on the check, and the
+    review capabilities are listed. b1 is check_green in both runs and fails C1 in A."""
+    lines = c.compare(SERVER_A, SERVER_B)
+    assert _section(lines, "per capability (passes/runs)") == [
+        "  A1: 1/2 | 2/3",
+        "  A3: 1/1 | 1/1",
+        "  C1: 0/1 | 0/0",      # A: the leaf failed on a green check; B: excluded, not a run
+        "  E1: 0/0 | 1/1",      # A posted no E1 verdict; B passed E1 on a red check
+        "  F1: 1/1 | 0/1",      # review tasks: a pass is the expected verdict
+        "  F2: 0/1 | 1/1",
+    ]
+    # Every cell is the stored rollup's green over its runs, on both sides.
+    for side, rec in ((0, SERVER_A), (1, SERVER_B)):
+        for line in _section(lines, "per capability (passes/runs)"):
+            cap, cells = line.strip().split(": ")
+            roll = rec["rollups"][cap]
+            assert cells.split(" | ")[side] == f"{roll['green']}/{roll['n']}"
+    # Sizes and the Sonnet line are the build tasks by their check; plumbing is not a run.
+    assert _section(lines, "per size (passes/runs)") == ["  M: 1/1 | 1/1", "  S: 1/2 | 2/3"]
+    assert lines[-3:] == ["vs Sonnet (same build tasks)",
+                          "  anthropic:opus@1.0: 2/3 | Sonnet: 2/3", "  level with Sonnet"]
+
+
+def test_a_capability_run_more_than_once_shows_passes_over_runs_not_over_tasks():
+    a = _stored("sonnet", [], {"A1": {"n": 2, "green": 3, "excluded": 0, "runs": 4, "mixed": 1}})
+    b = _stored("opus", [], {"B7": _roll(5, 5)})
+    assert _section(c.compare(a, b), "per capability (passes/runs)") == [
+        "  A1: 3/4 | -", "  B7: - | 5/5"]
