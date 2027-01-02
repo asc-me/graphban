@@ -163,6 +163,20 @@ _PREDICATIVE_SPAN = re.compile(
     rf"\b(?i:render)\s+(?:{_PREDICATIVE})\b(?={_CLAUSE_END})"
 )
 
+#: A product name that opens with a platform word and carries an initialism (GRPH-3802).
+#: `Vercel AI Gateway`, `Cloudflare AI Gateway` and `Vercel AI SDK` are product names, not
+#: the Vercel or Cloudflare CLI with the subcommand `AI`: the all-caps alternative in
+#: `_SUBCOMMAND` exists so a shouted command (`Vercel DEPLOY`, `Railway UP`) still fires,
+#: and a product name's initialism has that same shape. What separates them is the next
+#: word — a product initialism is followed by another capitalised word (`Gateway`, `SDK`),
+#: while a shouted command ends the clause or is followed by lowercase (unless the whole
+#: line is shouted, in which case the base hit must still fire). The span is scrubbed only
+#: on a line that has lowercase letters, so `THE VERCEL PROJECT WILL BE REMOVED` stays a
+#: hit. Delete this scrub in `signals` and the named product list fires again.
+_PRODUCT_NAME_SPAN = re.compile(
+    rf"\b(?i:{_PLATFORMS})\s+[A-Z][A-Z0-9_-]+\s+[A-Z][A-Za-z0-9_-]*\b"
+)
+
 #: An attributive participle after the English verb `render` (GRPH-2163).
 #: "only to render adopted notes" and "render ordered lists" are the verb
 #: plus a participle that modifies the next word. GRPH-2137 was refused on
@@ -356,6 +370,8 @@ def signals(text: str | None) -> list[dict]:
             # see the original line: scrubbing must not hide them.
             if name == "platform-command":
                 haystack = _LEGEND_SPAN.sub(_blank, stripped)
+                if stripped != stripped.upper():
+                    haystack = _PRODUCT_NAME_SPAN.sub(_blank, haystack)
                 haystack = _PREDICATIVE_SPAN.sub(_blank, haystack)
                 haystack = _ATTRIBUTIVE_SPAN.sub(_blank, haystack)
             else:

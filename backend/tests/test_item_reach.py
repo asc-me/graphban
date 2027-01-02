@@ -471,6 +471,11 @@ MUST_FIRE = {
     # This used to be the quiet fixture. It is named on the item.
     "a future state, said as a sentence": (
         "The Railway project will be ready next week"),
+    # GRPH-3802. A shouted command still fires, in its lowercase form too.
+    "a shouted vercel subcommand": "Vercel DEPLOY",
+    "a shouted railway subcommand": "Railway UP",
+    "a lowercase vercel deploy": "vercel deploy",
+    "a lowercase railway up": "railway up",
 }
 
 MUST_NOT_FIRE = {
@@ -527,6 +532,13 @@ MUST_NOT_FIRE = {
     # quiet. Delete that scrub and this fires. `render deploy` stays must-fire.
     "a tile that renders solid": (
         "Missing `avatar2` or `avatar_pattern` render solid."),
+    # GRPH-3802. A product name whose first word is a platform CLI and whose
+    # second word is an initialism is not that CLI with the subcommand `AI`.
+    # Delete `_PRODUCT_NAME_SPAN` and these fire platform-command.
+    "a provider list naming products": (
+        "Add OpenScale, Hugging Face, NVIDIA, Vercel AI Gateway and Cerebras."),
+    "Vercel AI SDK": "Vercel AI SDK",
+    "Cloudflare AI Gateway": "Cloudflare AI Gateway",
 }
 
 
@@ -672,6 +684,32 @@ def test_a_capitalised_word_after_a_platform_name_is_not_a_subcommand():
                     "docker compose down", "Docker Compose down",
                     "RAILWAY UP", "THE VERCEL PROJECT WILL BE REMOVED"):
         assert _platform_command(command), command
+
+
+def test_a_product_name_with_an_initialism_is_not_a_command():
+    """GRPH-3802. The all-caps alternative in `_SUBCOMMAND` lets a shouted command
+    (`Vercel DEPLOY`) fire, but a product name with an initialism (`Vercel AI Gateway`,
+    `Cloudflare AI Gateway`, `Vercel AI SDK`) has the same shape. A mixed-case line's
+    product span is scrubbed; an all-caps shouted line keeps its base hit. A line with
+    both a product name and a real command still fires on the command.
+
+    Sabotage: delete the `_PRODUCT_NAME_SPAN` scrub from `signals` and the product rows
+    fire platform-command.
+    """
+    for prose in (
+        "Add OpenScale, Hugging Face, NVIDIA, Vercel AI Gateway and Cerebras.",
+        "Use the Vercel AI SDK for the provider.",
+        "Cloudflare AI Gateway is configured for the project.",
+    ):
+        assert not _platform_command(prose), prose
+
+    for command in ("vercel deploy", "Vercel DEPLOY", "Railway UP", "railway up",
+                    "THE VERCEL PROJECT WILL BE REMOVED"):
+        assert _platform_command(command), command
+
+    mixed = "Add Vercel AI Gateway to the provider list, then run railway up to ship."
+    found = reach_svc.signals(mixed)
+    assert [s["rule"] for s in found] == ["platform-command"], found
 
 
 def test_the_guard_is_not_weakened_into_uselessness():
