@@ -209,8 +209,20 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
             raise Validation(f"the negotiation is {neg.state}; no turn can be taken")
         if neg.turn_side != side:
             raise Validation(f"it is not the {side} side's turn")
+        from app.services import negotiation_questions as nq
+
+        link = db.get(ProjectLink, neg.link_id)
         rows = {c.id: c for c in clauses(db, neg.id)}
         by_id: dict[int, dict] = {}
+        found: dict[int, tuple[str, dict]] = {}  # clause -> (cause, detail) for a question
+        kept_before = sum(1 for c in rows.values() if c.state != "dropped")
+        side_turns = len({t.round for t in turns(db, neg.id) if t.side == side})
+        if side_turns >= nq.SIDE_TURN_LIMIT:
+            raise Validation(
+                f"the {side} side has taken {nq.SIDE_TURN_LIMIT} turns; no further turn")
+        if new_clauses and kept_before + len(new_clauses) > nq.CLAUSE_LIMIT:
+            raise Validation(
+                f"a negotiation keeps at most {nq.CLAUSE_LIMIT} clauses")
         for a in answers:
             cid = a.get("clause_id")
             if cid not in rows:
@@ -229,6 +241,17 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
                 raise Validation("a counter needs text")
             if verb == "refuse" and not (a.get("reason") or "").strip():
                 raise Validation("a refusal needs a reason")
+            if a.get("needs_action") or a.get("contradicts_prd"):
+                if a.get("needs_action") and a.get("contradicts_prd"):
+                    raise Validation("a clause needs an action or contradicts a PRD, not both")
+                if verb != "refuse":
+                    raise Validation("needs_action and contradicts_prd go on a refusal")
+                if a.get("needs_action"):
+                    found[cid] = ("action_off", {"action": nq.check_action(
+                        link, a["needs_action"])})
+                else:
+                    found[cid] = ("prd_conflict", {"prd": nq.check_prd(
+                        db, side_project(link, side), a["contradicts_prd"])})
             by_id[cid] = a
         unanswered = [c.id for c in rows.values() if waiting_for(c, side) and c.id not in by_id]
         if unanswered:
@@ -271,13 +294,39 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
                 negotiation_id=neg.id, clause_id=clause.id, round=neg.rounds, side=side,
                 agent_id=agent_id, verb="propose", text=clause.text, reason="", created_at=now))
 
+        db.flush()
+        for cid, a in by_id.items():
+            if rows[cid].state == "needs_person":
+                found.setdefault(cid, ("refused", {}))
+            elif (rows[cid].state == "open" and a["verb"] == "counter"
+                  and nq.clause_rounds(db, cid) >= 2 * nq.ROUNDS_LIMIT):
+                rows[cid].state = "needs_person"
+                found[cid] = ("rounds", {"n": nq.ROUNDS_LIMIT})
         kept = [c for c in rows.values() if c.state != "dropped"]
-        if any(c.state == "needs_person" for c in kept):
+        for cause, crossed, n in (
+                ("clause_limit", kept_before < nq.CLAUSE_LIMIT <= len(kept), nq.CLAUSE_LIMIT),
+                ("turn_limit", side_turns + 1 == nq.SIDE_TURN_LIMIT, nq.SIDE_TURN_LIMIT)):
+            first = next((c for c in sorted(kept, key=lambda c: c.position)
+                          if c.state == "open"), None)
+            if crossed and first is not None:
+                first.state = "needs_person"
+                found[first.id] = (cause, {"n": n})
+        for cid, (cause, detail) in found.items():
+            nq.ask(db, neg, rows[cid], cause=cause, agent_id=agent_id, **detail)
+        live = [c for c in kept if c.state != "needs_person"]
+        stopped = len(live) != len(kept)
+        next_side = _other(side)
+        next_turns = len({t.round for t in turns(db, neg.id) if t.side == next_side})
+        if stopped and all(c.state == "agreed" for c in live):
+            # Nothing else can move: only a person can.
             neg.state, neg.turn_side = "needs_person", None
-        elif kept and all(c.state == "agreed" for c in kept):
+        elif not stopped and kept and all(c.state == "agreed" for c in kept):
             neg.state, neg.turn_side = "ready_to_sign", None
+        elif next_turns >= nq.SIDE_TURN_LIMIT:
+            # The side whose turn it would be has used its 12; nothing else can move.
+            neg.state, neg.turn_side = "needs_person", None
         else:
-            neg.state, neg.turn_side = "running", _other(side)
+            neg.state, neg.turn_side = "running", next_side
         neg.updated_at = now
         # A change to any clause clears the signatures in this same transaction (GRPH-3673).
         from app.services import contract_signing

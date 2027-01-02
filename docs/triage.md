@@ -221,3 +221,11 @@ to a user here (GRPH-3447, see `project-sync.md`).
 - A list row is four short lines, each fact once: title and age; next step; bot, type of work and PRD (id and title); the state, id and why it is ranked there. Each Needs you group heading shows its row count, which follows the filters.
 - The detail leaves out "Affects" when there are no recorded links, and "Asked by" when nobody asked or reported. Other missing facts still say "Not recorded".
 - At 390px wide the Arbiter switch buttons wrap their text in full and the page does not scroll sideways.
+
+## A contract clause the agents stopped on (GRPH-3671)
+
+When the agents negotiating a link's contract stop on a clause, the linking project's Triage
+shows the question as a normal question, and the linked project's Triage shows the same one as
+a `negotiation_question` row carrying the clause and both sides' texts. It is the only way the
+linked project's people see the other side's text. Only someone who can read one of the two
+projects sees it.
