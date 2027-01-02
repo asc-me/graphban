@@ -257,8 +257,12 @@ def build_parser() -> argparse.ArgumentParser:
              "secrets, temporary folder only, 5 minutes); arguments after `--` are the command",
         add_help=False,
     )
-    # parse_args runs before review_test.main; without REMAINDER the documented
-    # `gbfleet review-test -- COMMAND` is refused as unrecognized arguments.
+    # parse_args runs before review_test.main, so every option it documents is declared here;
+    # one that is not is refused as an unrecognized argument before `main` sees it.
+    review_test.add_argument(
+        "--timeout", type=float, default=None, metavar="S",
+        help="a shorter time limit in seconds; more than 300 is still 300",
+    )
     review_test.add_argument("argv", nargs=argparse.REMAINDER)
 
     doc = sub.add_parser(
@@ -3908,7 +3912,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "review-test":
         from gbfleet import review_test
-        return review_test.main(raw[1:])
+        return review_test.main(list(args.argv), timeout=args.timeout)
 
     if args.command == "doctor":
         # Not `report`: that name is the module-level wave printer, and binding it here made

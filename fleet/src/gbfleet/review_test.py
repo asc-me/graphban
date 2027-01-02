@@ -3,25 +3,41 @@ GRPH-P165 "The reviewer").
 
 A local test gets a temporary database and nothing else: no network, no local socket, no key,
 no password and no other secret, a write area that is its own temporary folder, and 5 minutes.
-Reads are an allowlist: the project checkout, the Python and Node installs the test runs on,
-and package caches. The rest of the home folder is hidden, and so are `.env` files in the
-checkout, the reviewer's seat file and MCP config, and the watcher's state. A limit this host
-cannot apply means the test does not run; a limit the test hit means it was stopped. Either way
-the result is `not verified` and names the limit, never a pass.
+
+What the test can read is a list of what is shown, not of what is hidden: the system's program
+and library folders, a few named files under `/etc`, the project checkout, the Python and Node
+installs the test runs on, and package caches. Nothing else on the machine exists for it: no
+home folder, no other folder under `/`. Inside the checkout `.env` files, the reviewer's seat
+file and MCP config are hidden. Everything it can see is read-only except its temporary folder,
+so a write anywhere else fails. A limit this host cannot apply means the test does not run; a
+limit the test hit means it was stopped. Either way the result is `not verified` and names the
+limit, never a pass.
+
+Every process the test starts is collected while it runs (`_Started`), so the time limit stops
+a child that left its session and whose parent exited. On Linux the sandbox's process namespace
+does that already; on a Mac there is none, and the collection is the only thing that does.
+What it cannot find there: a process that left the test's session, cleared its environment, and
+whose parent exited within one poll (`_Started.INTERVAL`).
+
+Not run by this repo's tests: the macOS sandbox itself. Its profile and the process listing
+through `ps` are asserted as text on Linux.
 
 Sabotage: add `--share-net` after `--unshare-all` and `test_a_network_connection_is_stopped`
 fails; drop the `env` scrub in `run_limited` and `test_a_secret_in_the_environment_is_not_seen`
-fails; skip hiding the home folder and `test_an_unknown_file_in_the_home_folder_is_not_readable`
-fails; leave `.env` visible and `test_a_dotenv_in_the_project_is_not_readable` fails; leave
-runtime folders visible and `test_a_socket_in_a_runtime_folder_cannot_be_reached` fails;
-bind the whole of `/` read-write and `test_a_write_outside_the_temporary_folder_is_stopped`
-fails; drop the descendant kill and `test_a_child_in_its_own_session_is_stopped_at_the_limit`
-fails; leave `DATABASE_URL` unset and `test_the_run_gets_only_a_temporary_database` fails;
-drop the review-test `REMAINDER` argument and `test_the_cli_runs_the_command_after_dashdash`
-fails.
+fails; add `/var` to `SYSTEM_DIRS` and `test_a_key_file_outside_the_home_folder_is_not_readable`
+fails; bind `/` or a home folder whole and
+`test_the_linux_command_shows_folders_by_name_and_never_the_whole_root` fails; leave `.env`
+visible and `test_a_dotenv_in_the_project_is_not_readable` fails; drop `--remount-ro /` or `--remount-ro
+/dev` and `test_a_write_outside_the_temporary_folder_fails_and_is_not_verified` fails; in
+`_Started.scan` drop `row.marked`, `row.ppid in live` or the two `groups` tests and
+`test_a_child_whose_parent_exited_is_stopped_without_a_process_namespace` fails for
+`environment`, `parent-link` or `session`;
+leave `DATABASE_URL` unset and `test_the_run_gets_only_a_temporary_database` fails; drop the
+review-test `--timeout` argument and `test_the_cli_timeout_stops_a_test_at_that_limit` fails.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import signal
@@ -29,6 +45,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -49,6 +67,42 @@ PACKAGE_CACHES = (
     ".cache/pip", ".cache/uv", ".cache/pnpm", ".cache/yarn",
     ".npm", ".local/share/pnpm", ".pnpm-store",
 )
+
+#: The system's program and library folders on Linux, shown read-only. No other folder under
+#: `/` is shown unless it is the checkout, an install the test runs on, or a package cache.
+SYSTEM_DIRS = ("/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/nix/store")
+
+#: The only names under `/etc` a test is shown: what a program needs to load its libraries,
+#: look up a user, check a certificate and tell the time. Nothing else in `/etc` is shown.
+ETC_NAMES = (
+    "ld.so.cache", "ld.so.conf", "ld.so.conf.d", "alternatives", "passwd", "group",
+    "nsswitch.conf", "hosts", "localtime", "timezone", "os-release", "ssl", "ca-certificates",
+    "ca-certificates.conf", "pki", "crypto-policies", "mime.types", "protocols", "services",
+)
+
+#: Where Homebrew keeps programs and libraries under its prefix. Its `etc` and `var` hold
+#: service configs and databases, so the prefix is never shown whole.
+_BREW_DIRS = ("bin", "lib", "opt", "Cellar", "Frameworks", "share", "include", "libexec")
+
+#: The system's program and library folders on a Mac.
+MAC_SYSTEM_DIRS = (
+    "/System", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib", "/usr/libexec",
+    "/usr/share", "/usr/include", "/dev",
+    "/Library/Developer", "/Library/Frameworks", "/Library/Apple", "/Library/Java",
+    "/private/var/db/dyld", "/private/var/db/timezone", "/private/var/select",
+    *(f"{prefix}/{name}" for prefix in ("/usr/local", "/opt/homebrew") for name in _BREW_DIRS),
+)
+
+#: Single files a Mac program needs, and the root folder's own listing.
+MAC_SYSTEM_FILES = (
+    "/", "/private/var/db/xcode_select_link",
+    *(f"/private/etc/{name}" for name in (
+        "passwd", "group", "hosts", "localtime", "protocols", "services", "shells")),
+)
+
+#: Folders a test may try to write to. Each is an empty read-only folder inside the sandbox, so
+#: the write fails with "read-only file system" and the result names the write area.
+WRITE_TARGETS = ("/tmp", "/var/tmp")  # nosec B108 - empty read-only mount points, not temp files
 
 #: Runtime folders that hold local sockets on Linux and macOS.
 RUNTIME_DIRS = ("/run", "/var/run", "/private/var/run")
@@ -114,6 +168,18 @@ def _homes() -> list[Path]:
     return homes
 
 
+def _holds_a_home(path: Path) -> bool:
+    """True for `/`, a home folder, or a folder one of them is in: showing it shows a home."""
+    real = _resolve(path) or path
+    if real == Path(real.anchor):
+        return True
+    return any(home == real or real in home.parents for home in _homes())
+
+
+def _lex_under(path: Path, roots: list[Path]) -> bool:
+    return any(path == root or root in path.parents for root in roots)
+
+
 def _add_existing(paths: list[Path], raw: str | Path | None) -> None:
     if not raw:
         return
@@ -127,16 +193,20 @@ def _add_existing(paths: list[Path], raw: str | Path | None) -> None:
 
 
 #: Home folders that hold more than one install. Rebinding them would reopen the home.
-_WIDE_PREFIXES = frozenset({".local", ".cache", "local"})
+_WIDE_PREFIXES = frozenset({".local", ".cache", "local", "homebrew", ".linuxbrew"})
 
 
 def _dedicated_prefix(prefix: Path) -> bool:
     home = Path.home()
     resolved_home = _resolve(home) or home
     resolved = _resolve(prefix) or prefix
-    if prefix == home or resolved == resolved_home:
+    if prefix == home or resolved == resolved_home or _holds_a_home(prefix):
         return False
-    return prefix.name not in _WIDE_PREFIXES and resolved.name not in _WIDE_PREFIXES
+    if prefix.name in _WIDE_PREFIXES or resolved.name in _WIDE_PREFIXES:
+        return False
+    # An install keeps its libraries beside `bin`. A `bin` folder with no `lib` beside it is a
+    # folder of scripts, and its parent may hold anything.
+    return (prefix / "lib").is_dir()
 
 
 def _add_install(paths: list[Path], found: str | None) -> None:
@@ -171,7 +241,8 @@ def _add_install(paths: list[Path], found: str | None) -> None:
 
 
 def readable_paths(project: Path, argv: list[str] | None = None) -> list[Path]:
-    """What a test may read: the checkout, Python and Node installs, and package caches."""
+    """What a test may read beside the system folders: the checkout, the Python and Node
+    installs it runs on, and package caches."""
     paths: list[Path] = []
     _add_existing(paths, project)
     _add_install(paths, sys.executable)
@@ -192,21 +263,19 @@ def readable_paths(project: Path, argv: list[str] | None = None) -> list[Path]:
 
 
 def _runtime_dirs() -> list[Path]:
+    """Runtime folders on this host, the user's own included, parents first."""
     found: list[Path] = []
-    for raw in RUNTIME_DIRS:
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    own = [os.environ.get("XDG_RUNTIME_DIR"), f"/run/user/{uid}" if uid is not None else None]
+    for raw in (*RUNTIME_DIRS, *own):
+        if not raw:
+            continue
         path = Path(raw)
         if not _exists(path) or path.is_symlink() or not path.is_dir():
             continue
         resolved = _resolve(path)
-        if resolved is not None and resolved not in found:
+        if resolved is not None and resolved not in found and not _holds_a_home(resolved):
             found.append(resolved)
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
-    if xdg:
-        path = _resolve(Path(xdg))
-        if (path is not None and _exists(path) and path.is_dir()
-                and path not in found
-                and not any(_is_under(path, root) for root in found)):
-            found.append(path)
     return found
 
 
@@ -243,51 +312,72 @@ def _hide_linux(path: Path) -> list[str]:
     if not _exists(path):
         return []
     if path.is_dir() and not path.is_symlink():
-        return ["--tmpfs", str(path)]
+        # An empty folder over it, made read-only: a bare `--tmpfs` is a place to write.
+        return ["--tmpfs", str(path), "--remount-ro", str(path)]
     return ["--ro-bind", "/dev/null", str(path)]
+
+
+def shown_paths(project: Path, argv: list[str] | None = None) -> list[tuple[Path, Path]]:
+    """`(real, shown_at)` for the checkout, installs and caches, parents before children.
+
+    A folder that holds a home folder is never in it, whatever named it: an install found at
+    `~/bin/tool` shows that file, not the home folder it sits in.
+    """
+    pairs: list[tuple[Path, Path]] = []
+    for path in sorted(readable_paths(project, argv), key=lambda p: len(p.parts)):
+        real = _resolve(path)
+        if real is None or not _exists(real):
+            continue
+        if real.is_dir() and _holds_a_home(real):
+            continue
+        pairs.append((real, path))
+    return pairs
 
 
 def _linux_argv(argv: list[str], project: Path, tmp: Path) -> list[str] | None:
     bwrap = shutil.which("bwrap")
     if not bwrap:
         return None
-    homes = _homes()
+    # The root is an empty folder. Only what is named below exists inside it.
+    system: list[str] = []
+    whole: list[Path] = []  # folders shown whole; a path under one needs no bind of its own
+    for raw in SYSTEM_DIRS:
+        path = Path(raw)
+        if path.is_symlink():
+            system += ["--symlink", os.readlink(path), raw]
+            whole.append(path)
+        elif path.is_dir():
+            system += ["--ro-bind", raw, raw]
+            whole.append(path)
+    for name in ETC_NAMES:
+        path = Path("/etc") / name
+        real = _resolve(path)
+        # The source is the resolved file: bwrap cannot follow an absolute link as a source.
+        if real is not None and _exists(real):
+            system += ["--ro-bind", str(real), str(path)]
+    empty: list[str] = []
+    for path in (*_homes(), *(Path(raw) for raw in WRITE_TARGETS), *_runtime_dirs()):
+        empty += ["--dir", str(path)]
+    shown: list[str] = []
+    for real, path in shown_paths(project, argv):
+        if _lex_under(path, whole):
+            continue
+        shown += ["--ro-bind", str(real), str(path)]
+        if real.is_dir():
+            whole.append(path)
     hidden: list[str] = []
-    for home in homes:
-        hidden += ["--tmpfs", str(home)]
-    for runtime in _runtime_dirs():
-        hidden += ["--tmpfs", str(runtime)]
-    allowed_paths: list[Path] = []
-    seen: set[str] = set()
-    for path in readable_paths(project, argv):
-        # Bind directories, not files: after the home tmpfs a file bind cannot
-        # create a symlink mount point, and the parent directory already exposes
-        # the install the test runs on.
-        target = path if path.is_dir() else path.parent
-        if not _exists(target):
-            continue
-        if not any(_is_under(target, home) or target == home for home in homes):
-            continue
-        key = str(target)
-        if key in seen:
-            continue
-        seen.add(key)
-        allowed_paths.append(target)
-    allowed_paths.sort(key=lambda p: len(p.parts))
-    allowed: list[str] = []
-    for path in allowed_paths:
-        allowed += ["--ro-bind", str(path), str(path)]
-    checkout = []
-    for path in checkout_hidden(project):
-        checkout += _hide_linux(path)
-    state_hide = _hide_linux(watcher_state())
+    for path in (*checkout_hidden(project), watcher_state()):
+        if _lex_under(path, whole) or _lex_under(_resolve(path) or path, whole):
+            hidden += _hide_linux(path)
     return [bwrap, "--unshare-all", "--die-with-parent", "--new-session",
-            "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc",
-            *hidden, "--tmpfs", "/tmp",  # nosec B108 - an empty mount over /tmp, not a file there
-            "--ro-bind", str(project), str(project),
-            *allowed,
-            *checkout, *state_hide,
-            "--bind", str(tmp), str(tmp), "--setenv", "TMPDIR", str(tmp),
+            *system, "--dev", "/dev", "--proc", "/proc",
+            *empty, *shown, *hidden,
+            "--bind", str(tmp), str(tmp),
+            # Last, so every mount point above could still be made: the root and `/dev`
+            # (which holds `/dev/shm`) become read-only, and the temporary folder, a mount of
+            # its own, stays writable. Writing to a device such as `/dev/null` still works.
+            "--remount-ro", "/dev", "--remount-ro", "/",
+            "--setenv", "TMPDIR", str(tmp),
             "--chdir", str(project), *argv]
 
 
@@ -297,19 +387,24 @@ def _sb_path(path: Path | str) -> str:
 
 
 def _mac_profile(project: Path, tmp: Path, argv: list[str] | None = None) -> str:
-    allow_bits = []
-    for path in readable_paths(project, argv):
-        kind = "subpath" if path.is_dir() else "literal"
-        allow_bits.append(f"({kind} {_sb_path(path)})")
-        if not path.is_dir():
-            allow_bits.append(f"(subpath {_sb_path(path.parent)})")
+    """Reads are denied first and then allowed by name, so a folder nobody listed is not
+    readable. A later rule wins over an earlier one, which is why the hidden files come last.
+    File names and sizes (`file-read-metadata`) stay visible everywhere: a program cannot
+    walk to its own files without them. Contents and folder listings do not."""
+    allow_bits = [f"(subpath {_sb_path(path)})" for path in MAC_SYSTEM_DIRS]
+    allow_bits += [f"(literal {_sb_path(path)})" for path in MAC_SYSTEM_FILES]
+    for real, path in shown_paths(project, argv):
+        kind = "subpath" if real.is_dir() else "literal"
+        for each in dict.fromkeys((path, real)):
+            allow_bits.append(f"({kind} {_sb_path(each)})")
+    allow_bits.append(f"(subpath {_sb_path(tmp)})")
     allows = " ".join(allow_bits)
     hidden = []
     for path in checkout_hidden(project):
         kind = "subpath" if path.is_dir() and not path.is_symlink() else "literal"
         hidden.append(f"({kind} {_sb_path(path)})")
-    runtime = " ".join(f"(subpath {_sb_path(path)})" for path in
-                       (*RUNTIME_DIRS, os.environ.get("XDG_RUNTIME_DIR") or "/run"))
+    runtime = " ".join(f"(subpath {_sb_path(path)})" for path in dict.fromkeys(
+        (*RUNTIME_DIRS, os.environ.get("XDG_RUNTIME_DIR") or "/run")))
     deny_hidden = f"(deny file-read* {' '.join(hidden)})" if hidden else ""
     return (
         "(version 1)(allow default)"
@@ -318,7 +413,8 @@ def _mac_profile(project: Path, tmp: Path, argv: list[str] | None = None) -> str
         "(deny network-inbound (local unix-socket))"
         "(deny file-write*)"
         f'(allow file-write* (subpath {_sb_path(tmp)}) (literal "/dev/null"))'
-        f"(deny file-read* (subpath {_sb_path(Path.home())}))"
+        "(deny file-read*)"
+        "(allow file-read-metadata)"
         f"(allow file-read* {allows})"
         f"{deny_hidden}"
         f"(deny file-read* (subpath {_sb_path(watcher_state())}))"
@@ -378,48 +474,83 @@ def _scrubbed_env(tmp: Path) -> dict[str, str]:
     return env
 
 
-def _ppid_map() -> dict[int, int]:
-    mapping: dict[int, int] = {}
-    proc = Path("/proc")
-    if proc.is_dir():
-        for entry in proc.iterdir():
-            if not entry.name.isdigit():
-                continue
-            try:
-                stat = (entry / "stat").read_text()
-            except OSError:
-                continue
-            close = stat.rfind(")")
-            fields = stat[close + 2:].split()
-            if len(fields) >= 2:
-                mapping[int(entry.name)] = int(fields[1])
-        return mapping
-    try:
-        out = subprocess.check_output(["ps", "-axo", "pid=,ppid="], text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
-        return mapping
-    for line in out.splitlines():
-        parts = line.split()
-        if len(parts) >= 2:
-            mapping[int(parts[0])] = int(parts[1])
-    return mapping
+@dataclass
+class _Row:
+    """One line of the process table."""
+    ppid: int
+    pgid: int
+    sid: int  # 0 where the table does not say
+    start: str  # when it started: with the pid, the identity a reused pid does not share
+    dead: bool  # exited and not yet collected by its parent
+    marked: bool  # its environment names this run's temporary folder
 
 
-def _descendants(root: int) -> list[int]:
-    children: dict[int, list[int]] = {}
-    for pid, ppid in _ppid_map().items():
-        children.setdefault(ppid, []).append(pid)
-    found: list[int] = []
-    stack = list(children.get(root, []))
-    seen = {root}
-    while stack:
-        pid = stack.pop()
-        if pid in seen:
+def _proc_table(marker: str, skip: set[int]) -> dict[int, _Row]:
+    """The process table from `/proc` (Linux)."""
+    table: dict[int, _Row] = {}
+    needle = marker.encode()
+    for entry in os.scandir("/proc"):
+        if not entry.name.isdigit():
             continue
-        seen.add(pid)
-        found.append(pid)
-        stack.extend(children.get(pid, []))
-    return found
+        pid = int(entry.name)
+        try:
+            stat = Path(entry.path, "stat").read_bytes().decode("utf-8", "replace")
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 2:].split()
+        if len(fields) < 20:
+            continue
+        marked = False
+        if needle and pid not in skip:
+            try:
+                marked = needle in Path(entry.path, "environ").read_bytes()
+            except OSError:
+                pass
+        table[pid] = _Row(int(fields[1]), int(fields[2]), int(fields[3]), fields[19],
+                          fields[0] == "Z", marked)
+    return table
+
+
+def _parse_ps(out: str, marker: str) -> dict[int, _Row]:
+    """Lines of `ps -o pid=,ppid=,pgid=,stat=,lstart=,command=`. `lstart` is five words."""
+    table: dict[int, _Row] = {}
+    for line in out.splitlines():
+        parts = line.split(None, 9)
+        if len(parts) < 9:
+            continue
+        try:
+            pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            continue
+        rest = parts[9] if len(parts) > 9 else ""
+        table[pid] = _Row(ppid, pgid, 0, " ".join(parts[4:9]), parts[3].startswith("Z"),
+                          bool(marker) and marker in rest)
+    return table
+
+
+def _ps_table(marker: str) -> dict[int, _Row]:
+    """The process table from `ps` (macOS). `-E` adds each process's environment to its
+    command; a `ps` that refuses it still gives the parent links."""
+    for flags in ("-axEww", "-axww"):
+        try:
+            got = subprocess.run(["ps", flags, "-o", "pid=,ppid=,pgid=,stat=,lstart=,command="],
+                                 capture_output=True, text=True, errors="replace", timeout=10)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if got.returncode == 0:
+            table = _parse_ps(got.stdout, marker)
+            for pid, row in table.items():
+                # `ps` has no portable session column; the system call answers for any pid.
+                with contextlib.suppress(OSError):
+                    row.sid = os.getsid(pid)
+            return table
+    return {}
+
+
+def _process_table(marker: str = "", skip: set[int] | None = None) -> dict[int, _Row]:
+    if Path("/proc/self/stat").is_file():
+        return _proc_table(marker, skip or set())
+    return _ps_table(marker)
 
 
 def _kill_pid(pid: int) -> None:
@@ -429,21 +560,86 @@ def _kill_pid(pid: int) -> None:
         pass
 
 
-def _stop_started(proc: subprocess.Popen) -> None:
+class _Started:
+    """Every process one run started, collected while it runs and not only at the limit.
+
+    A process is the run's own when its parent is, when it shares a session or process group
+    with one of them, or when its environment names the run's temporary folder (every child
+    inherits `TMPDIR`). Looking only at the limit misses a child that left its session and
+    whose parent has exited: nothing links it to the test any more. Collected earlier, it is
+    already known by then. The environment finds the one whose parent exited before any look.
+
+    A pid is kept with its start time, so a pid the system gave to somebody else after ours
+    exited is never killed.
+    """
+
+    #: Seconds between two looks at the process table.
+    INTERVAL = 0.5
+
+    def __init__(self, root: int, marker: str):
+        self.marker = marker
+        self.known: dict[int, str] = {}
+        self._self = os.getpid()
+        self._mine = {os.getpgid(0), os.getsid(0)}
+        row = _process_table().get(root)
+        if row is not None and not row.dead:
+            self.known[root] = row.start
+        self._halt = threading.Event()
+        self._thread = threading.Thread(target=self._watch, daemon=True)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        while not self._halt.wait(self.INTERVAL):
+            # A failed look must not end the collection.
+            with contextlib.suppress(Exception):
+                self.scan()
+
+    def scan(self) -> list[int]:
+        """Look once. Returns the pids that are the run's own and still running."""
+        table = _process_table(self.marker, set(self.known))
+        live = {pid: start for pid, start in self.known.items()
+                if pid in table and table[pid].start == start and not table[pid].dead}
+        grew = True
+        while grew:
+            grew = False
+            groups = {table[pid].pgid for pid in live} | {table[pid].sid for pid in live}
+            groups -= self._mine | {0}
+            for pid, row in table.items():
+                if pid in live or pid == self._self or row.dead:
+                    continue
+                if (row.ppid in live or row.pgid in groups or row.sid in groups
+                        or row.marked):
+                    live[pid] = row.start
+                    grew = True
+        self.known = live
+        return list(live)
+
+    def stop(self) -> None:
+        """Kill everything collected, and whatever those start while being killed."""
+        self._halt.set()
+        self._thread.join(timeout=5)
+        deadline = time.monotonic() + 5
+        while True:
+            pids = self.scan()
+            if not pids or time.monotonic() > deadline:
+                return
+            for pid in pids:
+                _kill_pid(pid)
+            time.sleep(0.05)
+
+
+def _stop_started(proc: subprocess.Popen, started: _Started) -> None:
     """Kill the test and every process it started, including one in another session.
 
     `communicate()` after a group kill waits for whoever still holds the output pipe, so
     the pipes are closed and the wait is bounded.
     """
-    started = [proc.pid, *_descendants(proc.pid)]
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError, OSError):
-        _kill_pid(proc.pid)
-    for pid in started:
-        _kill_pid(pid)
-    for pid in _descendants(proc.pid):
-        _kill_pid(pid)
+    if proc.poll() is None:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            _kill_pid(proc.pid)
+    started.stop()
     if proc.stdout:
         try:
             proc.stdout.close()
@@ -466,6 +662,10 @@ def run_limited(argv: list[str], project: Path, *, timeout: float = TIME_LIMIT,
     project = Path(project).resolve()
     if not argv:
         return Result(NOT_VERIFIED, "no command", "no command was given")
+    if _holds_a_home(project):
+        return Result(NOT_VERIFIED, "secrets",
+                      f"{project} holds a home folder, so a test run there could read its keys; "
+                      "run it from the project checkout")
     with tempfile.TemporaryDirectory(prefix="review-test-") as raw:
         tmp = Path(raw).resolve()
         command, why = limited_argv(argv, project, tmp, platform)
@@ -478,12 +678,15 @@ def run_limited(argv: list[str], project: Path, *, timeout: float = TIME_LIMIT,
         proc = subprocess.Popen(command, cwd=project, env=_scrubbed_env(tmp),
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, start_new_session=True)
+        started = _Started(proc.pid, str(tmp))
         try:
             out, _ = proc.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
-            _stop_started(proc)
+            _stop_started(proc, started)
             return Result(NOT_VERIFIED, f"time ({timeout:g} seconds)",
                           f"the test ran past {timeout:g} seconds and was stopped")
+        # A test that ended in time may have left something running. It ends here too.
+        _stop_started(proc, started)
         return _classify(proc.returncode, _text(out))
 
 
@@ -491,12 +694,15 @@ def _text(raw: bytes | None) -> str:
     return (raw or b"").decode("utf-8", "replace")[-4000:]
 
 
-#: What a test prints when a limit stopped it, by the limit it names.
+#: What a test prints when a limit stopped it, by the limit it names. A Mac answers both a
+#: refused connection and a refused write with "operation not permitted", so that line alone
+#: names both.
 _SIGNS = (
     ("network", ("network is unreachable", "temporary failure in name resolution",
-                 "name or service not known", "connection refused", "operation not permitted",
-                 "network access", "nodename nor servname")),
-    ("write area", ("read-only file system", "permission denied", "operation not permitted")),
+                 "name or service not known", "connection refused", "network access",
+                 "nodename nor servname")),
+    ("write area", ("read-only file system", "permission denied")),
+    ("network or write area", ("operation not permitted",)),
 )
 
 
@@ -513,14 +719,26 @@ def _classify(code: int, out: str) -> Result:
                   returncode=code, output=out)
 
 
-def main(argv: list[str]) -> int:
-    """`gbfleet review-test [--timeout S] -- COMMAND...` run in the current directory."""
-    timeout = TIME_LIMIT
-    if argv[:1] == ["--timeout"] and len(argv) >= 2:
-        timeout, argv = float(argv[1]), argv[2:]
+def time_limit(asked: float | None) -> float:
+    """The limit a run gets. `--timeout` can shorten the 5 minutes and never lengthen them."""
+    if asked is None:
+        return TIME_LIMIT
+    asked = float(asked)
+    # Written so that "not a number" falls through to the 5 minutes as well.
+    return asked if 0 < asked < TIME_LIMIT else TIME_LIMIT
+
+
+def main(argv: list[str], timeout: float | None = None) -> int:
+    """`gbfleet review-test [--timeout S] -- COMMAND...` run in the current directory.
+
+    `cli.main` parses `--timeout` and passes what follows it here."""
     if argv[:1] == ["--"]:
         argv = argv[1:]
-    result = run_limited(argv, Path.cwd(), timeout=timeout)
+    if timeout is not None and not timeout > 0:
+        print(f"not verified: --timeout must be more than 0 seconds, got {timeout:g} "
+              "(limit: time)")
+        return 1
+    result = run_limited(argv, Path.cwd(), timeout=time_limit(timeout))
     if result.output:
         sys.stdout.write(result.output)
     print(result.statement())
