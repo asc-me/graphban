@@ -487,6 +487,17 @@ def _forget_measured_cache():
 
 
 @pytest.fixture(autouse=True)
+def _new_projects_at_advise(monkeypatch):
+    # GRPH-3505: a NEW project starts at `enforce`. Most tests build a project and then review
+    # on one shared key, which models an existing (advise) project, so the suite starts new
+    # projects at advise. test_review_key_setting restores the real default for its own test.
+    from app.services import projects as projects_svc
+
+    monkeypatch.setattr(projects_svc, "NEW_PROJECT_REVIEW_KEY_RULE", "advise")
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_ci_deployment(monkeypatch):
     # GRPH-1633: on a deployment with CI (a non-zero `pr_cooldown_seconds`), an item whose work
     # is on a branch needs a linked PR, and the PR `suite_green`, before `done`. Most tests sign
