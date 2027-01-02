@@ -94,9 +94,10 @@ def _band(card: dict) -> int:
     return 0 if card["large"] else 1
 
 
-def _try_it(raw, ticket: str, reading: bool) -> str | None:
+def _try_it(raw, ticket: str, reading: bool, *, from_model: bool = False) -> str | None:
     """A page of the app, or `command: ...`. Making a story refuses a page the app does not
-    list; reading keeps the card and drops the place."""
+    list; reading keeps the card and drops the place. A model card keeps the text so the
+    draft rules can mark it instead of failing the batch."""
     text = _text(raw, f"{ticket}: place to try it") or None
     if text is None:
         return None
@@ -106,6 +107,8 @@ def _try_it(raw, ticket: str, reading: bool) -> str | None:
     if why:
         if reading:
             return None
+        if from_model:
+            return text
         raise StoryInvalid(f"{ticket}: {why}")
     return text
 
@@ -124,7 +127,9 @@ def _card(raw, facts: dict, reading: bool = False, *, from_model: bool = False) 
         raise StoryInvalid(f"{ticket}: order must be a whole number")
     sources = _sources(raw.get("sources"), ticket)
     helps = _text(raw.get("how_it_helps"), f"{ticket}: how it helps")
-    if helps and not any(s["claim"] == "how_it_helps" for s in sources):
+    # Making a story still refuses an unsourced "how it helps". A model card keeps the
+    # claim so `check_card` can mark it the same way as an unsourced "what changed".
+    if helps and not any(s["claim"] == "how_it_helps" for s in sources) and not from_model:
         raise StoryInvalid(f"{ticket}: how it helps needs a source "
                            "(a ticket in the release, its evidence, or its PRD section)")
     rec = facts[ticket]
@@ -141,7 +146,7 @@ def _card(raw, facts: dict, reading: bool = False, *, from_model: bool = False) 
         "large": bool(raw.get("large")) and group != UNDER_THE_HOOD,
         "order": order,
         "picture": _picture(raw.get("picture"), ticket, group, reading),
-        "try_it": _try_it(raw.get("try_it"), ticket, reading),
+        "try_it": _try_it(raw.get("try_it"), ticket, reading, from_model=from_model),
         "sources": sources,
     }
     # Security flag, its confirmation and who removed it (GRPH-3759). Kept only when set, so a
