@@ -38,6 +38,7 @@ const sendRequest = vi.fn(
       files: [],
       size: 0,
       branch: "gbfleet/contribute/req1",
+      commit: "e".repeat(40),
       target_commit: "c".repeat(40),
     },
     file_versions: {},
@@ -45,6 +46,7 @@ const sendRequest = vi.fn(
       by: "u1",
       at: "2027-01-02T12:00:00+00:00",
       branch: "gbfleet/contribute/req1",
+      commit: "e".repeat(40),
       target_commit: "c".repeat(40),
       title: "Add a feature",
       description: "Adds the feature in plain words.",
@@ -261,6 +263,7 @@ describe("ContributionsView", () => {
             files: [{ path: "src/a.py", additions: 3, deletions: 1 }],
             size: 4,
             branch: "gbfleet/contribute/req1",
+            commit: "e".repeat(40),
             target_commit: "c".repeat(40),
           },
           file_versions: { "src/a.py": "a".repeat(40) },
@@ -374,6 +377,7 @@ describe("ContributionsView", () => {
       files: [{ path: "src/a.py", additions: 3, deletions: 1 }],
       size: 4,
       branch: "gbfleet/contribute/req1",
+      commit: "e".repeat(40),
       target_commit: "c".repeat(40),
     },
     file_versions: { "src/a.py": "a".repeat(40) },
@@ -391,7 +395,12 @@ describe("ContributionsView", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByTestId("send-contribution-req1"));
     await waitFor(() =>
-      expect(sendRequest).toHaveBeenCalledWith("core", "req1", "github.com/acme/app"),
+      expect(sendRequest).toHaveBeenCalledWith(
+        "core",
+        "req1",
+        "github.com/acme/app",
+        "e".repeat(40),
+      ),
     );
   });
 
@@ -429,5 +438,52 @@ describe("ContributionsView", () => {
       "https://github.com/upstream/project/pull/42",
     );
     expect(screen.queryByTestId("send-contribution-req1")).not.toBeInTheDocument();
+  });
+
+  it("reloads the preview and says so when Send is refused as stale", async () => {
+    requests
+      .mockResolvedValueOnce({ requests: [previewRequest()] })
+      .mockResolvedValue({
+        requests: [
+          previewRequest({
+            preview: {
+              ...previewRequest().preview!,
+              commit: "f".repeat(40),
+              files: [
+                { path: "src/a.py", additions: 3, deletions: 1 },
+                { path: "secret.env", additions: 1, deletions: 0 },
+              ],
+            },
+          }),
+        ],
+      });
+    sendRequest.mockRejectedValueOnce(
+      Object.assign(new Error(JSON.stringify({ detail: "the preview changed; check it again" })), {
+        status: 409,
+      }),
+    );
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("send-contribution-req1"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "the preview changed; check it again",
+    );
+    await waitFor(() => expect(requests).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText("secret.env")).toBeInTheDocument();
+  });
+
+  it("shows a plain opening problem instead of waiting for ever", async () => {
+    requests.mockResolvedValue({
+      requests: [
+        previewRequest({
+          approved: true,
+          opening_problem: "the prepared branch could not be pushed: refused",
+        }),
+      ],
+    });
+    show();
+    const problem = await screen.findByTestId("contribution-opening-problem-req1");
+    expect(problem).toHaveTextContent("could not be pushed: refused");
+    expect(screen.queryByTestId("contribution-sent-req1")).not.toBeInTheDocument();
   });
 });

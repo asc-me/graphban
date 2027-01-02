@@ -6412,6 +6412,9 @@ class Contribution(Base):
     dependencies: Mapped[list] = mapped_column(
         JSON, nullable=False, default=list, server_default="[]")
     branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The prepared branch's own commit id (GRPH-3567): what Send approves and the watcher
+    #: pushes, so files added to the local branch after Send are never sent unseen.
+    commit: Mapped[str | None] = mapped_column(String, nullable=True)
     target_commit: Mapped[str | None] = mapped_column(String, nullable=True)
     title: Mapped[str | None] = mapped_column(String, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -6431,11 +6434,15 @@ class Contribution(Base):
         DateTime(timezone=True), nullable=True)
     approved_by: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    approved_commit: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_target_commit: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_title: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     approved_target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: Plain reason the watcher could not open the approved preview (GRPH-3567). Kept
+    #: without leaving `prepared` or losing the approval; cleared on success or a new preview.
+    opening_problem: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: The target PR the watcher opened for the approved preview (GRPH-3567).
     pr_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
     pr_url: Mapped[str | None] = mapped_column(String, nullable=True)

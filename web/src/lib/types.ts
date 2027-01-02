@@ -5956,6 +5956,8 @@ export interface ContributionPreview {
   /** Total changed lines (additions + deletions). */
   size: number;
   branch: string;
+  /** The prepared branch's own commit id; Send approves this exact commit. */
+  commit: string;
   target_commit: string;
 }
 
@@ -5978,6 +5980,8 @@ export interface ContributionRequest {
   preview: ContributionPreview | null;
   /** Plain reason the watcher could not prepare the branch, when status is `failed`. */
   failure_reason?: string;
+  /** Plain reason the watcher could not open the approved preview's target PR. */
+  opening_problem?: string;
   /** Exact file versions in the preview, retained after the target PR opens. */
   file_versions: Record<string, string>;
   /** The preview snapshot a signed-in person sent (GRPH-3567), when one was sent. */
@@ -5996,6 +6000,7 @@ export interface ContributionApproval {
   by: string | null;
   at: string;
   branch: string;
+  commit: string;
   target_commit: string;
   title: string;
   description: string;

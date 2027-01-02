@@ -19,14 +19,17 @@ depends_on: Union[str, Sequence[str], None] = None
 
 def upgrade() -> None:
     for column, kind in (
+        ("commit", sa.String()),
         ("approved_at", sa.DateTime(timezone=True)),
         ("approved_by", sa.String()),
         ("approved_branch", sa.String()),
+        ("approved_commit", sa.String()),
         ("approved_target_commit", sa.String()),
         ("approved_title", sa.String()),
         ("approved_description", sa.Text()),
         ("approved_target_repo", sa.String()),
         ("approved_target_branch", sa.String()),
+        ("opening_problem", sa.Text()),
         ("pr_number", sa.Integer()),
         ("pr_url", sa.String()),
         ("opened_at", sa.DateTime(timezone=True)),
@@ -36,8 +39,9 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     for column in (
-        "opened_at", "pr_url", "pr_number", "approved_target_branch",
-        "approved_target_repo", "approved_description", "approved_title",
-        "approved_target_commit", "approved_branch", "approved_by", "approved_at",
+        "opened_at", "pr_url", "pr_number", "opening_problem",
+        "approved_target_branch", "approved_target_repo", "approved_description",
+        "approved_title", "approved_target_commit", "approved_commit",
+        "approved_branch", "approved_by", "approved_at", "commit",
     ):
         op.drop_column("contributions", column)

@@ -103,7 +103,16 @@ function RequestCard({
               {sending ? "Sending…" : "Send to target"}
             </button>
           )}
-          {request.status === "prepared" && request.approved && (
+          {request.status === "prepared" && request.approved && request.opening_problem && (
+            <p
+              role="alert"
+              data-testid={`contribution-opening-problem-${request.id}`}
+              className="mt-3 text-sm text-red-600"
+            >
+              {request.opening_problem}
+            </p>
+          )}
+          {request.status === "prepared" && request.approved && !request.opening_problem && (
             <p
               data-testid={`contribution-sent-${request.id}`}
               className="mt-3 text-sm text-muted"
@@ -137,6 +146,17 @@ function RequestCard({
       )}
     </section>
   );
+}
+
+function contributionError(exc: unknown): string {
+  const raw = exc instanceof Error ? exc.message : String(exc);
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
+  } catch {
+    // Plain text or a network error; show it as it is.
+  }
+  return raw;
 }
 
 export function ContributionsView() {
@@ -189,12 +209,24 @@ export function ContributionsView() {
   };
 
   const send = async (request: ContributionRequest) => {
+    const commit = request.preview?.commit;
+    if (!commit) return;
     setActionError(null);
     setSendingId(request.id);
     try {
-      await sendRequest.mutateAsync({ contributionId: request.id, repo: request.repo });
+      await sendRequest.mutateAsync({
+        contributionId: request.id,
+        repo: request.repo,
+        commit,
+      });
     } catch (exc) {
-      setActionError((exc as Error).message);
+      const status = (exc as { status?: number } | null)?.status;
+      if (status === 409) {
+        await requestsQ.refetch();
+        setActionError(contributionError(exc) || "the preview changed; check it again");
+      } else {
+        setActionError(contributionError(exc));
+      }
     } finally {
       setSendingId(null);
     }
@@ -208,6 +240,11 @@ export function ContributionsView() {
           Finished tickets that have not been sent to a target yet.
         </p>
       </div>
+      {actionError && (
+        <p role="alert" className="mb-4 text-sm text-red-600">
+          {actionError}
+        </p>
+      )}
       {isLoading ? (
         <p>Loading…</p>
       ) : error ? (
@@ -266,11 +303,6 @@ export function ContributionsView() {
             >
               {createRequest.isPending ? "Preparing…" : "Prepare contribution"}
             </button>
-            {actionError && (
-              <p role="alert" className="text-sm text-red-600">
-                {actionError}
-              </p>
-            )}
           </div>
         </div>
       )}

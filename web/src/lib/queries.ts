@@ -1970,8 +1970,15 @@ export function useCreateContributionRequest(projectId: string) {
 export function useSendContributionRequest(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: ({ contributionId, repo }: { contributionId: string; repo: string }) =>
-      api.sendContributionRequest(projectId, contributionId, repo),
+    mutationFn: ({
+      contributionId,
+      repo,
+      commit,
+    }: {
+      contributionId: string;
+      repo: string;
+      commit: string;
+    }) => api.sendContributionRequest(projectId, contributionId, repo, commit),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["contribution-requests", projectId] });
     },

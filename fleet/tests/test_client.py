@@ -305,6 +305,8 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: report an update that needs work, POSTing through the checked `_post` by path shape.
 #: `get_contribution_requests` and `post_contribution_preview` (GRPH-3566) read pending
 #: picks and report the prepared branch and preview, POSTing through `_post` by path shape.
+#: `post_contribution_opened` and `post_contribution_opening_problem` (GRPH-3567) report the
+#: opened target PR or why opening it failed, through the same checked path shape.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "list_sendback_pairs", "bench_task_seat", "post_drain_notice", "post_model_inventory",
@@ -317,7 +319,8 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure", "post_contribution_opened"}
+                 "post_contribution_failure", "post_contribution_opened",
+                 "post_contribution_opening_problem"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -367,7 +370,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure", "post_contribution_opened"}
+                 "post_contribution_failure", "post_contribution_opened",
+                 "post_contribution_opening_problem"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():

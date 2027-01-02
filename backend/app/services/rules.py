@@ -675,6 +675,14 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "only the exact approved preview (GRPH-3567).",
          "enforced", _src("app/routers/projects.py", "_contribution_sender"), "code",
          risk="standard"),
+    Rule("project.contribution_send_preview_current", "build",
+         "Send approves the exact preview the person saw",
+         "A signed-in person's Send on a contribution preview names the prepared commit "
+         "the page displayed; when it differs from the preview the server holds the "
+         "press is refused with a 409 saying the preview changed, and the page reloads "
+         "the preview (GRPH-3567).",
+         "enforced", _src("app/routers/projects.py", "send_contribution_request"), "code",
+         risk="standard"),
     Rule("keys.arbiter_watcher_limited", "build",
          "The arbiter watcher's key reaches only its four calls",
          "The whole-server watcher's key (gb_wk_, no project, no expiry) reaches "

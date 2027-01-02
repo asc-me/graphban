@@ -1444,6 +1444,10 @@ def _plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
     return "".join(out).lstrip("\r\n").rstrip()
 
 
+class ContributionPreviewChanged(Exception):
+    """The Send named a prepared commit the preview no longer holds (GRPH-3567)."""
+
+
 def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
                  project_tags: list[str] | tuple[str, ...] = (),
                  box_url: str = "") -> str:
@@ -1461,12 +1465,15 @@ def _approval_matches(row: Contribution, setting: RepoContribution | None = None
     """
     if row.approved_at is None or row.status not in ("prepared", "opened"):
         return False
-    if not row.branch or not row.target_commit or row.title is None:
+    if not row.branch or not row.commit or not row.target_commit or row.title is None:
         return False
-    target_repo = (setting.target_repo if setting is not None else row.target_repo) or ""
-    target_branch = (setting.target_branch if setting is not None else row.target_branch) or ""
+    if setting is None or setting.method not in SENDING_METHODS:
+        return False
+    target_repo = setting.target_repo or ""
+    target_branch = setting.target_branch or ""
     return (
         (row.approved_branch or "") == (row.branch or "")
+        and (row.approved_commit or "") == (row.commit or "")
         and (row.approved_target_commit or "") == (row.target_commit or "")
         and (row.approved_title or "") == (row.title or "")
         and (row.approved_description or "") == (row.description or "")
@@ -1482,6 +1489,7 @@ def _approval_view(row: Contribution) -> dict | None:
         "by": row.approved_by,
         "at": _aware(row.approved_at).isoformat(),
         "branch": row.approved_branch or "",
+        "commit": row.approved_commit or "",
         "target_commit": row.approved_target_commit or "",
         "title": row.approved_title or "",
         "description": row.approved_description or "",
@@ -1502,6 +1510,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
             "files": list(row.files or []),
             "size": int(row.size or 0),
             "branch": row.branch or "",
+            "commit": row.commit or "",
             "target_commit": row.target_commit or "",
         }
     return {
@@ -1530,6 +1539,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
         ],
         "preview": preview,
         "failure_reason": row.failure_reason or "",
+        "opening_problem": row.opening_problem or "",
         "box_urls": [settings.app_base_url] if settings.app_base_url else [],
         "file_versions": _contribution_versions(db, row),
         "approval": _approval_view(row),
@@ -1747,12 +1757,14 @@ def _contribution_for_report(
 
 
 def approve_contribution(
-    db: Session, project_id: str, contribution_id: str, *, repo: str,
+    db: Session, project_id: str, contribution_id: str, *, repo: str, commit: str,
     approved_by: str | None = None,
 ) -> dict:
     """A signed-in person presses Send on one exact prepared preview (GRPH-3567).
 
-    Stores the branch, target commit, title, description and target with the press. Only a
+    Stores the branch, prepared commit, target commit, title, description and target with
+    the press. The displayed commit must still be the preview the server holds, otherwise
+    the press is refused with a conflict (`the preview changed; check it again`). Only a
     prepared contribution can be sent. A later preview that differs from this snapshot is
     not opened until another press replaces it.
     """
@@ -1761,12 +1773,18 @@ def approve_contribution(
         raise Validation("this contribution is already opened; prepare a new request to send more")
     if row.status != "prepared":
         raise Validation("only a prepared contribution can be sent")
-    if not row.branch or not row.target_commit or row.title is None:
+    if not row.branch or not row.commit or not row.target_commit or row.title is None:
         raise Validation("a contribution needs a prepared preview before it can be sent")
+    shown = str(commit or "").strip()
+    if not shown:
+        raise Validation("a Send must name the commit shown on the preview")
+    if shown != row.commit:
+        raise ContributionPreviewChanged("the preview changed; check it again")
     setting = row_for(db, project_id, row.repo)
     row.approved_at = utcnow()
     row.approved_by = approved_by
     row.approved_branch = row.branch
+    row.approved_commit = row.commit
     row.approved_target_commit = row.target_commit
     row.approved_title = row.title
     row.approved_description = row.description or ""
@@ -1778,6 +1796,33 @@ def approve_contribution(
     return contribution_view(db, row)
 
 
+def _github_pull_link(target_repo: str, pr_number: int, pr_url: str) -> str:
+    """The one link shape accepted for an opened target PR: the target's own pull link."""
+    try:
+        normalized = normalize_repo_url(target_repo) or ""
+    except ValueError as exc:
+        raise Validation("the contribution's target repository is not readable") from exc
+    parts = normalized.split("/")
+    if len(parts) != 3 or parts[0] != "github.com" or not parts[1] or not parts[2]:
+        raise Validation("an opened pull request link needs a github.com target repository")
+    owner, name = parts[1], parts[2]
+    link = str(pr_url or "").strip()
+    if len(link) > 500 or any(ch.isspace() for ch in link):
+        raise Validation("pr_url must be one pull request link")
+    match = re.match(r"^https://github\.com/([^/]+)/([^/]+)/pull/(\d+)$", link)
+    if (
+        not match
+        or match.group(1).lower() != owner.lower()
+        or match.group(2).lower() != name.lower()
+        or int(match.group(3)) != pr_number
+    ):
+        raise Validation(
+            "pr_url must be https://github.com/"
+            f"{owner}/{name}/pull/{pr_number}"
+        )
+    return link
+
+
 def record_contribution_opened(
     db: Session, project_id: str, contribution_id: str, *, repo: str,
     pr_number: int | None = None, pr_url: str | None = None,
@@ -1787,10 +1832,14 @@ def record_contribution_opened(
     Marks the contribution `opened` in the same transaction as its PR number and link, which
     makes its versions eligible for squash resolution. A repeated confirmation preserves the
     original preview, PR and versions. Only an approved preview that has not changed since
-    Send can be opened; an unapproved contribution is refused.
+    Send can be opened; an unapproved contribution is refused. The link must be the target
+    repository's own pull request URL for this number.
     """
     row = _contribution_for_report(db, project_id, contribution_id, repo)
     if row.status == "opened":
+        if row.opening_problem is not None:
+            row.opening_problem = None
+            db.flush()
         return contribution_view(db, row)
     if row.status != "prepared":
         raise Validation("only a prepared contribution can be opened")
@@ -1803,15 +1852,41 @@ def record_contribution_opened(
         raise Validation("an opened contribution needs its pull request number and link")
     if isinstance(pr_number, bool) or not isinstance(pr_number, int) or pr_number < 1:
         raise Validation("pr_number must be a positive integer")
-    link = str(pr_url or "").strip()
-    if not link or len(link) > 500 or any(ch.isspace() for ch in link):
-        raise Validation("pr_url must be one pull request link")
-    if not link.startswith(("https://", "http://")):
-        raise Validation("pr_url must start with https:// or http://")
+    target = row.approved_target_repo or row.target_repo or ""
+    link = _github_pull_link(target, pr_number, str(pr_url or ""))
     row.status = "opened"
     row.pr_number = pr_number
     row.pr_url = link
     row.opened_at = utcnow()
+    row.opening_problem = None
+    db.flush()
+    return contribution_view(db, row)
+
+
+def record_contribution_opening_problem(
+    db: Session,
+    project_id: str,
+    contribution_id: str,
+    *,
+    repo: str,
+    problem: str,
+) -> dict:
+    """Store why the watcher could not open the approved preview's target PR (GRPH-3567).
+
+    The contribution stays `prepared` and keeps its approval; the page shows the plain
+    problem instead of waiting for ever. Opening the PR or a new preview clears it.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        return contribution_view(db, row)
+    if row.status != "prepared":
+        raise Validation("only a prepared contribution can report an opening problem")
+    plain = str(problem or "").strip()
+    if not plain:
+        raise Validation("an opening problem needs a reason")
+    if len(plain) > 500:
+        plain = plain[:497] + "..."
+    row.opening_problem = plain
     db.flush()
     return contribution_view(db, row)
 
@@ -1823,6 +1898,7 @@ def record_contribution_preview(
     *,
     repo: str,
     branch: str,
+    commit: str,
     target_commit: str,
     files: list[dict] | None,
     size: int,
@@ -1843,8 +1919,15 @@ def record_contribution_preview(
     branch_name = str(branch or "").strip()
     if not branch_name or any(ch.isspace() for ch in branch_name):
         raise Validation("branch must be one branch name")
-    commit = str(target_commit or "").strip()
-    if not commit or len(commit) > 100 or any(ch.isspace() for ch in commit):
+    prepared_commit = str(commit or "").strip()
+    if (
+        not prepared_commit
+        or len(prepared_commit) > 100
+        or any(ch.isspace() for ch in prepared_commit)
+    ):
+        raise Validation("commit must be one commit id")
+    target = str(target_commit or "").strip()
+    if not target or len(target) > 100 or any(ch.isspace() for ch in target):
         raise Validation("target_commit must be one commit id")
     clean_files = _preview_files(files)
     if isinstance(size, bool) or not isinstance(size, int) or size < 0:
@@ -1864,8 +1947,10 @@ def record_contribution_preview(
 
     row.status = "prepared"
     row.failure_reason = None
+    row.opening_problem = None
     row.branch = branch_name
-    row.target_commit = commit
+    row.commit = prepared_commit
+    row.target_commit = target
     row.title = plain_title
     row.description = plain_description
     row.files = clean_files
@@ -1917,5 +2002,6 @@ def record_contribution_failure(
         plain_reason = plain_reason[:497] + "..."
     row.status = "failed"
     row.failure_reason = plain_reason
+    row.opening_problem = None
     db.flush()
     return contribution_view(db, row)
