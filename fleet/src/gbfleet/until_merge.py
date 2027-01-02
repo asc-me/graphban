@@ -1170,12 +1170,10 @@ BRANCH_CORRECTED_MARKER = "gbfleet: branch corrected: "
 
 
 def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
-    """`exists`, `missing` or `unknown` for `branch` in this clone and its remote.
+    """Prefer the remote's answer about the branch a reviewer can read.
 
-    A branch only on the remote exists: the review reads it through `branch_ref`. A branch
-    on neither, with the remote answering, is missing. A repo that is not a checkout, git
-    that raises, a checkout with no remote, or a remote that could not be asked is
-    `unknown`, never missing: an absent answer is not evidence the branch never existed.
+    A local ref can outlive a deleted remote branch. With no remote answer, a local
+    branch still establishes existence, but its absence leaves the result unknown.
     """
     if not branch:
         return "missing"
@@ -1189,16 +1187,14 @@ def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
         # git prints on Windows does not match `Path.resolve`.
         if not root.is_dir() or not (root / ".git").exists():
             return "unknown"
-        if wt_mod.branch_exists(root, branch):
-            return "exists"
         named = wt_mod.remote_name(root, branch)
+        # A checkout with no remote reports a known absence for branch naming.
+        # Only an answering remote can establish that the review branch is missing.
+        if named.known and named.remote:
+            return "exists" if named.exists else "missing"
+        return "exists" if wt_mod.branch_exists(root, branch) else "unknown"
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
         return "unknown"
-    # No remote was asked. `remote_name` calls that a known absence so a cut can reuse
-    # the name; here it is not an answer that the branch a reviewer would read is gone.
-    if not named.known or not named.remote:
-        return "unknown"
-    return "exists" if named.exists else "missing"
 
 
 def branch_mismatch_note(row: dict) -> str:

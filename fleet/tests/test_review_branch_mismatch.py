@@ -100,16 +100,22 @@ def _wire_pr(monkeypatch, pr_branch: str, head: str, *, state: str = "OPEN") -> 
     }, ""))
 
 
-def test_missing_ticket_branch_is_corrected_from_its_open_drain_pr(tmp_path, monkeypatch):
+@pytest.mark.parametrize("local_only", [False, True])
+def test_missing_ticket_branch_is_corrected_from_its_open_drain_pr(
+    tmp_path, monkeypatch, local_only,
+):
     """Acceptance 1: the branch is not on the remote, an open drain PR is; correct and review.
 
     Sabotage: make reconcile return before `_correct_review_branch`; the row stays on the
     missing branch and is not ready for a reviewer.
     """
     repo = _repo(tmp_path, remote=True)
-    real = "gb/watch-prd-approved-shared-a0065d-9"
+    ticket = "gb/old" if local_only else "gb/watch-prd-approved-shared-9-bounce"
+    real = "gb/new" if local_only else "gb/watch-prd-approved-shared-a0065d-9"
+    if local_only:
+        _branch(repo, ticket)
     sha = _branch(repo, real, push=True)
-    row = _pr_row("gb/watch-prd-approved-shared-9-bounce", real)
+    row = _pr_row(ticket, real)
     _wire_pr(monkeypatch, real, sha)
     planner = _Planner()
     asked: list[str] = []
@@ -125,25 +131,27 @@ def test_missing_ticket_branch_is_corrected_from_its_open_drain_pr(tmp_path, mon
     assert ready == [row] and waiting == [] and blocked == []
     assert row["branch"] == real
     assert asked == [real]
+    assert not until_merge.ci_unattestable(row)
     updates = [args for tool, args in planner.calls if tool == "update_item"]
     assert updates and updates[0]["branch"] == real
     assert "is not on the remote" in updates[0]["evidence"][0]["detail"]
     assert any(ev == "review_branch_corrected" for ev, _ in events)
 
 
+@pytest.mark.parametrize("remote", [False, True])
 def test_existing_ticket_branch_that_differs_is_left_and_the_ticket_says_what_to_do(
-    tmp_path, monkeypatch,
+    tmp_path, monkeypatch, remote,
 ):
     """Acceptance 2: the branch exists and differs; nothing changes, the ticket says why.
 
     Sabotage: skip `_note_branch_mismatch_on_ticket`; the ticket carries no remedy and the
     row is not counted as stuck.
     """
-    repo = _repo(tmp_path)
+    repo = _repo(tmp_path, remote=remote)
     ticket = "gb/ticket-branch"
     other = "gb/pr-branch"
-    ticket_sha = _branch(repo, ticket)
-    other_sha = _branch(repo, other)
+    ticket_sha = _branch(repo, ticket, push=remote)
+    other_sha = _branch(repo, other, push=remote)
     row = _pr_row(ticket, other)
     _wire_pr(monkeypatch, other, other_sha)
     planner = _Planner()
