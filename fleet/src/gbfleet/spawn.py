@@ -21,7 +21,9 @@ import secrets
 import shutil
 import signal
 import subprocess
+import tempfile
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -533,7 +535,7 @@ class Child:
 #: GRPH-3781. Share of the temp folder's space, or of its file limit, above which the drain
 #: says so. One event per kind until the share falls back under it.
 TMP_PRESSURE_SHARE = 0.80
-CHILD_TMP = "child-tmp"
+CHILD_TMP_PREFIX = "child-tmp-"
 _pressure_reported: set[str] = set()
 
 
@@ -588,7 +590,12 @@ def _git(args: list[str], cwd: Path) -> tuple[int, str]:
 
 
 def _unpushed_checkouts(root: Path) -> list[Path]:
-    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged)."""
+    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged).
+
+    `--branches` does not list a detached HEAD, so a clean checkout whose only unpublished
+    commit is that HEAD would be removed. HEAD is named beside `--branches` when it exists.
+    An unborn HEAD is not a commit, and a missing one is not a reason to keep the directory.
+    """
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
         if ".git" in dirnames or ".git" in filenames:
@@ -596,7 +603,10 @@ def _unpushed_checkouts(root: Path) -> list[Path]:
             if ".git" in dirnames:
                 dirnames.remove(".git")
             rc, dirty = _git(["status", "--porcelain"], here)
-            rc2, ahead = _git(["rev-list", "--branches", "--not", "--remotes", "-n", "1"], here)
+            revs = ["rev-list", "--branches", "--not", "--remotes", "-n", "1"]
+            if _git(["rev-parse", "--verify", "--quiet", "HEAD"], here)[0] == 0:
+                revs = ["rev-list", "HEAD", "--branches", "--not", "--remotes", "-n", "1"]
+            rc2, ahead = _git(revs, here)
             if rc or rc2 or dirty.strip() or ahead.strip():
                 found.append(here)
     return found
@@ -678,18 +688,18 @@ def spawn(
     # downstream can drop it; recorded on the Child and persisted with the roster.
     marker = secrets.token_hex(16)
     env[CHILD_MARKER_ENV] = marker
-    # GRPH-3781: the child's own temp directory, beside its logs, removed by the drain after
-    # the child exits. Scratch checkouts then cannot pile up in the shared /tmp.
-    tmpdir = log_dir / CHILD_TMP
-    tmpdir.mkdir(exist_ok=True)
-    for name in ("TMPDIR", "TEMP", "TMP"):
-        env[name] = str(tmpdir)
-    report_tmp_pressure(tmpdir)
     started = time.monotonic()
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:
         stdin = open(launch.stdin_file, "rb")
+    tmpdir = None
     try:
+        # GRPH-3781: slots reuse their log directory. A previous child may have left a
+        # checkout there, so only a directory created exclusively for this launch is ours.
+        tmpdir = Path(tempfile.mkdtemp(prefix=CHILD_TMP_PREFIX, dir=log_dir))
+        for name in ("TMPDIR", "TEMP", "TMP"):
+            env[name] = str(tmpdir)
+        report_tmp_pressure(tmpdir)
         process = subprocess.Popen(
             launch.argv,
             cwd=str(worktree),
@@ -700,6 +710,9 @@ def spawn(
             **spawn_kwargs(),
         )
     except OSError as exc:
+        if tmpdir is not None:
+            with suppress(OSError):
+                tmpdir.rmdir()  # No child to reap. Only discard an empty directory.
         raise LaunchFailed(
             f"adapter {launch.adapter!r}: could not start {launch.argv[0]!r}: {exc}"
         ) from exc

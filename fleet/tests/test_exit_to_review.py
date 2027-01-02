@@ -86,6 +86,7 @@ def test_brief_says_ci_is_the_full_suite_receipt():
 #: (about 370 characters) was added, rounded up, so that later growth is a decision.
 #: GRPH-2903 raised each by 300 for the PREREVIEW paragraph. GRPH-3208 raised each by 100
 #: (batch, which carries the paragraph twice, by 200) for naming the declared checks it runs.
+#: GRPH-3781 raised each by 100 for the 84-character TMPDIR instruction, once per seat.
 _BUILDER_SEATS = {
     "unbound": ({}, 4400),
     "bound": ({"item": "GRPH-1"}, 4800),

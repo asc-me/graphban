@@ -8,8 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from gbfleet import spawn as sp
-from gbfleet.worktree import create
-from test_spawn import _launch  # noqa: F401
+from test_spawn import _launch
 
 
 def _events(monkeypatch) -> list:
@@ -27,19 +26,50 @@ def _git(cwd: Path, *args: str) -> None:
                    check=True, capture_output=True)
 
 
-def test_spawn_sets_tmpdir_and_it_is_removed_after_a_normal_exit(
-    git_repo: Path, tmp_path: Path, scripts, log_dir: Path
-):
-    wt = create(git_repo, tmp_path / "w1", "wave-1", "GRPH-A1")
-    child = sp.spawn(_launch(scripts, "says_where_it_is", wt.path / ".cursor" / "mcp.json"),
-                     wt.path, wt.branch, log_dir)
-    sp.stop(child, sp.Reason.SHUTDOWN)
+def test_spawn_sets_tmpdir_and_it_is_removed_after_a_normal_exit(tmp_path: Path, scripts, log_dir: Path):
+    probe = tmp_path / "probe.py"
+    probe.write_text("import os\nfor name in ('TMPDIR', 'TEMP', 'TMP'):\n    print(os.environ[name])\n")
+    launch = _launch({**scripts, "probe": probe}, "probe", tmp_path / "mcp.json")
+    child = sp.spawn(launch, tmp_path, "gb/w", log_dir)
+    assert child.process.wait(timeout=20) == 0
     assert child.tmpdir is not None and child.tmpdir.is_dir()
+    assert child.stdout_text().splitlines() == [str(child.tmpdir)] * 3
     (child.tmpdir / "scratch").mkdir()
     (child.tmpdir / "scratch" / "f").write_text("x")
     assert sp.clear_child_tmp(child) is True
     assert not child.tmpdir.exists()
     assert log_dir.exists()  # nothing outside the child's own directory
+
+
+def test_cleanup_leaves_a_preexisting_directory_alone(tmp_path: Path, scripts, log_dir: Path):
+    marker = log_dir / "child-tmp" / "existing"
+    marker.parent.mkdir()
+    marker.write_text("prior work")
+    child = sp.spawn(_launch(scripts, "sleeper", tmp_path / "mcp.json"), tmp_path, "gb/w", log_dir)
+    sp.stop(child, sp.Reason.SHUTDOWN)
+    assert sp.clear_child_tmp(child) is True
+    assert marker.read_text() == "prior work"
+
+
+def test_next_launch_in_the_same_slot_leaves_a_kept_checkout_alone(
+    tmp_path: Path, scripts, log_dir: Path, monkeypatch
+):
+    _events(monkeypatch)
+    launch = _launch(scripts, "sleeper", tmp_path / "mcp.json")
+    first = sp.spawn(launch, tmp_path, "gb/w", log_dir)
+    sp.stop(first, sp.Reason.SHUTDOWN)
+    assert first.tmpdir is not None
+    repo = first.tmpdir / "scratch"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "local").write_text("unpublished")
+    assert sp.clear_child_tmp(first) is False
+
+    second = sp.spawn(launch, tmp_path, "gb/w", log_dir)
+    sp.stop(second, sp.Reason.SHUTDOWN)
+    assert second.tmpdir != first.tmpdir
+    assert sp.clear_child_tmp(second) is True
+    assert (repo / "local").read_text() == "unpublished"
 
 
 def test_a_killed_child_is_cleared_and_a_running_one_is_not(tmp_path: Path):
@@ -70,6 +100,41 @@ def test_a_checkout_with_unpushed_work_is_kept_and_reported(tmp_path: Path, monk
     assert sp.clear_child_tmp(_child(tmp)) is False
     assert (repo / "a").exists()
     assert events[0][0] == "child_tmp_kept"
+
+
+def test_a_detached_head_with_an_unpushed_commit_is_kept(tmp_path: Path, monkeypatch):
+    """A commit that exists only on a detached HEAD is work on no remote."""
+    events = _events(monkeypatch)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
+    (seed / "base").write_text("base")
+    _git(seed, "add", "base")
+    _git(seed, "commit", "-qm", "base")
+    _git(seed, "push", "-q", "origin", "HEAD")
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    subprocess.run(["git", "clone", "-q", str(origin), str(kept / "c")], check=True,
+                   capture_output=True)
+    repo = kept / "c"
+    _git(repo, "checkout", "-q", "--detach", "HEAD")
+    (repo / "local").write_text("local")
+    _git(repo, "add", "local")
+    _git(repo, "commit", "-qm", "unpublished")
+    assert sp.clear_child_tmp(_child(kept)) is False
+    assert (repo / "local").exists()
+    assert events[0][0] == "child_tmp_kept"
+
+    # Detached at the commit origin already has is not unpublished work.
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    subprocess.run(["git", "clone", "-q", str(origin), str(gone / "c")], check=True,
+                   capture_output=True)
+    _git(gone / "c", "checkout", "-q", "--detach", "HEAD")
+    assert sp.clear_child_tmp(_child(gone)) is True
+    assert not gone.exists()
 
 
 def test_a_pushed_clean_checkout_is_removed(tmp_path: Path):
