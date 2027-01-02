@@ -973,7 +973,31 @@
      "foreign_keys": []
     },
     {
+     "name": "spec_review_seat_id",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "spec_review_slug",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
      "name": "arbiter_watcher",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "false",
+     "foreign_keys": []
+    },
+    {
+     "name": "build_only",
      "type": "Boolean",
      "nullable": false,
      "primary_key": false,
@@ -11947,6 +11971,14 @@
      "foreign_keys": []
     },
     {
+     "name": "protocol_passed",
+     "type": "Integer",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
      "name": "bounced",
      "type": "Integer",
      "nullable": false,
@@ -12064,6 +12096,14 @@
      "nullable": false,
      "primary_key": false,
      "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "roll_version",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "1",
      "foreign_keys": []
     }
    ],
@@ -17646,6 +17686,14 @@
      "foreign_keys": []
     },
     {
+     "name": "protocol_passed",
+     "type": "Integer",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
      "name": "top_org_share",
      "type": "Float",
      "nullable": true,
@@ -19638,6 +19686,30 @@
      "primary_key": false,
      "server_default": "false",
      "foreign_keys": []
+    },
+    {
+     "name": "agree_contract",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "true",
+     "foreign_keys": []
+    },
+    {
+     "name": "turned_off_forward",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[]",
+     "foreign_keys": []
+    },
+    {
+     "name": "turned_off_back",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[]",
+     "foreign_keys": []
     }
    ],
    "indexes": [
@@ -19873,6 +19945,30 @@
      "nullable": true,
      "primary_key": false,
      "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "repo_public",
+     "type": "Boolean",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "repo_public_checked_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "repo_visibility",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "{}",
      "foreign_keys": []
     },
     {
@@ -21095,6 +21191,46 @@
      "nullable": false,
      "primary_key": false,
      "server_default": "[]",
+     "foreign_keys": []
+    },
+    {
+     "name": "target_state",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "unknown",
+     "foreign_keys": []
+    },
+    {
+     "name": "target_checked_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "target_can_open_pr",
+     "type": "Boolean",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "branches",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "[]",
+     "foreign_keys": []
+    },
+    {
+     "name": "last_look",
+     "type": "JSON",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
      "foreign_keys": []
     }
    ],

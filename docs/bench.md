@@ -203,17 +203,34 @@ Counting these as failures would mark a model down for a broken network or an ex
 run with many exclusions shows a large excluded count next to a small n, so a reader can see
 it.
 
+The unit excluded is a run. With `--repeats`, a task whose three runs were all `harness_error`
+adds three to the excluded count and is left out of the score and the sample floor. A task with
+one excluded run and two counted runs is scored on the two.
+
 `timed_out`, `no_branch` and `check_red` are **not** excluded. Running out of time or
 delivering nothing is something the model did.
 
 Tokens are whatever the vendor reports. A vendor that reports none is shown as "not
 reported", never as 0.
 
+## Repeats
+
+`gbfleet bench run --repeats N` runs each task N times. The default is 3 for a full run and 1
+for `--quick`. The record keeps every run's outcome. A cell shows its passes, its runs and the
+number of tasks whose runs disagree (mixed): `7 passes of 9 runs, 1 mixed`. The rate is passes
+over runs. A result stored before repeats has one run for each task and reads as it did.
+
+Each repeat opens its own bench run, with its own scratch project and key. A later repeat
+cannot read an earlier repeat's tickets. The results are still posted as one record, and
+that post revokes every repeat's key.
+
 ## The sample floor
 
 A cell scored on fewer than **5** tasks is not shown as a percentage. It is shown as "not
-enough data". At that size a single task changes the figure by 20 points or more. The template
-suite is built so that each leaf it claims has at least 5 tasks. `gbfleet bench validate`
+enough data". The floor counts tasks, not runs: three runs of two tasks is still not enough
+data, including F1 and F2 on review tasks. At that size a single task changes the figure by
+20 points or more. The template suite is built so that each leaf it claims has at least 5
+tasks. `gbfleet bench validate`
 refuses a template that claims a leaf with fewer.
 
 `gbfleet bench run --quick` runs only a fixed quick sample: the tasks the suite marks quick. A
@@ -258,7 +275,9 @@ gbfleet bench run --suite repo --adapter claude:opus --repo . --server https://g
 ```
 
 `--dry-run` lists the tasks, the adapter, the model and the estimated spend, and spawns
-nothing. Run it before a full run. Add `--quick` to run only the quick sample.
+nothing. The estimate multiplies each task's tokens by `--repeats` (3 on a full run, 1
+on `--quick`, unless you set N). Run it before a full run. Add `--quick` to run only
+the quick sample, and `--repeats N` to set how many times each task runs.
 
 Compare two of your runs side by side:
 

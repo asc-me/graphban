@@ -6022,6 +6022,13 @@ class ProjectLink(Base):
     #: fixes. New links are false. Cleared when a person changes the lists.
     back_fixes_only: Mapped[bool] = mapped_column(
         Boolean, default=False, server_default=false(), nullable=False)
+    #: Whether the two sides' agents agree a contract for this link (GRPH-3667).
+    agree_contract: Mapped[bool] = mapped_column(
+        Boolean, default=True, server_default=true(), nullable=False)
+    #: Actions the other owner turned off when answering a request, per direction,
+    #: so the asker can be told (GRPH-3667). Empty when nothing was trimmed.
+    turned_off_forward: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    turned_off_back: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
 
     @property
     def is_live(self) -> bool:
