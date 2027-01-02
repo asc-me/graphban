@@ -631,6 +631,10 @@ def project_divvy(db: Session, project_id: str | None, status: str | None = None
                                     rule_toggles.review_hold_patterns(db, project_id),
                                     holders=fleet_svc.review_holder_agents(
                                         db, [it for it in pool if it.status == "review"]))
+    clusters = _hold_for_update_tickets(
+        clusters, pool, areas, predicted, hards, shared,
+        update_ticket_holds(db, project_id), db=db,
+    )
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
@@ -946,6 +950,168 @@ def _occupy_review_globs(clusters: list[dict], pool: list[Item],
                     part["soft_overlap"] = said[:3]
                 out.append(part)
     out.sort(key=lambda c: (-len(c["items"]), c["items"][0]))
+    return out
+
+
+def update_ticket_holds(db: Session, project_id: str | None) -> list[dict]:
+    """Open contribution-update maintenance tickets and the files each one holds.
+
+    A maintenance ticket filed for an update that needs work (GRPH-3563) is an ordinary
+    open line fix carrying `contribution-update`. Its touchpoints are the conflicting
+    files (and failing test files). It holds back every other ticket that would edit those
+    files until it is done.
+
+    Reads only the light columns the hold needs: this runs inside the divvy and the claim
+    ways, which are bounded to one light item load and must never read a body.
+    """
+    from app.models import Project
+    from app.services.contributions import UPDATE_PROBLEM_TAG
+
+    statuses = ("backlog", "next", "in_progress", "blocked", "review")
+    query = select(
+        Item.id, Item.project_id, Item.number, Item.tags, Item.touchpoints, Item.repo,
+    ).where(Item.status.in_(statuses))
+    if project_id:
+        query = query.where(Item.project_id == project_id)
+    rows = db.execute(query).all()
+    tickets = [
+        row for row in rows
+        if UPDATE_PROBLEM_TAG in {str(tag).strip().lower() for tag in (row.tags or [])}
+    ]
+    if not tickets:
+        return []
+    keys = items_svc.rendered_keys(db, [row.id for row in tickets])
+    project_ids = {row.project_id for row in tickets}
+    repos = dict(db.execute(
+        select(Project.id, Project.repo_url).where(Project.id.in_(project_ids))
+    ).all())
+    out: list[dict] = []
+    for row in tickets:
+        files = [p for p in (row.touchpoints or []) if isinstance(p, str) and p]
+        if not files:
+            continue
+        out.append({
+            "id": row.id, "key": keys.get(row.id, row.id),
+            "project_id": row.project_id, "repo": row.repo or repos.get(row.project_id),
+            "files": files,
+        })
+    return out
+
+
+def _update_hold_hit(item: Item, holds: list[dict],
+                     repo: str | None = None,
+                     areas: list[str] | None = None) -> tuple[dict, list[str]] | None:
+    """The open maintenance ticket holding `item` back, with the overlapping files.
+
+    A hold only covers its own repository: a README.md conflict in one repository does not
+    hold a README.md ticket of another repository of the same project. An item with no
+    repository of its own resolves to its project's first repository; when that is unknown
+    too it is held conservatively, because it could be the repository the ticket names.
+    """
+    from app.services import fleet as fleet_svc
+    from app.services.contributions import matches_literal_path
+
+    if any(item.id == hold["id"] for hold in holds):
+        return None
+    item_repo = repo if repo is not None else getattr(item, "repo", None)
+    if areas is None:
+        areas = list(item.touchpoints or [])
+    for hold in holds:
+        if hold["project_id"] != item.project_id:
+            continue
+        hold_repo = hold.get("repo")
+        if hold_repo and item_repo and hold_repo != item_repo:
+            continue
+        # The general area matcher trims both sides. Keep padded Git paths
+        # distinct, including a single space, and still honor declared globs.
+        files = hold["files"]
+        literal = [path for path in files if path != path.strip()]
+        overlap = [area for area in areas if any(
+            matches_literal_path(area, path) for path in literal
+        )]
+        if not overlap:
+            regular = [path for path in files if path == path.strip()] if literal else files
+            overlap = fleet_svc.areas_collide(areas, regular)
+        if overlap:
+            return hold, [str(p) for p in overlap]
+    return None
+
+
+def item_held_by_update_ticket(item: Item, holds: list[dict],
+                               repo: str | None = None) -> str:
+    """The key of the open maintenance ticket holding `item` back, or ''."""
+    hit = _update_hold_hit(item, holds, repo=repo)
+    return hit[0]["key"] if hit else ""
+
+
+def _hold_for_update_tickets(
+    clusters: list[dict],
+    pool: list[Item],
+    areas: dict[str, list[str]],
+    predicted: dict[str, bool],
+    hards: tuple[str, ...] | list[str] | None,
+    shared: tuple[str, ...] | list[str],
+    holds: list[dict],
+    *,
+    db: Session,
+) -> list[dict]:
+    """Strip tickets that would edit an open maintenance ticket's files from the divvy.
+
+    The maintenance ticket itself stays claimable: it is the work that unblocks the rest.
+    Every other pool item whose touchpoints collide with one of its files is removed from
+    the clusters (so neither the divvy nor `claim_cluster` hands it out) and named on the
+    maintenance ticket's cluster with the files it holds.
+    """
+    if not holds:
+        return clusters
+    # Recompute overlap from the declared areas where present; a cluster can carry an item
+    # whose areas came from prediction, so read `areas` first and fall back to touchpoints.
+    repos = items_svc.project_repos(db, pool)
+    held: dict[str, tuple[dict, list[str]]] = {}
+    by_id = {it.id: it for it in pool}
+    for item in pool:
+        item_repo = items_svc.item_repo(db, item, repos)
+        item_areas = areas.get(item.id) or list(item.touchpoints or [])
+        hit = _update_hold_hit(item, holds, repo=item_repo, areas=item_areas)
+        if hit:
+            held[item.id] = hit
+    if not held:
+        return clusters
+
+    held_by_ticket: dict[str, list[str]] = {}
+    for item_id, (hold, _overlap) in held.items():
+        held_by_ticket.setdefault(hold["id"], []).append(by_id[item_id].key)
+
+    out: list[dict] = []
+    for cluster in clusters:
+        ids = [i for i in (cluster.get("items") or []) if isinstance(i, str)]
+        if not any(i in held for i in ids):
+            out.append(cluster)
+            continue
+        free = [i for i in ids if i not in held]
+        if not free:
+            continue
+        if len(free) == len(ids):
+            out.append(cluster)
+        else:
+            out.extend(_partition(free, areas, predicted, hards, shared))
+
+    for cluster in out:
+        for hold in holds:
+            if hold["id"] not in (cluster.get("items") or []):
+                continue
+            held_keys = sorted(set(held_by_ticket.get(hold["id"]) or []))
+            if not held_keys:
+                continue
+            cluster["held_because"] = list(cluster.get("held_because") or []) + [{
+                "area": "",
+                "reserved": "maintenance",
+                "by": hold["key"],
+                "holds": list(hold["files"]),
+                "held": held_keys,
+                "rule": (f"{hold['key']} is an open maintenance ticket for this update "
+                         f"and holds {', '.join(hold['files'])}"),
+            }]
     return out
 
 

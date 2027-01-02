@@ -57,14 +57,34 @@ class BothFailed(Exception):
     per later credential, in the order they were tried (GRPH-3326).
     """
 
+    #: Every failure is terminal once the chain stops; a later terminal failure does not
+    #: become retryable just because an earlier rung was.
+    retryable = False
+
     def __init__(self, primary: BaseException, primary_id: str,
-                 others: list[tuple[str, BaseException]]) -> None:
+                 others: list[tuple[str, BaseException]], *,
+                 primary_provider: str = "",
+                 other_providers: list[str] | None = None) -> None:
         self.primary = primary
         self.primary_id = primary_id
+        self.primary_provider = primary_provider or primary_id
         self.others = list(others)
+        self.other_providers = (
+            list(other_providers) if other_providers is not None
+            else [cid for cid, _ in self.others]
+        )
         #: The last credential tried, kept under the two-credential names callers read.
         self.fallback_id, self.fallback = self.others[-1]
         super().__init__(str(primary))
+
+    def failures_in_order(self) -> list[tuple[str, BaseException]]:
+        """The provider name and failure for every rung tried, in the order tried."""
+        entries = [(self.primary_provider or self.primary_id, self.primary)]
+        for index, (cid, exc) in enumerate(self.others):
+            name = (self.other_providers[index]
+                    if index < len(self.other_providers) else "")
+            entries.append((name or cid, exc))
+        return entries
 
     @property
     def code(self) -> str:
@@ -100,6 +120,10 @@ class _CredentialChain(Generic[M]):
     #: The scope default, tried between the primary and the fallback.
     default: M | None = None
     default_id: str = ""
+    #: Human-facing provider names for each rung; the credential id is the fallback name.
+    primary_provider: str = ""
+    default_provider: str = ""
+    fallback_provider: str = ""
     #: The credential that produced the last answer. Empty until a call has been made.
     answered_by: str = ""
     #: Whether the last answer came from a credential other than the primary.
@@ -107,36 +131,43 @@ class _CredentialChain(Generic[M]):
     #: Every failure seen, for a caller that wants to report a degraded-but-working state.
     failures: list = field(default_factory=list)
 
-    def _chain(self) -> list[tuple[str, M]]:
-        chain = [(self.primary_id, self.primary)]
+    def _chain(self) -> list[tuple[str, str, M]]:
+        chain = [(self.primary_id,
+                  self.primary_provider or self.primary_id, self.primary)]
         seen = {self.primary_id}
-        for cid, model in ((self.default_id, self.default),
-                           (self.fallback_id, self.fallback)):
+        for cid, name, model in (
+            (self.default_id,
+             self.default_provider or self.default_id, self.default),
+            (self.fallback_id,
+             self.fallback_provider or self.fallback_id, self.fallback),
+        ):
             if model is not None and cid not in seen:
-                chain.append((cid, model))
+                chain.append((cid, name or cid, model))
                 seen.add(cid)
         return chain
 
     def _run(self, call: Callable[[M], object]):
         self.failed_over = False
         chain = self._chain()
-        failed: list[tuple[str, BaseException]] = []
-        for position, (cid, model) in enumerate(chain):
+        failed: list[tuple[str, str, BaseException]] = []
+        for position, (cid, provider, model) in enumerate(chain):
             try:
                 answer = call(model)
             except Exception as exc:  # noqa: BLE001 — classified immediately below
                 self.failures.append((cid, exc))
-                failed.append((cid, exc))
-                if not is_retryable(exc):
-                    # A terminal error takes precedence even after earlier retries.
-                    self.answered_by = ""
-                    raise
-                if position == len(chain) - 1:
-                    # Only an exhausted chain of retryable failures needs an aggregate.
+                failed.append((cid, provider, exc))
+                terminal = not is_retryable(exc)
+                last = position == len(chain) - 1
+                if terminal or last:
                     self.answered_by = ""
                     if len(failed) == 1:
                         raise
-                    raise BothFailed(failed[0][1], failed[0][0], failed[1:]) from exc
+                    raise BothFailed(
+                        failed[0][2], failed[0][0],
+                        [(c, e) for c, _, e in failed[1:]],
+                        primary_provider=failed[0][1],
+                        other_providers=[p for _, p, _ in failed[1:]],
+                    ) from exc
                 logger.warning(
                     "credential %s failed retryably (%s); trying %s",
                     cid, exc, chain[position + 1][0],

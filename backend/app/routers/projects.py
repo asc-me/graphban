@@ -1085,6 +1085,73 @@ def report_contribution_look(
     return saved
 
 
+@router.get("/{project_id}/contributions/sent-files")
+def get_contribution_sent_files(
+    project_id: str,
+    repo: str,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The versions of files sent for one repository (GRPH-3563, P170).
+
+    The watcher reads this before resolving a target squash conflict: a conflicting file
+    whose target version is exactly the version we sent keeps our version. A repository
+    with no sent rows returns an empty mapping. Readable by a signed-in project reader or
+    an agent API key, like the setting itself.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        files = contributions_svc.sent_files(db, project_id, repo)
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return {"files": files}
+
+
+class ContributionUpdateProblem(BaseModel):
+    """An update that needs work: conflicting files or failing tests (GRPH-3563, P170)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    target_repo: str
+    target_branch: str = ""
+    target_commit: str
+    conflict_files: list[str] = Field(default_factory=list)
+    failing_tests: list[str] = Field(default_factory=list)
+
+
+@router.post("/{project_id}/contributions/update-problem")
+def report_contribution_update_problem(
+    project_id: str,
+    body: ContributionUpdateProblem,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher files or updates one maintenance ticket for an update that needs work.
+
+    A conflicting file or a failing test names the target commit, each conflicting file or
+    failing test, and the finished tickets here that last changed those files, all as
+    material to check. A second report while the ticket is open updates it instead of
+    filing another. An API key with write reach or a signed-in writer may report.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        result = contributions_svc.file_update_problem(
+            db, project_id, body.repo, target_repo=body.target_repo,
+            target_branch=body.target_branch, target_commit=body.target_commit,
+            conflict_files=body.conflict_files, failing_tests=body.failing_tests,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return result
+
+
 @router.get("/{project_id}/areas")
 def get_areas(project_id: str, db: Session = Depends(get_db),
               user: User = Depends(get_current_user)):

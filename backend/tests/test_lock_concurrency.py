@@ -43,6 +43,7 @@ RACED = {
     "services/project_links.py": "test_an_answer_locks_the_link_it_decides",
     "services/negotiations.py": "test_a_turn_locks_the_negotiation_it_passes",
     "services/contract_signing.py": "test_a_signature_locks_the_negotiation_it_signs",
+    "services/contributions.py": "test_an_update_report_locks_the_repository_setting",
     "services/rules_org.py": "test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row",
 }
 
@@ -604,6 +605,30 @@ def test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row(_clean_data
     with SessionLocal() as s:
         assert sorted(s.scalars(select(RuleToggle.rule_id).where(
             RuleToggle.org_id == "lk_rules"))) == ["lk-rule", "lk-rule-added"]
+
+
+@postgres_only
+def test_an_update_report_locks_the_repository_setting(org):
+    """Two first reports must queue even when there is no maintenance ticket to lock."""
+    from app.services import contributions, lines
+
+    project = org["project"]
+    repo = "github.com/acme/app"
+    target = "github.com/upstream/app"
+    with SessionLocal() as db:
+        lines.create_line(db, project, "Maintenance")
+        contributions.set_contribution(db, project, repo, method="fork", target_repo=target)
+        db.commit()
+
+    # Only the explicit FOR UPDATE conflicts with KEY SHARE on this setting.
+    # Filing a ticket normally writes the item and locks the project for numbering.
+    assert _blocks_while_row_is_locked(
+        "SELECT id FROM repo_contributions WHERE project_id = 'lk_prj' "
+        "AND repo = 'github.com/acme/app' FOR KEY SHARE",
+        lambda db: contributions.file_update_problem(
+            db, project, repo, target_repo=target, target_commit="a" * 40,
+            conflict_files=["shared.py"]),
+    ), "the report never contended for the contribution setting"
 
 
 @postgres_only

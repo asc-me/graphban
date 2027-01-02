@@ -1016,3 +1016,144 @@ def test_a_status_scope_keeps_that_status_and_a_blank_one_keeps_every_item(
                    headers=auth)
     assert r.status_code == 200, r.text
     check([i for c in r.json()["clusters"] for i in c["items"]])
+
+
+# ---- An open update maintenance ticket holds back other tickets over its files (GRPH-3563) ----
+
+def test_conflicts_keep_literal_filenames_through_reports_and_holds(db, monkeypatch):
+    from app.models import Item
+    from app.services import contributions as contrib
+    from app.services import lines as lines_svc
+
+    _no_code_hits(monkeypatch)
+    repo, target = "github.com/acme/app", "github.com/upstream/project"
+    if lines_svc.get_line(db, "core") is None:
+        lines_svc.create_line(db, "core", "Maintenance")
+    contrib.set_contribution(
+        db, "core", repo, method="fork", target_repo=target, target_branch="trunk")
+    earlier = _item(db, "Edited the space file", touchpoints=[" "])
+    earlier.status = "done"
+    db.commit()
+    files = ["shared.py", " ", " leading.py", "trailing.py "]
+    result = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=files,
+    )
+    ticket = db.get(Item, result["id"])
+    assert ticket.touchpoints == files
+    assert earlier.key in ticket.description
+    for path in files:
+        assert contrib._code_span(path) in ticket.description
+
+    items_svc.update_item(db, ticket.id, touchpoints=["builder.py"])
+    assert ticket.touchpoints == files + ["builder.py"]
+    siblings = [_item(db, f"Sibling {i}", touchpoints=[path]) for i, path in enumerate(files)]
+    separate = _item(db, "Different filename", touchpoints=["leading.py"])
+    wildcard = _item(db, "Wildcard", touchpoints=["*"])
+    holds = collision.update_ticket_holds(db, "core")
+    assert holds[0]["files"] == files + ["builder.py"]
+    for sibling in siblings:
+        assert collision.item_held_by_update_ticket(sibling, holds, repo=repo) == ticket.key
+    assert collision.item_held_by_update_ticket(separate, holds, repo=repo) == ""
+    assert collision.item_held_by_update_ticket(wildcard, holds, repo=repo) == ticket.key
+    clusters = collision.clusters_for_project(db, "core")
+    members = {i for cluster in clusters for i in cluster["items"]}
+    assert ticket.id in members
+    assert members.isdisjoint(sibling.id for sibling in siblings)
+
+    changed = ["shared.py", "trailing.py ", " new.py "]
+    second = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=changed,
+    )
+    assert second["id"] == ticket.id
+    holds = collision.update_ticket_holds(db, "core")
+    assert set(holds[0]["files"]) == {*changed, "builder.py"}
+    assert collision.item_held_by_update_ticket(siblings[1], holds, repo=repo) == ""
+
+
+def test_an_open_maintenance_ticket_holds_back_every_ticket_over_its_files(db, monkeypatch):
+    """A ticket that would edit a conflicting file is not handed out until the ticket is done."""
+    from app.models import Item, Project
+    from app.services import contributions as contrib
+    from app.services import lines as lines_svc
+
+    _no_code_hits(monkeypatch)
+    repo, target = "github.com/acme/app", "github.com/upstream/project"
+    db.get(Project, "core").repo_url = repo
+    db.commit()
+    if lines_svc.get_line(db, "core") is None:
+        lines_svc.create_line(db, "core", "Maintenance")
+    contrib.set_contribution(
+        db, "core", repo, method="fork", target_repo=target, target_branch="trunk")
+    problem = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["backend/app/shared.py"],
+    )
+    ticket = db.get(Item, problem["id"])
+    sibling = _item(db, "Sibling over conflict", touchpoints=["backend/app/shared.py"])
+    another_repo = items_svc.create_item(
+        db, title="Another repository's ticket", project_id="core",
+        touchpoints=["backend/app/shared.py"], repo="github.com/acme/other")
+    elsewhere = _item(db, "Elsewhere", touchpoints=["backend/app/other.py"])
+
+    clusters = collision.clusters_for_project(db, "core")
+    members = [i for cl in clusters for i in cl["items"]]
+    assert ticket.id in members
+    assert sibling.id not in members, "a held sibling must not be handed out"
+    assert another_repo.id in members, "a hold is per repository"
+    assert elsewhere.id in members
+    ticket_cluster = next(cl for cl in clusters if ticket.id in cl["items"])
+    assert not ticket_cluster.get("held_by"), "the maintenance ticket itself stays claimable"
+    row = next(r for r in ticket_cluster["held_because"]
+               if r.get("reserved") == "maintenance")
+    assert row["by"] == ticket.key
+    assert sibling.key in row["held"]
+    assert "backend/app/shared.py" in row["holds"]
+    holds = collision.update_ticket_holds(db, "core")
+    assert collision.item_held_by_update_ticket(sibling, holds, repo=repo) == ticket.key
+    assert collision.item_held_by_update_ticket(ticket, holds, repo=repo) == ""
+
+    # Done: the sibling is handed out again.
+    ticket.status = "done"
+    db.commit()
+    clusters = collision.clusters_for_project(db, "core")
+    members = [i for cl in clusters for i in cl["items"]]
+    assert sibling.id in members
+    assert collision.update_ticket_holds(db, "core") == []
+
+
+def test_a_maintenance_hold_follows_the_project_first_repository_and_holds_unknown(
+        db, monkeypatch):
+    """An item with no repository builds in its project's first repository; when that is
+    unknown too it is held conservatively, because it could be the ticket's repository."""
+    from app.models import Item, Project
+    from app.services import contributions as contrib
+    from app.services import lines as lines_svc
+
+    _no_code_hits(monkeypatch)
+    repo, target = "github.com/acme/app", "github.com/upstream/project"
+    if lines_svc.get_line(db, "core") is None:
+        lines_svc.create_line(db, "core", "Maintenance")
+    contrib.set_contribution(
+        db, "core", repo, method="fork", target_repo=target, target_branch="trunk")
+    problem = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["backend/app/shared.py"],
+    )
+    ticket = db.get(Item, problem["id"])
+    no_repo = _item(db, "No explicit repository", touchpoints=["backend/app/shared.py"])
+    holds = collision.update_ticket_holds(db, "core")
+
+    # No project default: the item's repository is unknown, so it is held.
+    db.get(Project, "core").repo_url = None
+    db.commit()
+    assert collision.item_held_by_update_ticket(no_repo, holds, repo=None) == ticket.key
+    clusters = collision.clusters_for_project(db, "core")
+    assert no_repo.id not in [i for cl in clusters for i in cl["items"]]
+
+    # Project default is another repository: the no-repo item is not held.
+    db.get(Project, "core").repo_url = "github.com/acme/other"
+    db.commit()
+    clusters = collision.clusters_for_project(db, "core")
+    assert no_repo.id in [i for cl in clusters for i in cl["items"]]

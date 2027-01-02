@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -245,13 +245,16 @@ def _target_url(target_repo: str) -> str:
 
 def _git(repo_path: Path | str, *args: str, timeout: float = 120.0,
          env: dict | None = None) -> subprocess.CompletedProcess[str]:
-    # Git writes paths as UTF-8, including `merge-tree -z` and `ls-tree -z`. On Windows
-    # `text=True` alone decodes that with the ANSI code page (cp1252), so `naïve.txt`
-    # misses the sent record and the `named != path` check (GRPH-3561).
-    return subprocess.run(
+    # Decode Git's UTF-8 independently of the Windows code page. Subprocess text mode
+    # also turns CR and CRLF into LF, collapsing distinct paths in NUL-delimited output.
+    result = subprocess.run(
         ["git", "-C", str(repo_path), *args],
-        capture_output=True, text=True, encoding="utf-8", errors="surrogateescape",
-        timeout=timeout, env=env,
+        capture_output=True, timeout=timeout, env=env,
+    )
+    return subprocess.CompletedProcess(
+        result.args, result.returncode,
+        result.stdout.decode("utf-8", errors="surrogateescape"),
+        result.stderr.decode("utf-8", errors="surrogateescape"),
     )
 
 
@@ -879,6 +882,7 @@ class ConflictResolution:
     kept: tuple[str, ...] = ()
     ticket: tuple[str, ...] = ()
     tree: str = ""
+    sent_error: str = ""
 
     @property
     def clean(self) -> bool:
@@ -902,12 +906,23 @@ def _file_versions(repo_path: Path | str, ref: str, path: str) -> set[str]:
 
 
 def _sent_matches(repo_path: Path | str, target_ref: str, path: str,
-                  sent_version: str | None) -> bool:
-    """Whether the target's version of `path` is exactly the version we sent."""
-    raw = str(sent_version or "").strip()
-    if not raw:
+                  sent_version: str | list[str] | tuple[str, ...] | None) -> bool:
+    """Whether the target's version of `path` is any version we sent for it.
+
+    A plain string is accepted for callers with one recorded version; a list carries every
+    version sent over time, so an older squashed version still matches after a newer send.
+    """
+    if sent_version is None:
         return False
-    candidates = {raw, raw.removeprefix("sha256:"), raw.removeprefix("sha1:")}
+    values = ([sent_version] if isinstance(sent_version, str)
+              else list(sent_version) if isinstance(sent_version, (list, tuple, set))
+              else [sent_version])
+    candidates: set[str] = set()
+    for value in values:
+        raw = str(value or "").strip()
+        if not raw:
+            continue
+        candidates.update({raw, raw.removeprefix("sha256:"), raw.removeprefix("sha1:")})
     return bool(candidates & _file_versions(repo_path, target_ref, path))
 
 
@@ -972,21 +987,35 @@ def _tree_keeping_ours(repo_path: Path | str, tree: str, ours_ref: str,
             pass
 
 
-def resolve_squash_conflicts(repo_path: Path | str, target_ref: str, ours_ref: str,
-                             sent: dict[str, str] | None = None) -> ConflictResolution:
+def resolve_squash_conflicts(
+    repo_path: Path | str, target_ref: str, ours_ref: str,
+    sent: dict[str, str | list[str]] | None = None,
+    *,
+    sent_loader: Callable[[], dict] | None = None,
+) -> ConflictResolution:
     """Resolve a target merge after the target squash-merged our work (GRPH-3561).
 
     `conflicts` is read with the same trial merge the noticing pass uses. For each conflicted
     file: when the target's version is exactly the version we sent (`sent[path]`), our
     version is kept and no ticket is needed; otherwise the file is named in `ticket`. When
     every conflict is kept (or the merge is clean) `tree` is the resulting merge tree, ready
-    for a real two-parent merge commit.
+    for a real two-parent merge commit. `sent_loader` is asked for the sent versions only
+    when the trial merge actually conflicts; a failed read leaves `checked` false with
+    `sent_error`, so no ticket is filed for files that may have been sent.
     """
-    sent = sent or {}
     files = _conflicted_paths(repo_path, ours_ref, target_ref)
     if files is None:
         return ConflictResolution(checked=False)
     conflicts = tuple(files)
+    if conflicts and sent is None and sent_loader is not None:
+        try:
+            sent = sent_loader() or {}
+        except Exception as exc:  # noqa: BLE001 — unread is not empty
+            return ConflictResolution(
+                checked=False, conflicts=conflicts,
+                sent_error=f"sent file versions could not be read: {type(exc).__name__}",
+            )
+    sent = sent or {}
     kept: list[str] = []
     ticket: list[str] = []
     for path in conflicts:
@@ -1008,6 +1037,42 @@ def resolve_squash_conflicts(repo_path: Path | str, target_ref: str, ours_ref: s
                 checked=False, conflicts=conflicts, kept=tuple(kept), ticket=())
     return ConflictResolution(
         checked=True, conflicts=conflicts, kept=tuple(kept), ticket=(), tree=tree)
+
+
+def _resolve_integration_conflicts(
+        repo_path: Path | str, *, head: str, integration_head: str, target_ref: str,
+        sent: dict[str, str | list[str]] | None = None,
+        sent_loader: Callable[[], dict] | None = None) -> ConflictResolution:
+    """Conflicts between an open update PR's head and our current integration branch.
+
+    Files whose target version is one we sent are `kept`: our branch's version wins there.
+    The sent record is read only when there is an actual conflict; a failed read leaves
+    `checked` false with `sent_error`, so nothing is filed from an unread record.
+    """
+    files = _conflicted_paths(repo_path, head, integration_head)
+    if files is None:
+        return ConflictResolution(checked=False)
+    conflicts = tuple(files)
+    if not conflicts:
+        return ConflictResolution(checked=True)
+    if sent is None and sent_loader is not None:
+        try:
+            sent = sent_loader() or {}
+        except Exception as exc:  # noqa: BLE001 — unread is not empty
+            return ConflictResolution(
+                checked=False, conflicts=conflicts,
+                sent_error=f"sent file versions could not be read: {type(exc).__name__}",
+            )
+    sent = sent or {}
+    kept: list[str] = []
+    ticket: list[str] = []
+    for path in conflicts:
+        if _sent_matches(repo_path, target_ref, path, sent.get(path)):
+            kept.append(path)
+        else:
+            ticket.append(path)
+    return ConflictResolution(
+        checked=True, conflicts=conflicts, kept=tuple(kept), ticket=tuple(ticket))
 
 
 def commit_merge(repo_path: Path | str, tree: str, ours_ref: str, target_ref: str,
@@ -1071,6 +1136,7 @@ class UpdateOutcome:
     test_command: str = ""
     reason: str = ""
     ticket: tuple[str, ...] = ()
+    maintenance_ticket: str = ""
 
     def as_dict(self) -> dict:
         return {
@@ -1085,6 +1151,7 @@ class UpdateOutcome:
             "test_command": self.test_command,
             "reason": self.reason,
             "ticket": list(self.ticket),
+            "maintenance_ticket": self.maintenance_ticket,
         }
 
 
@@ -1323,10 +1390,11 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
 
     command = str(command or "").strip()
     if not command:
-        return {"ran": False, "passed": None, "returncode": None, "detail": ""}
+        return {"ran": False, "passed": None, "returncode": None, "detail": "",
+                "output": ""}
     if not commit:
         return {"ran": False, "passed": False, "returncode": None,
-                "detail": "no update commit to test"}
+                "detail": "no update commit to test", "output": ""}
     root = tempfile.mkdtemp(prefix="gbfleet-update-test-")
     work = Path(root) / "checkout"
     added = False
@@ -1336,7 +1404,8 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
         if add.returncode != 0:
             said = (add.stderr or add.stdout or "").strip()
             return {"ran": False, "passed": False, "returncode": None,
-                    "detail": f"could not check out the update commit: {said[:200]}"}
+                    "detail": f"could not check out the update commit: {said[:200]}",
+                    "output": ""}
         added = True
         try:
             done = subprocess.run(  # nosec B602 — the project's stored test command is a shell command
@@ -1346,16 +1415,17 @@ def run_update_tests(repo_path: Path | str, commit: str, command: str, *,
             )
         except subprocess.TimeoutExpired:
             return {"ran": True, "passed": False, "returncode": -1,
-                    "detail": f"timed out after {timeout:g}s"}
+                    "detail": f"timed out after {timeout:g}s", "output": ""}
         except OSError as exc:
             return {"ran": True, "passed": False, "returncode": 1,
-                    "detail": f"could not run: {type(exc).__name__}"}
+                    "detail": f"could not run: {type(exc).__name__}", "output": ""}
         output = "\n".join(part for part in (done.stdout, done.stderr) if part).strip()
         return {
             "ran": True,
             "passed": done.returncode == 0,
             "returncode": done.returncode,
             "detail": output[-2000:],
+            "output": output,
         }
     finally:
         if added:
@@ -1395,14 +1465,120 @@ def _update_body(look: TargetLook, head: str, tests_text: str,
     return "\n".join(lines) + "\n"
 
 
+def _names_a_test(found: str) -> bool:
+    """Whether an ERROR line names a test file or node rather than a setup error sentence."""
+    text = str(found or "").strip()
+    if not text or " " in text.split("::", 1)[0]:
+        return False
+    if "::" in text:
+        return True
+    head = text.split(" - ", 1)[0].strip()
+    return ("/" in head or head.endswith((".py", ".js", ".ts", ".tsx", ".rs", ".go"))
+            or head.startswith("test"))
+
+
+def parse_failing_tests(detail: str) -> list[str]:
+    """Test names from a failed test command's output, in order, deduplicated.
+
+    Read pytest summaries and verbose failures, and unittest's `FAIL:` and `ERROR:` lines.
+    Pytest uses `] - ` between a parameterized node and its reason. That sequence inside
+    an ID is ambiguous in the output, so the first occurrence ends the name.
+    The caller names the failed command when there are no recognized tests.
+    """
+    import re
+
+    names: dict[str, None] = {}
+    for raw in str(detail or "").splitlines():
+        line = raw.strip()
+        if line.startswith(("FAIL: ", "ERROR: ")):
+            found = line.partition(": ")[2].strip()
+        elif line.startswith(("FAILED ", "ERROR ")):
+            summary = line.partition(" ")[2]
+            found = summary.partition(" - ")[0]
+            if "[" in found:
+                end = summary.find("] - ", found.index("["))
+                found = summary[:end + 1] if end >= 0 else summary
+            found = found.strip()
+            if not _names_a_test(found):
+                continue
+        else:
+            verbose = re.fullmatch(
+                r"(.+::.+) FAILED(?: \(.*\)| - .+)?(?:\s+\[\s*\d+%\])?", line
+            )
+            if not verbose or not _names_a_test(verbose[1]):
+                continue
+            found = verbose[1]
+        if found:
+            names[found] = None
+    return list(names)
+
+
+def _visible_surrogates(text: str) -> str:
+    """Turn lone surrogate code points into visible escapes so UTF-8 can encode the name.
+
+    Git paths read with surrogateescape hold raw bytes as U+DC80..U+DCFF; each becomes its
+    byte escape (`\\xff`). Any other lone surrogate becomes `\\uXXXX`. A valid surrogate
+    pair is left alone because it encodes as UTF-8.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        code = ord(text[index])
+        if (0xD800 <= code <= 0xDBFF and index + 1 < length
+                and 0xDC00 <= ord(text[index + 1]) <= 0xDFFF):
+            out.append(text[index:index + 2])
+            index += 2
+            continue
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def _report_update_problem(client, *, repo: str, look: TargetLook,
+                           target_commit: str, conflict_files=(),
+                           failing_tests=(), log: Callable[[str], None] = print) -> str:
+    """File or update the one maintenance ticket for this update problem; return its key.
+
+    The server owns deduplication: while the ticket is open, a newer target commit updates
+    it instead of filing another. No client (a local run or a test without a server) is
+    not an error; the caller still reports that work is needed. Names that are not valid
+    UTF-8 arrive as lone surrogates; each is shown as its visible escape before posting,
+    so the payload can be encoded. The merge code keeps the exact Git names.
+    """
+    reporter = getattr(client, "post_update_problem", None) if client is not None else None
+    if not callable(reporter):
+        return ""
+    try:
+        reply = reporter(
+            repo=repo, target_repo=look.target_repo, target_branch=look.target_branch,
+            target_commit=target_commit,
+            conflict_files=[_visible_surrogates(name) for name in conflict_files],
+            failing_tests=[_visible_surrogates(name) for name in failing_tests],
+        )
+    except Exception as exc:  # noqa: BLE001 — an unreachable server never hides the failure
+        log(f"watcher: maintenance ticket could not be filed ({exc})")
+        return ""
+    if not isinstance(reply, dict):
+        return ""
+    return str(reply.get("item") or "")
+
+
 def _merge_integration_into_head(
         repo_path: Path, *, head: str, integration_head: str,
         integration_branch: str, look: TargetLook, target_commit: str, branch: str,
-        url: str) -> tuple[str, UpdateOutcome | None]:
+        url: str, kept: tuple[str, ...] = ()) -> tuple[str, UpdateOutcome | None]:
     """Merge our integration commit into an open update head. Does not push.
 
     Returns ``(new_head, None)`` when the two-parent merge commit was written, or
     ``("", outcome)`` when our branch conflicts or the merge could not be written.
+    `kept` are conflicted files whose target version we sent: our branch's version is
+    kept there instead of naming them in a ticket.
     """
     # A concurrent look can fetch a new tip between any two Git calls. The
     # conflict check, tree and second parent must all use the same commit.
@@ -1411,17 +1587,28 @@ def _merge_integration_into_head(
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the merge with our branch could not be checked")
-    if conflicts:
+    kept_set = set(kept)
+    remaining = [path for path in conflicts if path not in kept_set]
+    if remaining:
         return "", UpdateOutcome(
             status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
-            url=url, ticket=tuple(conflicts),
-            reason="our branch conflicts with the update in " + ", ".join(conflicts),
+            url=url, ticket=tuple(remaining),
+            reason="our branch conflicts with the update in " + ", ".join(remaining),
         )
     code, integration_tree = _merge_tree(repo_path, head, integration_head)
     if code not in (0, 1) or not integration_tree:
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the merge with our branch wrote no tree")
+    if conflicts:
+        integration_tree = _tree_keeping_ours(
+            repo_path, integration_tree, integration_head,
+            [path for path in conflicts if path in kept_set],
+        )
+        if not integration_tree:
+            return "", UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit, branch=branch,
+                url=url, reason="the merge with our branch wrote no tree")
     integration_message = (
         f"Merge {integration_branch} ({integration_head[:12]}) into update "
         f"{look.target_repo} {look.target_branch} ({target_commit[:12]})"
@@ -1437,7 +1624,7 @@ def _merge_integration_into_head(
 
 def clean_update(client, *, repo: Path | str, directory: Path | str,
                  setting: dict, look: TargetLook,
-                 sent: dict[str, str] | None = None,
+                 sent: dict[str, str | list[str]] | None = None,
                  test_command: str | None = None,
                  log: Callable[[str], None] = print,
                  test_timeout: float = UPDATE_TEST_TIMEOUT) -> UpdateOutcome:
@@ -1473,6 +1660,11 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     if not integration_head:
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                              reason=f"integration branch {integration_branch!r} is not fetched")
+    sent_loader = None
+    if sent is None and client is not None:
+        read_sent = getattr(client, "get_sent_files", None)
+        if callable(read_sent):
+            sent_loader = lambda: read_sent(repo=repo_key)
 
     # The stored command is the suite only where the repository has no CI.
     command = (project_test_command(client) if test_command is None
@@ -1538,15 +1730,22 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         head = origin_head
         resolved = ConflictResolution(checked=True)
     else:
-        resolved = resolve_squash_conflicts(repo_path, target_ref, base_ref, sent or {})
+        resolved = resolve_squash_conflicts(
+            repo_path, target_ref, base_ref, sent, sent_loader=sent_loader)
         if not resolved.checked:
-            return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
-                                 branch=branch, url=url,
-                                 reason="the trial merge could not be checked")
+            return UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit,
+                branch=branch, url=url,
+                reason=resolved.sent_error or "the trial merge could not be checked",
+            )
         if not resolved.clean:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=resolved.ticket, log=log,
+            ) if resolved.ticket else ""
             return UpdateOutcome(
                 status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
-                url=url, ticket=resolved.ticket,
+                url=url, ticket=resolved.ticket, maintenance_ticket=maintenance,
                 reason=("conflicts in " + ", ".join(resolved.ticket)
                         + " need a maintenance ticket" if resolved.ticket
                         else "the trial merge needs work"),
@@ -1561,6 +1760,48 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the update merge commit could not be written")
+
+    # An open update PR can conflict with our current integration branch even before a
+    # merge is attempted: a repository with CI never merges our branch into the PR, and a
+    # repository without CI must report before it can retry. File or update the one
+    # maintenance ticket for the files that still need work; files whose target version
+    # we sent are kept out of it.
+    integration_kept: tuple[str, ...] = ()
+    if existing and _is_ancestor(repo_path, integration_head, head) is not True:
+        resolution = _resolve_integration_conflicts(
+            repo_path, head=head, integration_head=integration_head,
+            target_ref=target_ref, sent=sent, sent_loader=sent_loader,
+        )
+        if not resolution.checked:
+            if resolution.sent_error:
+                log(f"watcher: {resolution.sent_error}")
+            return UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit, branch=branch, url=url,
+                reason=resolution.sent_error
+                or "the merge with our branch could not be checked",
+            )
+        if resolution.ticket:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=resolution.ticket, log=log,
+            )
+            return UpdateOutcome(
+                status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
+                url=url, ticket=resolution.ticket, maintenance_ticket=maintenance,
+                reason="our branch conflicts with the update in "
+                       + ", ".join(resolution.ticket),
+            )
+        integration_kept = resolution.kept
+
+    def blocked_outcome(outcome: UpdateOutcome) -> UpdateOutcome:
+        if outcome.status == UPDATE_NEEDS_WORK and outcome.ticket:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=outcome.ticket, log=log,
+            )
+            if maintenance:
+                return replace(outcome, maintenance_ticket=maintenance)
+        return outcome
 
     def integration_moved() -> UpdateOutcome | None:
         if _commit(repo_path, integration_ref) == integration_head:
@@ -1591,9 +1832,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                 repo_path, head=head,
                 integration_head=integration_head, integration_branch=integration_branch,
                 look=look, target_commit=target_commit, branch=branch, url=url,
+                kept=integration_kept,
             )
             if blocked is not None:
-                return blocked
+                return blocked_outcome(blocked)
             head = integrated
             if moved := integration_moved():
                 return moved
@@ -1636,12 +1878,16 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     auto_merge = setting.get("auto_merge") is True
     try:
         ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
+        all_failing = [str(name) for name in (
+            getattr(propose_mod.ci_rollup, "failing_names", None) or []) if str(name)]
     except Exception:  # noqa: BLE001 — unreadable CI is not a pass and not "no CI"
         ci_state, ci_head, failing = "unknown", "", ""
+        all_failing = []
     same_head = bool(ci_head) and propose_mod.same_commit(ci_head, head)
     no_ci = ci_state == "no_checks" and same_head
     tests_passed: bool | None = None
     waiting_person = False
+    failing_problems: list[str] = []
     if not no_ci:
         if ci_state == "green" and same_head:
             tests_passed = True
@@ -1651,10 +1897,13 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_passed = False
             tests_text = f"repository CI failed ({failing or 'a job'})"
             status_reason = tests_text
+            failing_problems = all_failing or ([str(failing)] if failing else ["repository CI"])
         elif ci_state == "external" and same_head:
             tests_passed = False
             tests_text = f"repository CI passed, but {failing or 'a check'} failed"
             status_reason = tests_text
+            failing_problems = (all_failing
+                                or ([str(failing)] if failing else ["repository CI check"]))
         elif ci_state == "unknown":
             tests_text = "could not read repository CI; waiting for a successful read"
             status_reason = tests_text
@@ -1686,9 +1935,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                     integration_head=integration_head,
                     integration_branch=integration_branch, look=look,
                     target_commit=target_commit, branch=branch, url=url,
+                    kept=integration_kept,
                 )
                 if blocked is not None:
-                    return blocked
+                    return blocked_outcome(blocked)
                 head = integrated
                 if moved := integration_moved():
                     return moved
@@ -1715,6 +1965,9 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                 tests_passed = False
                 tests_text = f"`{command}` failed (exit {result['returncode']})"
                 status_reason = tests_text
+                failing_problems = parse_failing_tests(
+                    result.get("output") or result.get("detail") or ""
+                ) or [f"`{command}` failed (exit {result['returncode']})"]
         elif early_state not in _REPO_CI_STATES:
             tests_passed = None
             tests_text = (
@@ -1791,8 +2044,15 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     if tests_passed is True:
         waiting_person = True
         status_reason = "tests passed; waiting for a person to merge"
+    maintenance = ""
+    failing_ticket: tuple[str, ...] = ()
     if tests_passed is False:
         status = UPDATE_TESTS_FAILED
+        failing_ticket = tuple(failing_problems)
+        maintenance = _report_update_problem(
+            client, repo=repo_key, look=look, target_commit=target_commit,
+            failing_tests=failing_problems, log=log,
+        )
     elif waiting_person:
         status = UPDATE_WAITING_PERSON
     elif tests_passed is None:
@@ -1805,7 +2065,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     return UpdateOutcome(
         status=status, branch=branch, url=url, head=head, target_commit=target_commit,
         waiting_for_person=waiting_person, tests_passed=tests_passed, test_command=command,
-        reason=status_reason,
+        reason=status_reason, ticket=failing_ticket, maintenance_ticket=maintenance,
     )
 
 

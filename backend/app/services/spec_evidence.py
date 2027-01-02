@@ -953,4 +953,9 @@ def design_summary(db: Session, project_id: str) -> dict:
         ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul)
         specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
                       "blocking": False})
-    return {"sent": sent, "specs": specs}
+    from app.services import spec_causes
+
+    counts = spec_causes.summary(db, project_id, mat, lab, rul)["counts"]
+    return {"sent": sent, "specs": specs,
+            "trails": {"total": counts["trails"],
+                       "with_missing_step": counts["with_missing_step"]}}
