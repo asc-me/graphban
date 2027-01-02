@@ -92,17 +92,26 @@ class _Spy:
         return self.answer
 
 
-def _http_error(status: int):
+def _http_error(status: int, body: str = "upstream said no", *, api_key: str = ""):
     """A real provider error, produced the way production produces one — through
     `provider_errors`, so the status tagging under test is the tagging that ships."""
     request = httpx.Request("POST", "http://provider.test/v1/chat")
-    response = httpx.Response(status, request=request, text="upstream said no")
+    if api_key:
+        request.headers["Authorization"] = f"Bearer {api_key}"
+    response = httpx.Response(status, request=request, text=body)
     try:
         with provider_errors("anthropic", endpoint="http://provider.test"):
             raise httpx.HTTPStatusError("boom", request=request, response=response)
     except Unavailable as e:
         return e
     raise AssertionError("provider_errors did not convert the error")
+
+
+def test_provider_error_redacts_the_request_key_before_clipping_the_body():
+    key = "custom-token-without-a-known-prefix"
+    prefix = "invalid key ".rjust(180)
+    error = _http_error(401, prefix + key, api_key=key)
+    assert str(error).endswith(prefix + "[redacted:key]")
 
 
 # ---- the taxonomy -------------------------------------------------------------------------
@@ -230,6 +239,220 @@ def test_both_failing_leads_with_the_primary_and_does_not_flatten():
     assert str(fallback) not in err["message"], (
         "the two failures were concatenated — a downstream logger can no longer tell them apart"
     )
+
+
+def test_a_terminal_failure_after_a_retryable_one_keeps_both_in_order():
+    """A terminal failure still stops the chain, but it must not erase the earlier failure."""
+    first, second = _http_error(429), _http_error(401)
+    fallback = _Spy(answer="should not be reached")
+    chat = FailoverChat(primary=_raising(first), primary_id="cred_a",
+                        default=_raising(second), default_id="cred_d",
+                        fallback=fallback, fallback_id="cred_b",
+                        primary_provider="xai", default_provider="qwen",
+                        fallback_provider="deepseek")
+
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    err = caught.value
+    assert is_retryable(err) is False, "a terminal failure must stay terminal"
+    assert fallback.calls == 0, "a terminal failure must stop the chain"
+    assert err.failures_in_order() == [
+        ("xai", first), ("qwen", second),
+    ], "each provider must be named with its own error, in the order tried"
+
+
+# ---- the message the review shows ---------------------------------------------------------
+
+
+def test_the_message_names_each_provider_with_its_own_error_in_order():
+    from app.services import prds as prd_svc
+
+    first, second = _http_error(429), _http_error(401)
+    chat = FailoverChat(primary=_raising(first), primary_id="cred_a",
+                        fallback=_raising(second), fallback_id="cred_b",
+                        primary_provider="xai", fallback_provider="qwen")
+
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("xai", caught.value)
+
+    assert f"xai failed ({first})" in message
+    assert f"qwen failed ({second})" in message
+    assert message.index("xai") < message.index("qwen"), "providers must be in the order tried"
+
+
+def test_a_single_provider_message_names_it_with_its_own_error():
+    from app.services import prds as prd_svc
+
+    original = _http_error(429)
+    chat = FailoverChat(primary=_raising(original), primary_id="cred_a",
+                        primary_provider="xai")
+
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    assert prd_svc._describe_grader_failure("xai", caught.value) == (
+        f"xai failed ({original})"
+    )
+
+
+def _grilled_prd(db, project_id="p1"):
+    """A PRD with one recorded answer, so classify_grill has something to grade."""
+    from app.models import Prd
+    from app.services import prds as prd_svc
+
+    prd = Prd(id="prd-failover", project_id=project_id, number=1, title="Spec",
+              body="## D1\n\nwork")
+    db.add(prd)
+    db.commit()
+    prd_svc.record_grill_turns(db, prd.id, [{"role": "user", "text": "an answer"}],
+                               via="test", actor="test", project_id=project_id)
+    db.commit()
+    return prd
+
+
+def test_no_failure_message_contains_an_api_key(db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
+    fallback.api_key = secrets.encrypt("sk-super-secret-fallback")
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(429, "sk-super-secret-own")),
+        "m_fb": _Spy(exc=_http_error(401, "sk-super-secret-fallback")),
+    })
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("openai", caught.value)
+    assert "sk-super-secret-own" not in message
+    assert "sk-super-secret-fallback" not in message
+    assert "429" in message and "401" in message, message
+
+
+def test_a_single_provider_failure_message_contains_no_api_key(db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(401, "invalid key sk-super-secret-own")),
+    })
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("openai", caught.value)
+    assert "sk-super-secret-own" not in message
+    assert "401" in message, message
+
+
+def test_classify_grill_names_each_provider_with_its_own_error_in_order(
+        db, project, monkeypatch):
+    """The review surface is classify_grill, not the formatter alone. Bypassing
+    `_describe_grader_failure` here must fail this test."""
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="anthropic")
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    first, second = _http_error(429), _http_error(401)
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=first),
+        "m_fb": _Spy(exc=second),
+    })
+
+    out = prd_svc.classify_grill(db, _grilled_prd(db))
+    reason = out["ungraded_reason"]
+
+    assert out["graded"] is False
+    assert f"openai failed ({first})" in reason
+    assert f"anthropic failed ({second})" in reason
+    assert reason.index("openai") < reason.index("anthropic"), reason
+
+
+def test_classify_grill_names_a_single_provider_with_its_own_error(
+        db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind="openai")
+    project.credential_id = own.id
+    db.commit()
+    original = _http_error(429)
+    _fake_build(monkeypatch, {"m_own": _Spy(exc=original)})
+
+    out = prd_svc.classify_grill(db, _grilled_prd(db))
+    reason = out["ungraded_reason"]
+
+    assert out["graded"] is False
+    assert f"openai failed ({original})" in reason
+
+
+@pytest.mark.parametrize("provider, key", [
+    ("openai", "sk-super-secret-own"),
+    ("xai", "xai-AbCdEf0123456789xyzXYZ"),
+    ("gemini", "AIzaSy0123456789abcdefghijklmnopqrstuv"),
+    ("groq", "gsk_0123456789abcdefghijklmnopqrstuv"),
+])
+def test_classify_grill_does_not_publish_an_echoed_api_key(
+        db, project, monkeypatch, provider, key):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind=provider)
+    own.api_key = secrets.encrypt(key)
+    fallback = _cred(db, "cred_fb", model="m_fb", kind="qwen")
+    fallback_key = "custom-token-without-a-known-prefix"
+    fallback.api_key = secrets.encrypt(fallback_key)
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(429, f"Incorrect API key provided: {key}")),
+        "m_fb": _Spy(exc=_http_error(401, f"invalid key {fallback_key}", api_key=fallback_key)),
+    })
+
+    reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
+    assert key not in reason
+    assert fallback_key not in reason
+    assert f"{provider} failed" in reason and "qwen failed" in reason
+    assert "HTTP 429: Incorrect API key provided: [redacted:key]" in reason
+    assert "HTTP 401: invalid key [redacted:key]" in reason
+
+
+@pytest.mark.parametrize("provider, key", [
+    ("openai", "sk-super-secret-own"),
+    ("xai", "xai-AbCdEf0123456789xyzXYZ"),
+    ("xai", "custom-token-without-a-known-prefix"),
+])
+def test_classify_grill_single_provider_does_not_publish_an_echoed_api_key(
+        db, project, monkeypatch, provider, key):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own", kind=provider)
+    own.api_key = secrets.encrypt(key)
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(401, f"invalid key {key}", api_key=key)),
+    })
+
+    reason = prd_svc.classify_grill(db, _grilled_prd(db))["ungraded_reason"]
+    assert key not in reason
+    assert f"{provider} failed" in reason
+    assert "HTTP 401: invalid key [redacted:key]" in reason
 
 
 # ---- resolution wires it up -----------------------------------------------------------------
@@ -445,19 +668,25 @@ def test_resolution_answers_a_project_failure_from_the_default(db, project, monk
     assert fakes["m_fb"].calls == 0, "the fallback was called while the default was healthy"
 
 
-def test_terminal_default_error_survives_a_retryable_project_failure(db, project, monkeypatch):
+def test_terminal_default_error_after_a_retryable_project_failure_is_still_terminal(
+        db, project, monkeypatch):
+    """A terminal failure stops the chain and stays terminal, but the first failure is kept
+    so the message can name both providers and their own errors."""
     _chain_fixture(db, project)
     original = _http_error(401)
-    fakes = {"m_own": _Spy(exc=_http_error(429)),
+    first = _http_error(429)
+    fakes = {"m_own": _Spy(exc=first),
              "m_default": _Spy(exc=original),
              "m_fb": _Spy(answer="fallback")}
     _fake_build(monkeypatch, fakes)
 
     chat = platform_svc.resolve_chat(db, "p1").chat
-    with pytest.raises(Unavailable) as caught:
+    with pytest.raises(BothFailed) as caught:
         chat.chat(system="s", context="c", question="q")
 
-    assert caught.value is original
+    assert is_retryable(caught.value) is False, "a terminal failure became retryable"
+    assert caught.value.primary is first
+    assert caught.value.others == [("cred_default", original)]
     assert (fakes["m_own"].calls, fakes["m_default"].calls, fakes["m_fb"].calls) == (1, 1, 0)
     assert chat.answered_by == "" and chat.failed_over is False
 
