@@ -75,6 +75,9 @@ class Snapshot:
     #: prove which processes are this child's leaks. "" when the record predates the
     #: marker — that child's tree is then not swept. Not a credential.
     marker: str = ""
+    #: GRPH-3801. The child's private data directory (OpenCode's session DB), persisted so
+    #: a takeover removes it with the worktree. "" for adapters with none or an old record.
+    data_dir: str = ""
 
 
 @dataclass
@@ -170,6 +173,7 @@ def snapshot_of(child: Child, slot: str = "") -> Snapshot:
         ever_held=list(child.ever_held or []),
         ever_held_known=bool(getattr(child, "ever_held_known", True)),
         marker=child.marker,
+        data_dir=str(getattr(child, "data_dir", "") or ""),
     )
 
 
@@ -407,6 +411,7 @@ def attach(snap: Snapshot) -> Child:
         attached=True,
         wall_clock_cap=snap.wall_clock_cap,
         marker=snap.marker,
+        data_dir=Path(snap.data_dir) if snap.data_dir else None,
     )
     # GRPH-1085. The live roster can only refill what the child holds NOW. The items it
     # already handed off live in `ever_held`, and a Child that starts without them is
@@ -437,6 +442,7 @@ def _as_dict(s: Snapshot) -> dict:
         "ever_held": list(s.ever_held or []),
         "ever_held_known": bool(s.ever_held_known),
         "marker": s.marker,
+        "data_dir": s.data_dir,
     }
 
 
@@ -489,6 +495,7 @@ def _parse_row(row: object) -> Snapshot | None:
         ever_held=ever_held,
         ever_held_known=ever_held_known,
         marker=str(row.get("marker") or ""),
+        data_dir=str(row.get("data_dir") or ""),
     )
 
 
@@ -530,6 +537,18 @@ def _lock_skip_reason(locked: bool | None) -> str:
             "uncommitted work is still there")
 
 
+def _clear_snapshot_data(snap: Snapshot) -> None:
+    """GRPH-3801. A dead child's data directory goes with its removed worktree."""
+    if not snap.data_dir:
+        return
+    path = Path(snap.data_dir)
+    try:
+        if path.exists() and not path.is_symlink():
+            shutil.rmtree(path, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
                       salvaged: list[Salvaged] | None = None, *, keep_pids: set[int]) -> None:
     """Commit what a dead child left, and REMEMBER that it was real work (GRPH-830).
@@ -546,6 +565,7 @@ def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
     """
     tree_path = Path(snap.worktree)
     if not tree_path.exists():
+        _clear_snapshot_data(snap)
         return
     # GRPH-3316: a locked folder is a person's to keep. `reap` commits whatever is in it
     # BEFORE git refuses the removal, and the kept record (GRPH-3302) makes every later
@@ -566,6 +586,8 @@ def _salvage_snapshot(repo: Path, snap: Snapshot, notes: list[str],
                                marker=snap.marker)
         else:
             reaped = reap_tree(tree, keep_pids=keep_pids, marker=snap.marker)
+        if reaped.removed and snap.data_dir:
+            _clear_snapshot_data(snap)
         notes.append(f"{snap.branch}: salvaged ({reaped.disposition.value})")
         if salvaged is None or reaped.disposition is not Disposition.SALVAGED:
             return

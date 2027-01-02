@@ -151,6 +151,14 @@ function keyNames(rules: SpecRuleCheck[], level: "enforce" | "observe"): string 
     : `${head}. Breaking it is recorded, but nothing is refused.`;
 }
 
+const SECURITY_ENFORCED = "Security review: an open critical or high finding, or a required review that is missing or not independent, holds approval. A rule that differs holds a sign-off.";
+
+function enforceKey(rules: SpecRuleCheck[], secEnforced: boolean): string {
+  const named = keyNames(rules, "enforce");
+  if (!secEnforced) return named;
+  return named === "No rules" ? SECURITY_ENFORCED : `${named} ${SECURITY_ENFORCED}`;
+}
+
 const TODO_SECTION: Record<string, string> = {
   accept_version: "se-approval", independent_approval: "se-approval", settle_commit: "se-approval",
   still_correct: "se-current", update_map: "se-match", settle_match: "se-match", fix_line: "se-match",
@@ -318,13 +326,20 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
     }
   };
 
+  const secEnforced = ev.levels?.security_review === "enforce";
+  const held = ev.todo.filter((t) => t.blocking);
+  const heldWhat = [ev.holds?.approval.length ? "approving this spec" : "", ev.holds?.signoff.length ? "signing off work" : ""].filter(Boolean).join(" and ");
+  const heldVerb = ev.holds?.approval.length && ev.holds?.signoff.length ? "are held" : "is held";
+  const blockLine = held.length > 0
+    ? `Security review is set to enforce: ` + (heldWhat ? `${heldWhat} ${heldVerb} until the rows marked Blocking are cleared.` : "the rows marked Blocking are held.")
+    : n === 0 ? "Every check is clear." : "None of this blocks anything. Specs can still be approved and work signed off while it is open.";
   return (
     <div className="space-y-1" data-testid="spec-evidence">
       <h2 className="text-[18px] font-semibold" data-testid="evidence-headline">
         {n === 0 ? "Nothing to do" : n === 1 ? "1 thing to do" : `${n} things to do`}
       </h2>
       <p className="text-muted" data-testid="evidence-blocking">
-        {n === 0 ? "Every check is clear." : "None of this blocks anything. Specs can still be approved and work signed off while it is open."}
+        {blockLine}
       </p>
       {n > 0 && (
         <ol className="mt-3 divide-y divide-line rounded-[12px] border border-line-2 px-4" data-testid="todo-list">
@@ -352,9 +367,9 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       <section className="py-4" data-testid="enforced-key">
         <h2 className="mb-2 text-lead font-medium">What is enforced</h2>
         <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-1 text-small">
-          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{keyNames(ev.rules.rules, "enforce")}</dd>
+          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{enforceKey(ev.rules.rules, secEnforced)}</dd>
           <dt><Tag level="observe" /></dt><dd data-testid="key-observe">{keyNames(ev.rules.rules, "observe")}</dd>
-          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels, security review and the other rule checks. They show problems and never refuse anything.</dd>
+          <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels{secEnforced ? "" : ", security review"} and the other rule checks. They show problems and never refuse anything.</dd>
         </dl>
       </section>
 
@@ -473,7 +488,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       {(() => {
         const sr = securitySay(ev.security_review);
         return (
-          <Check id="review" title="Security review" level="report">
+          <Check id="review" title="Security review" level={ev.levels?.security_review === "enforce" ? "enforce" : "report"}>
             <State tone={sr.tone} say={sr.say} testid="security-review-state" />
             {sr.clears && <Clears text={sr.clears} />}
             {sr.why && <p className="text-small text-muted" data-testid="security-review-why">{sr.why}</p>}
@@ -526,7 +541,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
   if (!q.data) return <p className="text-muted" data-testid="evidence-loading">Loading the evidence…</p>;
   return (
     <SpecEvidenceView
-      reviewControls={<ReviewLevelControls projectId={projectId} slug={slug} canEdit={canWrite} />}
+      reviewControls={<ReviewLevelControls projectId={projectId} slug={slug} canEdit={canWrite} differingRules={q.data.differing_rules} />}
       ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.project_head_sha ?? ""}
       reviewing={review.isPending}
       causeActions={{

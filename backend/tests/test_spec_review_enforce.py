@@ -219,6 +219,115 @@ def test_signoff_without_a_commit_asks_for_one_and_lists_no_differences(db, pid)
     assert not any("differs" in h for h in holds)
 
 
+# GRPH-3795: the Evidence tab reads the holds from the functions that refuse.
+def _evidence(db, pid, monkeypatch, head=FULL):
+    from app.services import spec_evidence as ev
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db_, pid_: head)
+    return ev.design_evidence(db, pid, "auth-flow")
+
+
+def test_evidence_blocks_only_at_enforce_and_matches_the_refusal(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _review(db, pid, "critical")
+    _store_differs(db, pid, FULL)
+    for level in ("off", "advise"):
+        _level(db, pid, level)
+        e = _evidence(db, pid, monkeypatch)
+        assert e["blocking"] is False and e["holds"] == {"approval": [], "signoff": []}
+        assert not any(t["blocking"] for t in e["todo"])
+        assert e["levels"]["security_review"] == "report"
+    _level(db, pid, "enforce")
+    e = _evidence(db, pid, monkeypatch)
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert e["holds"]["signoff"] == reviews.signoff_holds(db, project_id=pid, commit=FULL)
+    assert e["holds"]["approval"] and e["holds"]["signoff"]
+    assert e["blocking"] is True and e["review_level"] == "enforce"
+    assert e["levels"]["security_review"] == "enforce"
+    blocking = [t["key"] for t in e["todo"] if t["blocking"]]
+    assert blocking and e["todo"][0]["blocking"]  # blocking rows come first
+    assert e["differing_rules"] == ["r1"]
+
+
+def test_enforce_would_hold_names_a_missing_review_at_advise(db, pid):  # noqa: F811
+    """At advise approval_holds is empty; the preview still names the missing review."""
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    assert reviews.review_level(db, pid) == "advise"
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    preview = reviews.enforce_would_hold(db, pid)["holds"]
+    assert any(h.startswith("auth-flow:") and "not reviewed" in h for h in preview)
+
+
+def test_enforce_would_hold_names_another_spec_of_the_project(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _review(db, pid, "low")
+    _idea(db, pid, SPEC, slug="billing", title="Billing")
+    _accept(db, pid, slug="billing")
+    reviews.record_review(db, project_id=pid, slug="billing", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"],
+                          findings=[{"severity": "high", "summary": "keys in the clear"}])
+    preview = reviews.enforce_would_hold(db, pid)["holds"]
+    assert any(h.startswith("billing:") and "keys in the clear" in h for h in preview)
+    assert not any(h.startswith("auth-flow:") and "finding" in h for h in preview)
+
+
+def test_missing_review_is_one_blocking_row_with_the_agent_action(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    _level(db, pid, "enforce")
+    e = _evidence(db, pid, monkeypatch)
+    keys = [t["key"] for t in e["todo"]]
+    assert keys.count("security_review") == 1
+    assert "approval_held" not in keys
+    row = next(t for t in e["todo"] if t["key"] == "security_review")
+    assert row["blocking"] is True and row["who"] == "agent"
+    assert e["todo"][0]["key"] == "security_review"
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+
+
+def test_not_independent_review_is_the_same_one_blocking_row(db, pid, monkeypatch):  # noqa: F811
+    """GRPH-3796's hold folds into the row a missing review uses: one Blocking row, no
+    separate approval_held row, and the row says why."""
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _required(db, pid)
+    _row(db, pid, independent=False)
+    e = _evidence(db, pid, monkeypatch)
+    assert e["holds"]["approval"] == [reviews.NOT_INDEPENDENT_HOLD]
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    keys = [t["key"] for t in e["todo"]]
+    assert keys.count("security_review") == 1 and "approval_held" not in keys
+    row = e["todo"][0]
+    assert row["key"] == "security_review" and row["blocking"] is True
+    assert row["who"] == "agent" and row["why"] == reviews.NOT_INDEPENDENT_HOLD
+    assert e["blocking"] is True and e["security_review"]["not_independent"] is True
+    # At advise the row stays, says the review is not independent, and blocks nothing.
+    _level(db, pid, "advise")
+    e = _evidence(db, pid, monkeypatch)
+    row = next(t for t in e["todo"] if t["key"] == "security_review")
+    assert not row.get("blocking") and "not independent" in row["why"]
+    assert e["blocking"] is False and e["holds"]["approval"] == []
+
+
+def test_evidence_differing_rules_empty_once_the_risk_is_accepted(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _store_differs(db, pid, FULL)
+    _level(db, pid, "enforce")
+    reviews.accept_verdict_risk(db, project_id=pid, slug="auth-flow", rule="r1", reason="ok",
+                                until=SOON, actor="user:u1", role="owner")
+    e = _evidence(db, pid, monkeypatch)
+    assert e["differing_rules"] == [] and e["holds"]["signoff"] == []
+
+
 # GRPH-3796: at enforce a review that is not independent does not count as the required one.
 from app.models import Agent, SpecReview  # noqa: E402
 
