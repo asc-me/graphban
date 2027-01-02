@@ -118,7 +118,8 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
 
-    # A release-story draft still `running` has no thread after a restart (GRPH-3779).
+    # A release-story draft still `running` whose heartbeat has gone quiet has no worker
+    # (GRPH-3779). A live draft in another worker is left alone.
     db = SessionLocal()
     try:
         from app.services import release_story_runs

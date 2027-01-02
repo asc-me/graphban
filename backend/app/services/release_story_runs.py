@@ -5,6 +5,10 @@ per (project, version) in `release_story_drafts`. Starting one returns at once a
 runs on its own thread, with its own database sessions, so no request is held open. The chat
 model is the project's own (`platform.resolve_chat`, the path other chat calls take), each call
 tagged `release_story` so it is recorded with the other AI calls.
+
+The owning thread writes `heartbeat_at` while it runs. A `running` row whose heartbeat has gone
+quiet is a draft whose worker died; a worker start marks only those failed, so a draft still
+running in another worker is left alone.
 """
 # area: accounts
 from __future__ import annotations
@@ -13,9 +17,10 @@ import json
 import logging
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import errors
@@ -32,6 +37,13 @@ SYSTEM = ("You draft release pages. Reply with one JSON object {\"cards\": [...]
           "how_it_helps, large, picture, try_it and sources.")
 STATES = ("running", "ready", "partial", "stopped", "timed_out", "failed")
 
+#: How often the owning thread writes the draft's heartbeat.
+BEAT_SECONDS = 5.0
+#: A running draft with no heartbeat for this long is lost. Twelve missed beats: a slow
+#: database delays a beat by seconds, and calling a live draft dead would start a second
+#: one beside it.
+STALE_SECONDS = 60.0
+
 
 class DraftInvalid(ValueError):
     pass
@@ -43,6 +55,24 @@ class NeedsConfirm(Exception):
 
 def _now() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
+def _live(row: ReleaseStoryDraft) -> bool:
+    """True when this running draft is still being written by a worker."""
+    if row.state != "running":
+        return False
+    beat = _aware(row.heartbeat_at)
+    if beat is None:
+        return False
+    return (_now() - beat).total_seconds() <= STALE_SECONDS
 
 
 def _spawn(fn) -> None:
@@ -107,26 +137,48 @@ def _count_done(db: Session, row: ReleaseStoryDraft) -> int:
     return len(story_svc.ticket_facts(db, _release_of(row)))
 
 
+def _stale_clause(now: datetime):
+    cutoff = now - timedelta(seconds=STALE_SECONDS)
+    return or_(ReleaseStoryDraft.state != "running",
+               ReleaseStoryDraft.heartbeat_at.is_(None),
+               ReleaseStoryDraft.heartbeat_at < cutoff)
+
+
 def start(db: Session, project_id: str, version: str, commits: list[str], *, started_by: str,
           ticket: str | None = None, replace_edited: bool = False, ask=None,
           ) -> tuple[ReleaseStoryDraft, bool]:
     """Start a draft of the whole release, or of one card (`ticket`). Returns `(draft, started)`.
 
-    A draft already running is returned as it is (`started` False). Drafting again keeps the
-    cards a person edited; with `ticket` naming an edited card, or `replace_edited`, they are
-    replaced, and only on that explicit yes."""
+    A draft already running with a live heartbeat is returned as it is (`started` False).
+    Drafting again keeps the cards a person edited; with `ticket` naming an edited card, or
+    `replace_edited`, they are replaced, and only on that explicit yes. The edited mark stays
+    until the new card is saved."""
     version = (version or "").strip()
     if not version:
         raise DraftInvalid("send a release version")
     row = db.scalar(select(ReleaseStoryDraft).where(
         ReleaseStoryDraft.project_id == project_id, ReleaseStoryDraft.version == version))
-    if row is not None and row.state == "running":
+    if row is not None and _live(row):
         return row, False
     sent = [c.strip().lower() for c in (commits or []) if isinstance(c, str) and c.strip()]
+    now = _now()
+    created = False
     if row is None:
         row = ReleaseStoryDraft(project_id=project_id, version=version, cards=[], edited=[],
-                                commits=sent)
+                                commits=sent, heartbeat_at=now)
         db.add(row)
+        try:
+            db.flush()
+            created = True
+        except IntegrityError:
+            db.rollback()
+            row = db.scalar(select(ReleaseStoryDraft).where(
+                ReleaseStoryDraft.project_id == project_id,
+                ReleaseStoryDraft.version == version))
+            if row is not None and _live(row):
+                return row, False
+            if row is None:
+                raise
     elif sent:
         row.commits = sent
     if ticket is not None:
@@ -136,18 +188,34 @@ def start(db: Session, project_id: str, version: str, commits: list[str], *, sta
         if ticket in (row.edited or []) and not replace_edited:
             raise NeedsConfirm(f"{ticket} was edited by a person; send replace_edited to "
                                "replace it")
-        row.edited = [t for t in row.edited or [] if t != ticket]
-    elif replace_edited:
-        row.edited = []
-    row.state, row.error, row.stop_requested = "running", "", False
-    row.started_by, row.started_at, row.finished_at = started_by, _now(), None
-    row.tickets_done = _count_done(db, row)
-    if ticket is None:
-        row.cards_done = len(row.edited or [])
-    db.flush()
+    tickets_done = _count_done(db, row)
+    cards_done = len(row.edited or []) if ticket is None else row.cards_done
+    if created:
+        row.state, row.error, row.stop_requested = "running", "", False
+        row.started_by, row.started_at, row.finished_at = started_by, now, None
+        row.heartbeat_at, row.tickets_done = now, tickets_done
+        if ticket is None:
+            row.cards_done = cards_done
+        db.commit()
+        db.refresh(row)
+    else:
+        claimed = db.execute(
+            update(ReleaseStoryDraft)
+            .where(ReleaseStoryDraft.id == row.id, _stale_clause(now))
+            .values(state="running", error="", stop_requested=False, started_by=started_by,
+                    started_at=now, finished_at=None, heartbeat_at=now, tickets_done=tickets_done,
+                    cards_done=cards_done if ticket is None else row.cards_done,
+                    commits=sent or row.commits),
+            execution_options={"synchronize_session": False},
+        )
+        if claimed.rowcount == 0:
+            db.rollback()
+            row = get_draft(db, project_id, version)
+            return row, False
+        db.commit()
+        db.refresh(row)
     draft_id = row.id
-    db.commit()
-    _spawn(lambda: run(draft_id, ticket=ticket, ask=ask))
+    _spawn(lambda: run(draft_id, ticket=ticket, ask=ask, replace_edited=replace_edited))
     return row, True
 
 
@@ -180,10 +248,24 @@ def _stop_requested(draft_id: str) -> bool:
         db.close()
 
 
-def run(draft_id: str, *, ticket: str | None = None, ask=None, clock=time.monotonic) -> None:
+def _beat(draft_id: str, stop: threading.Event) -> None:
+    while not stop.wait(BEAT_SECONDS):
+        try:
+            _save(draft_id, heartbeat_at=_now())
+        except Exception:  # noqa: BLE001 - a missed beat is retried on the next interval
+            logger.warning("release story draft %s heartbeat failed", draft_id, exc_info=True)
+
+
+def run(draft_id: str, *, ticket: str | None = None, ask=None, clock=time.monotonic,
+        replace_edited: bool = False) -> None:
     """Draft and save. Never raises: a failure ends the draft as `failed`, keeping its cards."""
     finished: dict[str, dict] = {}
     base: list[dict] = []
+    tickets: list[str] = []
+    stop_beat = threading.Event()
+    beat = threading.Thread(target=_beat, args=(draft_id, stop_beat), daemon=True,
+                            name="release-story-beat")
+    beat.start()
     try:
         db = _session()
         try:
@@ -195,49 +277,106 @@ def run(draft_id: str, *, ticket: str | None = None, ask=None, clock=time.monoto
             release = _release_of(row)
             facts = story_svc.ticket_facts(db, release)
             entries = [rsd.ticket_entry(i) for i in rsd.release_items(db, release, facts)]
+            texts = rsd.release_source_texts(db, release, facts)
             if ask is None:
                 from app.services import platform as platform_svc
 
                 ask = make_ask(platform_svc.resolve_chat(db, project_id).chat, project_id)
+            row.heartbeat_at = _now()
+            db.commit()
         finally:
             db.close()
+        tickets = [e["ticket"] for e in entries]
+        live = set(tickets)
         old = {c["ticket"]: c for c in base}
         if ticket is not None:
-            entries = [e for e in entries if e["ticket"] == ticket]
-            if not entries:
+            if ticket not in live:
                 raise DraftInvalid(f"{ticket} is not a ticket in this release")
-            kept: dict = {}
+            kept = {t: old[t] for t in old if t != ticket and t in live}
+        elif replace_edited:
+            kept = {}
         else:
-            kept = {t: old[t] for t in edited if t in old}
+            kept = {t: old[t] for t in edited if t in old and t in live}
         total = len(entries)
 
         def progress(done, _total):
-            _save(draft_id, cards_done=done if ticket is None else 1)
+            _save(draft_id, cards_done=done if ticket is None else 1, heartbeat_at=_now())
 
         def batch(cards):
             finished.update(cards)
-            _save(draft_id, cards=_merge(base, finished, ticket, entries))
+            merged = _cap_large(_merge(base, finished, tickets), edited)
+            _save(draft_id, cards=merged, heartbeat_at=_now())
 
         out = rsd.draft_cards(entries, facts, ask, clock=clock, kept=kept,
                               should_stop=lambda: _stop_requested(draft_id),
-                              on_progress=progress, on_batch=batch)
-        cards = _merge(base, {c["ticket"]: c for c in out["cards"]}, ticket, entries)
+                              on_progress=progress, on_batch=batch, source_texts=texts)
+        new = {c["ticket"]: c for c in out["cards"]}
+        if ticket is not None and out["state"] != "ready":
+            cards = _cap_large(_merge(base, {}, tickets), edited)
+            _save(draft_id, cards=cards, cards_done=len(cards), state="failed",
+                  error="the redraft failed", finished_at=_now(), heartbeat_at=_now())
+            return
+        cards = _cap_large(_merge(base, new, tickets),
+                           [t for t in edited if t != ticket] if ticket else
+                           ([] if replace_edited else edited))
+        saved_edited = list(edited)
+        if ticket is not None:
+            saved_edited = [t for t in saved_edited if t != ticket]
+        elif replace_edited:
+            saved_edited = []
+        saved_edited = [t for t in saved_edited if t in live]
         _save(draft_id, cards=cards, cards_done=len(cards) if ticket is None else total,
-              state=out["state"], finished_at=_now())
+              state=out["state"], edited=saved_edited, error="", finished_at=_now(),
+              heartbeat_at=_now())
     except Exception as exc:  # noqa: BLE001 - the draft ends failed and keeps what it has
         logger.warning("release story draft %s failed", draft_id, exc_info=True)
-        _save(draft_id, cards=_merge(base, finished, ticket, []), state="failed",
-              error=(str(exc) or type(exc).__name__)[:300], finished_at=_now())
+        if ticket is not None:
+            kept_cards = _merge(base, {}, tickets) if tickets else list(base)
+        else:
+            kept_cards = _merge(base, finished, tickets) if tickets else list(base)
+        _save(draft_id, cards=kept_cards, state="failed",
+              error=(str(exc) or type(exc).__name__)[:300], finished_at=_now(),
+              heartbeat_at=_now())
+    finally:
+        stop_beat.set()
 
 
-def _merge(base: list[dict], new: dict[str, dict], ticket: str | None, entries: list[dict]
-           ) -> list[dict]:
-    """The saved cards: earlier ones with the new ones over them, in release order."""
-    by = {c["ticket"]: c for c in base}
-    by.update(new)
-    order = {e["ticket"]: i for i, e in enumerate(entries)}
-    return sorted(by.values(), key=lambda c: (order.get(c["ticket"], c.get("order", 0)),
-                                              c["ticket"]))
+def _merge(base: list[dict], new: dict[str, dict], tickets: list[str]) -> list[dict]:
+    """The saved cards: earlier ones with the new ones over them, in release order.
+
+    A ticket that is no longer in the release is dropped. A redrafted card keeps the
+    `order` of its place in the release."""
+    by = {c["ticket"]: dict(c) for c in base}
+    for t, c in new.items():
+        card = dict(c)
+        if t in by and "order" in by[t] and tickets and t in tickets:
+            card["order"] = tickets.index(t)
+        by[t] = card
+    if tickets:
+        wanted = set(tickets)
+        by = {t: c for t, c in by.items() if t in wanted}
+        order = {t: i for i, t in enumerate(tickets)}
+        cards = sorted(by.values(), key=lambda c: (order.get(c["ticket"], c.get("order", 0)),
+                                                   c["ticket"]))
+        for c in cards:
+            if c["ticket"] in order:
+                c["order"] = order[c["ticket"]]
+        return cards
+    return list(by.values())
+
+
+def _cap_large(cards: list[dict], edited: list[str]) -> list[dict]:
+    """At most six large cards. A card a person edited keeps its size."""
+    kept = set(edited or [])
+    over = sum(1 for c in cards if c.get("large")) - story_svc.MAX_LARGE
+    out = [dict(c) for c in cards]
+    for c in reversed(out):
+        if over <= 0:
+            break
+        if c.get("large") and c["ticket"] not in kept:
+            c["large"] = False
+            over -= 1
+    return out
 
 
 def stop(db: Session, project_id: str, version: str) -> ReleaseStoryDraft:
@@ -269,10 +408,17 @@ def edit_card(db: Session, project_id: str, version: str, card: dict) -> Release
 
 
 def mark_interrupted(db: Session) -> int:
-    """A draft still `running` when the server starts has no thread: mark it failed."""
+    """A `running` draft whose heartbeat has gone quiet has no worker: mark it failed.
+
+    A draft whose heartbeat is still fresh is running in this or another worker and is left
+    alone, so a worker start does not fail a draft the others are still writing."""
+    now = _now()
+    cutoff = now - timedelta(seconds=STALE_SECONDS)
     rows = db.scalars(select(ReleaseStoryDraft).where(
-        ReleaseStoryDraft.state == "running")).all()
+        ReleaseStoryDraft.state == "running",
+        or_(ReleaseStoryDraft.heartbeat_at.is_(None),
+            ReleaseStoryDraft.heartbeat_at < cutoff))).all()
     for r in rows:
-        r.state, r.error, r.finished_at = "failed", "the server restarted during the draft", _now()
+        r.state, r.error, r.finished_at = "failed", "the server restarted during the draft", now
     db.commit()
     return len(rows)

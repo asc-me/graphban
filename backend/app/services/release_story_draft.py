@@ -230,7 +230,6 @@ def _ask_bounded(ask, prompt: str, seconds: float):
 def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | None = None,
                 should_stop=lambda: False, on_progress=lambda done, total: None,
                 on_batch=lambda cards: None, source_texts: dict | None = None) -> dict:
-
     """Draft cards for `entries` (ticket_entry dicts, in release order) 10 tickets at a time.
 
     `ask(prompt, timeout=seconds)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that

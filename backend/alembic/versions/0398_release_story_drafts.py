@@ -1,18 +1,19 @@
 """The saved draft of a release story (GRPH-3779, P177).
 
 Adds `release_story_drafts`: one row per (project, version) with its state, how many tickets are
-done, the drafted cards and the tickets a person edited. Reversible.
+done, the drafted cards and the tickets a person edited. `heartbeat_at` is written while a
+worker drafts, so a worker start can tell a live draft from one whose process died. Reversible.
 
-Revision ID: 0397
-Revises: 0396
+Revision ID: 0398
+Revises: 0397
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0397"
-down_revision: Union[str, None] = "0396"
+revision: str = "0398"
+down_revision: Union[str, None] = "0397"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -34,6 +35,7 @@ def upgrade() -> None:
         sa.Column("error", sa.String(), nullable=False, server_default=""),
         sa.Column("started_by", sa.String(), nullable=False, server_default=""),
         sa.Column("started_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("heartbeat_at", sa.DateTime(timezone=True), nullable=True),
         sa.Column("finished_at", sa.DateTime(timezone=True), nullable=True),
         sa.UniqueConstraint("project_id", "version", name="uq_release_story_draft"),
     )

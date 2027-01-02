@@ -6541,7 +6541,8 @@ class ReleaseStoryDraft(Base):
     `state` is `running`, `ready`, `partial` (some cards plain), `stopped`, `timed_out` or
     `failed`. `cards` are the drafted cards in release order; `edited` are the tickets a person
     changed, which a redraft keeps. `commits` are the commit ids the release will hold, so a
-    draft can be made before the release is recorded."""
+    draft can be made before the release is recorded. `heartbeat_at` is written by the worker
+    while it drafts: a `running` row whose heartbeat stopped is a draft whose process died."""
 
     __tablename__ = "release_story_drafts"
     __table_args__ = (UniqueConstraint("project_id", "version", name="uq_release_story_draft"),)
@@ -6566,6 +6567,7 @@ class ReleaseStoryDraft(Base):
     started_by: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
                                                  nullable=False)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 

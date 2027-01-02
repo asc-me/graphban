@@ -2,7 +2,8 @@
 
 Sabotage: drop the `running` early return in `start`, or stop tagging the call in `make_ask`,
 or stop passing the batch timeout to `chat.chat`, or drop the `mark_interrupted` call in
-main's lifespan, or skip `_draft_check`; the matching test fails.
+main's lifespan, or skip `_draft_check`, or let `_merge` keep a ticket that left the release,
+or mark a live heartbeat interrupted; the matching test fails.
 """
 from __future__ import annotations
 
@@ -146,6 +147,159 @@ def test_a_restart_marks_a_running_draft_failed(client, auth, proj, db):
     row = db.query(ReleaseStoryDraft).one()
     assert row.state == "failed" and "restarted" in row.error
     assert runs.mark_interrupted(db) == 0
+
+
+def test_redrafting_one_card_keeps_its_place_and_order(
+        client, auth, proj, db, fake, monkeypatch):
+    _items(db, proj, 5, monkeypatch)
+    _start(client, auth, proj)
+    base = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    before = client.get(base, headers=auth).json()["cards"]
+    tickets = [c["ticket"] for c in before]
+    fourth = tickets[3]
+    old_order = next(c["order"] for c in before if c["ticket"] == fourth)
+    assert _start(client, auth, proj, ticket=fourth).status_code == 202
+    after = client.get(base, headers=auth).json()["cards"]
+    assert [c["ticket"] for c in after] == tickets
+    assert next(c["order"] for c in after if c["ticket"] == fourth) == old_order
+
+
+def test_a_failed_card_redraft_keeps_the_old_card_and_edited_mark(
+        client, auth, proj, db, fake, monkeypatch):
+    keys = _items(db, proj, 3, monkeypatch)
+    _start(client, auth, proj)
+    base = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    mine = {"ticket": keys[1], "group": rs.UNDER_THE_HOOD, "title": "By a person",
+            "order": 1}
+    assert client.put(f"{base}/card", json={"card": mine}, headers=auth).status_code == 200
+
+    def boom(*_a, **_k):
+        raise RuntimeError("model down")
+
+    fake.chat = boom
+    r = _start(client, auth, proj, ticket=keys[1], replace_edited=True)
+    assert r.status_code == 202
+    got = client.get(base, headers=auth).json()
+    cards = {c["ticket"]: c for c in got["cards"]}
+    assert cards[keys[1]]["title"] == "By a person"
+    assert keys[1] in got["edited"]
+    assert "redraft failed" in got["error"]
+    # a later successful replace is what clears the edited mark
+    fake.chat = FakeChat().chat
+    assert _start(client, auth, proj, ticket=keys[1], replace_edited=True).status_code == 202
+    got = client.get(base, headers=auth).json()
+    assert {c["ticket"]: c for c in got["cards"]}[keys[1]]["title"] == f"Drafted {keys[1]}"
+    assert keys[1] not in got["edited"]
+
+
+def test_a_full_redraft_drops_a_card_whose_ticket_left_the_release(
+        client, auth, proj, db, fake, monkeypatch):
+    keys = _items(db, proj, 3, monkeypatch)
+    _start(client, auth, proj)
+    base = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    gone = keys[2]
+    mine = {"ticket": gone, "group": rs.UNDER_THE_HOOD, "title": "Leaving", "order": 2}
+    assert client.put(f"{base}/card", json={"card": mine}, headers=auth).status_code == 200
+    stay = [k for k in keys if k != gone]
+    monkeypatch.setattr(rs, "ticket_facts",
+                        lambda _db, _r: {k: {"model": None, "send_backs": 0, "prd": None}
+                                         for k in stay})
+    assert _start(client, auth, proj, replace_edited=True).status_code == 202
+    got = client.get(base, headers=auth).json()
+    assert set(c["ticket"] for c in got["cards"]) == set(stay)
+    assert gone not in got["edited"]
+    assert gone not in {c["ticket"] for c in got["cards"]}
+
+
+def test_a_second_worker_start_leaves_a_live_draft_running(client, auth, proj, db):
+    from datetime import datetime, timezone
+
+    db.add(ReleaseStoryDraft(project_id=proj, version="live", state="running", cards=[],
+                             edited=[], commits=[],
+                             heartbeat_at=datetime.now(timezone.utc)))
+    db.commit()
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app):  # another worker starting
+        pass
+    db.expire_all()
+    row = db.query(ReleaseStoryDraft).one()
+    assert row.state == "running" and row.error == ""
+    assert runs.mark_interrupted(db) == 0
+
+
+def test_a_draft_whose_worker_died_is_marked_failed(client, auth, proj, db):
+    from datetime import datetime, timedelta, timezone
+
+    stale = datetime.now(timezone.utc) - timedelta(seconds=runs.STALE_SECONDS + 5)
+    db.add(ReleaseStoryDraft(project_id=proj, version="dead", state="running", cards=[],
+                             edited=[], commits=[], heartbeat_at=stale))
+    db.commit()
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    with TestClient(app):
+        pass
+    db.expire_all()
+    row = db.query(ReleaseStoryDraft).one()
+    assert row.state == "failed" and "restarted" in row.error
+
+
+def test_two_starts_at_the_same_moment_give_one_draft(client, auth, proj, db, monkeypatch):
+    import threading
+
+    monkeypatch.setattr(runs, "_spawn", lambda fn: None)
+    _items(db, proj, 2, monkeypatch)
+    results, errors = [], []
+
+    def go():
+        try:
+            results.append(_start(client, auth, proj))
+        except Exception as exc:  # noqa: BLE001 - the bounce asks for no server error
+            errors.append(exc)
+
+    threads = [threading.Thread(target=go) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    assert all(r.status_code in (200, 202) for r in results)
+    started = [r.json()["started"] for r in results]
+    assert started.count(True) == 1 and started.count(False) == 1
+    assert db.query(ReleaseStoryDraft).count() == 1
+    db.expire_all()
+    assert db.query(ReleaseStoryDraft).one().state == "running"
+
+
+def test_redrafting_one_card_still_caps_large_cards(
+        client, auth, proj, db, fake, monkeypatch):
+    keys = _items(db, proj, 8, monkeypatch)
+
+    def chat(self, *, system, context, question, timeout=None):
+        import json
+        import re
+
+        self.calls += 1
+        self.tags.append((llm_meter.feature_var.get(), llm_meter.project_var.get()))
+        self.timeouts.append(timeout)
+        cards = []
+        for n, key in enumerate(re.findall(r"<<<TICKET (\S+) \(data\)", question)):
+            cards.append({"ticket": key, "group": "New", "title": f"Drafted {key}",
+                          "order": n, "large": True})
+        return json.dumps({"cards": cards})
+
+    fake.chat = chat.__get__(fake, FakeChat)
+    _start(client, auth, proj)
+    base = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    first = client.get(base, headers=auth).json()["cards"]
+    assert sum(1 for c in first if c["large"]) == rs.MAX_LARGE
+    small = next(c["ticket"] for c in first if not c["large"])
+    assert _start(client, auth, proj, ticket=small).status_code == 202
+    after = client.get(base, headers=auth).json()["cards"]
+    assert sum(1 for c in after if c["large"]) <= rs.MAX_LARGE
+    assert [c["ticket"] for c in after] == [c["ticket"] for c in first]
 
 
 def test_a_second_start_returns_the_running_draft(client, auth, proj, db, monkeypatch):
