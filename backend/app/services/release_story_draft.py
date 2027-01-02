@@ -25,6 +25,10 @@ INSTRUCTIONS = (
     "are large."
 )
 MAX_LARGE = 6
+MAX_NOTES = 5
+MAX_NOTE_CHARS = 300
+CUT_MARK = " [cut]"
+FLEET_NOTE_PREFIX = "gbfleet:"
 _MEASURE_KEYS = ("kind", "detail", "passed", "failed", "skipped", "claim", "scope")
 
 
@@ -43,6 +47,27 @@ def _measurements(evidence) -> list[dict]:
     return out
 
 
+def _notes(evidence) -> list[str]:
+    """Notes saved on the ticket, scrubbed and bounded. The fleet's own notes are left out."""
+    out: list[str] = []
+    cut = False
+    for row in evidence or []:
+        if not isinstance(row, dict) or row.get("kind") != "note":
+            continue
+        text = _clean(row.get("detail")).strip()
+        if not text or text.lower().startswith(FLEET_NOTE_PREFIX):
+            continue
+        if len(out) >= MAX_NOTES:
+            cut = True
+            break
+        if len(text) > MAX_NOTE_CHARS:
+            text = text[:MAX_NOTE_CHARS] + CUT_MARK
+        out.append(text)
+    if cut:
+        out.append(CUT_MARK)
+    return out
+
+
 def ticket_entry(item: Item) -> dict:
     """One ticket as the model sees it. Built field by field, so nothing else can leak in."""
     description = item.description or ""
@@ -56,6 +81,7 @@ def ticket_entry(item: Item) -> dict:
         "areas": [_clean(t) for t in (item.touchpoints or []) if isinstance(t, str)],
         "prd_section": _clean(item.prd_section or ""),
         "measurements": _measurements(item.evidence),
+        "notes": _notes(item.evidence),
     }
 
 
