@@ -9,37 +9,24 @@ import time
 
 import httpx
 
-from app import errors
-
-from app.config import settings
-from app.providers.base import _tagged, require_answer
+from app.providers.base import StreamDeadline, deadline_lines, require_answer
 from app.providers.toolcall import ToolCall, ToolResult, ToolSpec, ToolTurn
 
 
-def _budget(seconds: float | None = None) -> float:
-    return float(settings.llm_timeout_seconds if seconds is None else seconds)
+def _now() -> float:
+    return time.monotonic()
 
 
-def _timeout(seconds: float | None = None) -> httpx.Timeout:
-    return httpx.Timeout(_budget(seconds), connect=5.0)
-
-
-def _check_deadline(deadline: float, *, endpoint: str, model: str,
-                    seconds: float | None = None) -> None:
-    """Enforce the call's WALL-CLOCK budget across a whole streamed call.
+def _deadline(seconds: float | None = None) -> StreamDeadline:
+    """The call's WALL-CLOCK budget across a whole streamed call.
 
     httpx's timeout is per-read, so a stream that keeps sending tokens resets it on every
-    chunk and one call ran 365s while the span said ok. A partial answer is never returned
-    as ok: this raises the same retryable error a read timeout becomes, so the span records
-    ok=false and the failover/retry path runs."""
-    budget = _budget(seconds)
-    if time.monotonic() > deadline:
-        raise _tagged(errors.Unavailable(
-            f"{endpoint or 'openai-compat'} exceeded the {budget}s total "
-            f"deadline for model {model!r}",
-            hint="the model is generating too slowly (reasoning on?); this one IS worth "
-                 "retrying, or raise LLM_TIMEOUT_SECONDS",
-        ), status=None, retryable=True)
+    chunk and one call ran 365s while the span said ok; one that sent a token and then went
+    quiet ran to twice the limit (GRPH-3791). A partial answer is never returned as ok:
+    `deadline_lines` raises the same retryable error a read timeout becomes, so the span
+    records ok=false and the failover/retry path runs. A caller that names `timeout` uses
+    that limit in place of `llm_timeout_seconds` (GRPH-3779)."""
+    return StreamDeadline(seconds, clock=_now)
 
 
 def _messages(system: str, context: str, question: str) -> list[dict]:
@@ -93,7 +80,7 @@ class OpenAICompatChat:
     def stream(self, *, system: str, context: str, question: str,
                temperature: float | None = None, timeout: float | None = None):
         self.last_stream_complete = False
-        deadline = time.monotonic() + _budget(timeout)
+        deadline = _deadline(timeout)
         # include_usage was already the tool-session convention (AL-179); the plain
         # stream is where most spend happens, and the tail chunk costs nothing extra.
         # A compat endpoint that rejects the field would surface here as a provider
@@ -106,12 +93,11 @@ class OpenAICompatChat:
                   "stream": True, "stream_options": {"include_usage": True},
                   **({"temperature": temperature} if temperature is not None else {}),
                   **self.extra_body},
-            timeout=_timeout(timeout),
+            timeout=deadline, auth=deadline.on_connection(),
         ) as r:
             r.raise_for_status()
-            for line in r.iter_lines():
-                _check_deadline(deadline, endpoint=self.base_url, model=self.model,
-                                seconds=timeout)
+            for line in deadline_lines(r, deadline, where=self.base_url or "openai-compat",
+                                       model=self.model):
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[len("data:"):].strip()
@@ -149,8 +135,9 @@ class OpenAICompatChat:
         body: dict = {"model": self.model, "messages": messages, **self.extra_body}
         if tools:
             body["tools"] = self._tool_defs(tools)
+        deadline = _deadline()
         r = httpx.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                       json=body, timeout=_timeout())
+                       json=body, timeout=deadline, auth=deadline.on_connection())
         r.raise_for_status()
         return r.json()
 
@@ -199,14 +186,15 @@ class OpenAICompatToolSession:
         text_parts: list[str] = []
         frags: dict[int, dict] = {}  # index -> {id, name, args}
         usage, finish = None, None
-        deadline = time.monotonic() + settings.llm_timeout_seconds
+        deadline = _deadline()
         with httpx.stream("POST", f"{self._chat.base_url}/chat/completions",
                           headers=self._chat._headers(),
                           json=self._chat._stream_body(self.messages, tools),
-                          timeout=_timeout()) as r:
+                          timeout=deadline, auth=deadline.on_connection()) as r:
             r.raise_for_status()
-            for line in r.iter_lines():
-                _check_deadline(deadline, endpoint=self._chat.base_url, model=self._chat.model)
+            for line in deadline_lines(r, deadline,
+                                       where=self._chat.base_url or "openai-compat",
+                                       model=self._chat.model):
                 if not line or not line.startswith("data:"):
                     continue
                 data = line[len("data:"):].strip()

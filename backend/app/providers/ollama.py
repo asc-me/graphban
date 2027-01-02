@@ -11,7 +11,8 @@ import time
 import httpx
 
 from app.config import settings
-from app.providers.base import clamp_embed_input, provider_errors, require_answer
+from app.providers.base import (StreamDeadline, clamp_embed_input, deadline_lines,
+                                provider_errors, require_answer)
 
 logger = logging.getLogger("graphban.providers.ollama")
 
@@ -19,6 +20,10 @@ logger = logging.getLogger("graphban.providers.ollama")
 def _timeout(seconds: float | None = None) -> httpx.Timeout:
     budget = settings.llm_timeout_seconds if seconds is None else seconds
     return httpx.Timeout(budget, connect=5.0)
+
+
+def _now() -> float:
+    return time.monotonic()
 
 
 def _headers(auth_key: str) -> dict:
@@ -173,6 +178,11 @@ class OllamaChat:
         # The connection and status check happen on the first `next()`, so wrapping the
         # generator body is what turns a misconfigured endpoint into an actionable error
         # instead of the dispatcher's generic "internal … safe to retry once".
+        #
+        # `llm_timeout_seconds` bounds the WHOLE call here, as it does for the
+        # OpenAI-compatible adapter (GRPH-3791). It used to bound each read, so a stream that
+        # kept sending had no limit at all, and the proxy in front answered 504 first.
+        deadline = StreamDeadline(timeout, clock=_now)
         with provider_errors("ollama", model=self.model, endpoint=self.base_url), httpx.stream(
             "POST",
             f"{self.base_url}/api/chat",
@@ -190,10 +200,11 @@ class OllamaChat:
                   # predate the field ignore it.
                   "think": False,
                   **({"options": {"temperature": temperature}} if temperature is not None else {})},
-            timeout=_timeout(timeout),
+            timeout=deadline, auth=deadline.on_connection(),
         ) as r:
             r.raise_for_status()
-            for line in r.iter_lines():
+            for line in deadline_lines(r, deadline, where=f"ollama ({self.base_url})",
+                                       model=self.model):
                 if not line:
                     continue
                 obj = json.loads(line)
