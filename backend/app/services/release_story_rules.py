@@ -104,7 +104,11 @@ def _comparison_ok(n: float, over: bool, pool: set[float]) -> bool:
 
 
 def is_plain(card: dict) -> bool:
-    """A plain card: ticket title, under the hood, no claims, no picture, no sources."""
+    """A plain card: ticket title, under the hood, no claims, no picture, no sources.
+
+    Sitting in the hood is not enough: leftover claims still show in the sheet, so they
+    are judged. Moving a card there (`edit_card`) strips those claims and restores the
+    ticket title, which is what makes the card plain."""
     return (card.get("group") == story_svc.UNDER_THE_HOOD
             and not (card.get("what_changed") or "").strip()
             and not (card.get("how_it_helps") or "").strip()
@@ -112,12 +116,44 @@ def is_plain(card: dict) -> bool:
             and not card.get("picture"))
 
 
+def _ticket_title(card: dict, texts: dict) -> str:
+    """The ticket's own title: the first line of its source text, or the ticket key."""
+    body = ((texts.get(card.get("ticket")) or {}).get("ticket") or "").strip()
+    if body:
+        return body.split("\n", 1)[0].strip() or (card.get("ticket") or "")
+    return card.get("ticket") or ""
+
+
+def make_plain(card: dict, texts: dict) -> dict:
+    """Drop claims, picture and sources, and restore the ticket title. Under the hood
+    is a list of ticket titles; leftover text would still open in the sheet."""
+    card["group"] = story_svc.UNDER_THE_HOOD
+    card["title"] = _ticket_title(card, texts)
+    card["what_changed"] = ""
+    card["how_it_helps"] = ""
+    card["picture"] = None
+    card["sources"] = []
+    card["large"] = False
+    return card
+
+
+def _title_problems(card: dict, texts: dict, records: set[float] | frozenset) -> list[str]:
+    """Numbers in the title that the ticket (and records) do not hold. The page shows
+    the title even under the hood, so a plain card is still judged on it."""
+    t = card["ticket"]
+    own = numbers((texts.get(t) or {}).get("ticket") or "")
+    title = card.get("title") or ""
+    return [f"{t}: the number {n:g} is in no source"
+            for n in sorted(numbers(title) - own - set(records))]
+
+
 def check_card(card: dict, texts: dict, records: set[float] | frozenset = frozenset()) -> list[str]:
     """The reasons `card` fails; an empty list means it passes.
 
-    A plain card never fails a rule. A card's own ticket is always a source for its title."""
+    A plain card never fails a claim rule. Its title is still checked: the page shows it.
+    A card's own ticket is always a source for its title."""
     if is_plain(card):
-        return []
+        return _title_problems(card, texts, records)
     t = card["ticket"]
     problems: list[str] = []
     claims = {"what_changed": card.get("what_changed") or "",
@@ -261,9 +297,25 @@ def set_security(card: dict, flag: bool, *, by: str, role: str | None, is_ai: bo
     return card
 
 
+def _read_digest(card: dict) -> str:
+    """What a person read when confirming: the title, the text and the picture."""
+    import hashlib
+    import json
+
+    seen = [card.get("title") or "", card.get("what_changed") or "", card.get("how_it_helps") or "",
+            card.get("picture")]
+    return hashlib.sha256(json.dumps(seen, sort_keys=True).encode()).hexdigest()[:16]
+
+
 def confirm_security(card: dict) -> dict:
-    card["security_confirmed"] = True
+    """Confirming covers the text as read: a change to the title, text or picture needs a new
+    confirmation (the digest no longer matches)."""
+    card["security_confirmed"] = _read_digest(card)
     return card
+
+
+def is_confirmed(card: dict) -> bool:
+    return bool(card.get("security_confirmed")) and card["security_confirmed"] == _read_digest(card)
 
 
 def unflagged_mentions(cards: list[dict], texts: dict) -> list[str]:
@@ -278,11 +330,45 @@ def unflagged_mentions(cards: list[dict], texts: dict) -> list[str]:
 def approval_blockers(cards: list[dict], texts: dict) -> list[str]:
     """Why a page with these cards cannot be approved yet, for security cards only."""
     out = [f"{c['ticket']}: confirm this security card. {SECURITY_REMINDER}"
-           for c in cards if is_security(c, texts) and not c.get("security_confirmed")]
+           for c in cards if is_security(c, texts) and not is_confirmed(c)]
     by_key = {c["ticket"]: c for c in cards}
     out += [f"{t}: its ticket mentions access, keys or permissions; confirm the card is fine"
-            for t in unflagged_mentions(cards, texts) if not by_key[t].get("security_confirmed")]
+            for t in unflagged_mentions(cards, texts) if not is_confirmed(by_key[t])]
     return out
+
+
+def edit_card(card: dict, changes: dict, texts: dict,
+              records: set[float] | frozenset = frozenset()) -> dict:
+    """Apply a person's edit (title, text, picture, sources, group) and run the checks again, so
+    an old reason never decides. A changed title, text or picture voids the confirmation."""
+    for k in ("title", "what_changed", "how_it_helps", "picture", "sources", "group", "large",
+              "try_it"):
+        if k in changes:
+            card[k] = changes[k]
+    if card.get("group") == story_svc.UNDER_THE_HOOD:
+        make_plain(card, texts)
+    if card.get("security_confirmed") and card["security_confirmed"] != _read_digest(card):
+        card.pop("security_confirmed", None)
+    reasons = check_card(card, texts, records)
+    if reasons:
+        card["reasons"] = reasons
+    else:
+        card.pop("reasons", None)
+    return card
+
+
+def approval_check(cards: list[dict], texts: dict, records: set[float] | frozenset = frozenset()
+                   ) -> list[str]:
+    """Everything that stops a page being approved. The checks run again on the cards as they
+    are now; reasons stored earlier are ignored. Page and API call this alike."""
+    return check_story(cards, texts, records) + approval_blockers(cards, texts)
+
+
+def require_approvable(cards: list[dict], texts: dict,
+                       records: set[float] | frozenset = frozenset()) -> None:
+    blockers = approval_check(cards, texts, records)
+    if blockers:
+        raise story_svc.StoryInvalid("; ".join(blockers))
 
 
 def check_story(cards: list[dict], texts: dict, records: set[float] | frozenset = frozenset()
