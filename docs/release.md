@@ -600,8 +600,9 @@ an unknown template.
 A card's `try_it` is a page of the app (`page:rules`, or the bare path) or `command: <text>`. The
 pages a story may name are `backend/app/services/app_pages.py`, with an equal copy in `web/src/features/settings/appPages.json` (with the roles a page needs and whether it
 exists only hosted or only self-hosted); making a story refuses a page not on that list
-(`release_story._try_it`, checked there, never skipped). Reading keeps the card and drops an
-unknown place. On the page the button shows only when the running version is the story's release or
+(`release_story._try_it`, checked there, never skipped). A model card keeps an unknown place
+so `draft_cards` can mark it; the batch is not retried for that. Reading keeps the card and
+drops an unknown place. On the page the button shows only when the running version is the story's release or
 later; before that the card says "Available after installing". It opens the page in the project the
 reader is in; a reader without the role, or a page switched off on this server, sees the reason in
 its place; a command is shown to copy. A picture's values may carry `measured_by` and
@@ -627,6 +628,7 @@ GRPH-3760. Reading an approved page checks the file's shape only.
 - A measurement says who measured it and on what: "measured by ... on ..." in the text, or
   `measured_by` and `measured_on` in the picture's values.
 - A before/after picture needs a `before` and an `after` value that carry numbers from a source.
+- "Try it out" points to a page in this release's list of pages, or is a command.
 - Whether a sentence is a fair reading of its source is the approver's judgment, not a rule.
 
 ### The rules a draft must pass: security cards
@@ -655,8 +657,8 @@ problem description (six words in a row); such a card is marked.
   action is GRPH-3760: `approval_check` re-runs every rule on the cards as they are (stored reasons
   never decide) and adds these blockers; `require_approvable` raises on any. A marked card is
   cleared by editing it (`edit_card`), removing the claim, or moving it under the hood.
-  Moving it there makes it plain: `edit_card` drops the claims, picture and sources and
-  restores the ticket title. A card that still carries claims under the hood is not plain,
+  Moving it there makes it plain: `edit_card` drops the claims, picture, sources and
+  try-it place and restores the ticket title. A card that still carries claims under the hood is not plain,
   and the source and number rules still run on it. Confirmation stores a digest of the
   title, text and picture; changing any, or drafting the card again, means it must be
   confirmed again. Wiring `require_approvable` into the approve action is GRPH-3762.
