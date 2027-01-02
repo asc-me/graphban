@@ -376,6 +376,9 @@ def _from_credential(cred: Credential, source: str, model_override: str = "",
                 project_id=project_id,
             ) if second is not None else None,
             fallback_id=second.id if second is not None else "",
+            primary_provider=cred.kind,
+            default_provider=middle.kind if middle is not None else "",
+            fallback_provider=second.kind if second is not None else "",
         )
 
     return Resolved(
@@ -1197,8 +1200,9 @@ def extractor_for(db: Session, project_id: str) -> Extractor:
     The resolved extractor is wrapped in the same credential chain chat gets (GRPH-3326):
     a retryable failure of the chosen model is answered by the scope default, then by the
     marked fallback. A deployment with neither gets the bare extractor it had before, and a
-    terminal failure surfaces unchanged. Only the rung that answers is ever called, so two
-    large local models are not loaded for one extraction unless the first one failed.
+    terminal failure on the first rung surfaces unchanged. Only the rung that answers is ever
+    called, so two large local models are not loaded for one extraction unless the first one
+    failed.
     """
     resolved = resolve_chat(db, project_id)
     scope = scope_for(db, project_id)
@@ -1227,6 +1231,9 @@ def extractor_for(db: Session, project_id: str) -> Extractor:
                 project_id=project_id,
             ) if second is not None else None,
             fallback_id=second.id if second is not None else "",
+            primary_provider=cred.kind,
+            default_provider=middle.kind if middle is not None else "",
+            fallback_provider=second.kind if second is not None else "",
         )
     return extractor
 

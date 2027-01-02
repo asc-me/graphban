@@ -2191,6 +2191,23 @@ def _cited_turn_seq(answer_turns: list[GrillTurn], cited: int | None) -> int | N
     return answer_turns[cited - 1].seq
 
 
+def _describe_grader_failure(grader: str, failure: BaseException) -> str:
+    """Name the provider and its own error for every rung that was tried.
+
+    A `BothFailed` already carries each failure in the order tried; using only the
+    chosen model's provider name here is what put the first provider's name on the
+    fallback's refusal. A single failure keeps the caller's provider name.
+    """
+    from app.services.failover import BothFailed
+
+    if isinstance(failure, BothFailed):
+        return "; ".join(
+            providers.describe_failure(name, exc)
+            for name, exc in failure.failures_in_order()
+        )
+    return providers.describe_failure(grader, failure)
+
+
 def classify_grill(db: Session, prd: Prd) -> dict:
     """Grade the grill so far and record the outcomes. Returns the completion payload.
 
@@ -2222,7 +2239,7 @@ def classify_grill(db: Session, prd: Prd) -> dict:
             # Name what the grader did when the call raised (GRPH-P106 Failure modes): a
             # stopped harness bridge reads as unreachable and a usage limit as a usage
             # limit — two different things to do, which one shared sentence hid.
-            what = (f"the grader could not be asked: {providers.describe_failure(grader, failure)}"
+            what = (f"the grader could not be asked: {_describe_grader_failure(grader, failure)}"
                     if failure is not None else
                     f"the {grader} grader could not be asked, or returned something unusable")
             reason = (
