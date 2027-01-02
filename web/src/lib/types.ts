@@ -5671,6 +5671,20 @@ export interface ItemPieces {
   counts: Record<ItemPiece["state"], number> | null;
 }
 
+/** What one attempt's child was told (GRPH-3731). `recorded: false` is "not recorded". */
+export interface AttemptInstruction {
+  delegation_id: string;
+  recorded: boolean;
+  hash: string | null;
+  text: string | null;
+  skills: Record<string, string | null>;
+}
+
+export interface ItemInstructions {
+  item: string;
+  attempts: AttemptInstruction[];
+}
+
 // ---- Flow page (GRPH-2984, P146) -----------------------------------------------------------
 
 export type FlowStageName =

@@ -241,6 +241,27 @@ def get_item(item_id: str, db: Session = Depends(get_db), user: User = Depends(g
     return item
 
 
+@router.get("/{item_id}/instructions")
+def get_item_instructions(item_id: str, db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """The instruction text each attempt's child was sent (GRPH-3731), for anyone who can read
+    the project. An attempt with no kept text says `recorded: false` — "not recorded"."""
+    from sqlalchemy import select
+
+    from app.models import Delegation
+    from app.services import agent_instructions as instr_svc
+
+    item = items_svc.get_item(db, item_id)
+    if item is None:
+        raise HTTPException(404, "item not found")
+    authz.require_readable(db, user.id, item.project_id, "item")
+    rows = db.scalars(select(Delegation).where(Delegation.item_id == item.id)
+                      .order_by(Delegation.created_at)).all()
+    return {"item": item.key,
+            "attempts": [{"delegation_id": r.id, **instr_svc.for_delegation(db, r)}
+                         for r in rows]}
+
+
 @router.get("/{item_id}/pieces")
 def get_item_pieces(item_id: str, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):

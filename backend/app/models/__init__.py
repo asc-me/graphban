@@ -3811,11 +3811,41 @@ class Delegation(Base):
     #: GRPH-2315: the tier scorer head (`tier_for(...)["head"]`) that routed this delegation,
     #: set with `tier_basis`; null otherwise. Copied onto `AttemptTelemetry.tier_head`.
     tier_head: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    #: GRPH-3731. The hash of the instruction text this delegation's child was sent, in
+    #: `agent_instructions`. NULL is "not recorded" (an older fleet, or nothing posted).
+    instructions_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    #: GRPH-3731. The brief `_text` built when this delegation was handed over. Kept so
+    #: the fleet's later post can join it without rebuilding a brief that has since moved.
+    #: NULL when nothing was stored (a caller that never handed a brief over).
+    instructions_brief: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     __table_args__ = (
         Index("ix_delegations_item_created", "item_id", "created_at"),
         Index("ix_delegations_delegator_created", "delegated_by", "created_at"),
     )
+
+
+class AgentInstruction(Base):
+    """The exact instruction text an agent was sent, once per distinct text (GRPH-3731).
+
+    Keyed by the SHA-256 of the text, so two delegations that sent the same words share one
+    row. The access key and the seat token are removed before storing
+    (`services/agent_instructions.py`). `last_used_at` moves with each delegation that uses
+    it; the text is deleted 180 days after it, the hash and `skills` staying, and
+    `text_deleted_at` says so. `skills` maps each Graphban skill the text names to the
+    version (a digest of its body) the pack carried then.
+    """
+
+    __tablename__ = "agent_instructions"
+
+    hash: Mapped[str] = mapped_column(String(64), primary_key=True)
+    text: Mapped[str | None] = mapped_column(Text, nullable=True)
+    skills: Mapped[dict] = mapped_column(JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    last_used_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                   index=True)
+    text_deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True),
+                                                             nullable=True)
 
 
 class BlockPiece(Base):

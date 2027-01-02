@@ -77,7 +77,8 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     assert not out.get("isError"), out
 
     # And, since GRPH-3117, what the seat is launched on, for the child's agent record.
-    assert [p[0] for p in posts] == ["/api/fleet/attempts", "/api/fleet/seat-launches"]
+    assert [p[0] for p in posts] == [
+        "/api/fleet/attempts", "/api/fleet/seat-launches", "/api/fleet/attempts"]
     assert posts[1][1] == {"enrolment_code": "WORKER-1", "vendor": "fake",
                            "model": "qwen-local", "tier": "cheap", "host": "test-host"}
     body = posts[0][1]
@@ -87,6 +88,12 @@ def test_spawn_posts_what_it_resolved_before_the_child_starts(recorded):
     # compares it against: vendor first, then the model only when one was named.
     assert body["winner"] == "fake:qwen-local"
     assert body["source"] == "flag"
+    # GRPH-3731: the instruction file is posted at launch, so a child whose exit is never
+    # reported still has its text kept.
+    kept = posts[2][1]
+    assert kept["enrolment_code"] == "WORKER-1"
+    assert kept.get("instructions")
+    assert "WORKER-1" in kept["instructions"]
 
 
 def test_an_explicit_adapter_is_posted_as_explicit(recorded):
@@ -839,3 +846,14 @@ def test_step_timings_add_no_server_call_to_a_cycle_on_a_prd_line_or_drain_run(
     assert after == before
     assert timed["setup_seconds"] == 4.5
     assert "setup_seconds" not in plain or plain["setup_seconds"] is None
+
+
+def test_the_instruction_text_is_read_back_for_the_exit_post(tmp_path):
+    """GRPH-3731: the fleet's part of what a child is told rides the exit post it already
+    makes; an unreadable file is None, which the server reads as not recorded."""
+    from gbfleet import supervisor
+
+    path = tmp_path / ".gbfleet-instruction"
+    path.write_text("do the work", encoding="utf-8")
+    assert supervisor._instruction_text(path) == "do the work"
+    assert supervisor._instruction_text(tmp_path / "missing") is None
