@@ -916,7 +916,7 @@ def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict,
 
 def design_evidence(db: Session, project_id: str, slug: str, *,
                     mat: dict | None = None, lab: dict | None = None,
-                    rules: dict | None = None) -> dict | None:
+                    rules: dict | None = None, causes: list | None = None) -> dict | None:
     """The Evidence tab for the live version of `slug`, or None when it has no live spec.
     Reads only; writes nothing. `mat`, `lab` and `rules` are the project-wide results when
     the caller already computed them (the Specs page summary)."""
@@ -926,6 +926,7 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
         Document.slug == slug)).first()
     if doc is None or slug == documents_svc.STACK_SLUG:
         return None
+    from app.services import spec_causes
     from app.services import stack as stack_svc
 
     ap = evidence(db, doc)
@@ -939,6 +940,7 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
             "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
             "security_review": sec, "project_head_sha": head or "",
             "todo": todo, "todo_count": len(todo), "blocking": False,
+            "causes": spec_causes.visible_causes(db, project_id) if causes is None else causes,
             "levels": {"approval": "report", "currency": "report", "match": "report",
                        "labels": "report", "security_review": "report"}}
 
@@ -950,7 +952,7 @@ def design_summary(db: Session, project_id: str) -> dict:
     mat, lab, rul = match(db, project_id), labels(db, project_id), rule_checks(db, project_id)
     specs = []
     for s in live_specs(db, project_id):
-        ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul)
+        ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul, causes=[])
         specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
                       "blocking": False})
     from app.services import spec_causes
