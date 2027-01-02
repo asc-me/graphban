@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app import errors
+from app.errors import Refused
 from app.db import get_db
 from app.models import ApiKey, DesignSet, User
 from app.security import authz
