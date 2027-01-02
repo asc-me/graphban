@@ -633,6 +633,8 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                        branches=", ".join(f"{i} on {on[i]}" for i, _ in batch),
                        step="; ".join(f"`{c}`" for c in
                                       batch_step_commands("<branch>", trunk)))
+    text += ("\nMake scratch checkouts and test trees under $TMPDIR (your own temp directory, "
+             "removed after you exit), never at a fixed /tmp path.")
     if seat.declare or seat.entitlements:
         # Spliced into the SAME sentence as the code, worktree and branch — the one every
         # vendor's child has delivered correctly — rather than a template placeholder, so the

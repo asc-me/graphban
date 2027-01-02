@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import signal
 import subprocess
 import time
@@ -418,6 +419,9 @@ class Child:
     #: roster so a takeover keeps the proof. "" for a child that predates the marker or
     #: was assembled by hand — its tree is then not swept. Not a credential.
     marker: str = ""
+    #: GRPH-3781. This child's own TMPDIR, made by `spawn` and removed by the drain after
+    #: the child has exited. None for a Child built without one (adopt, tests).
+    tmpdir: Path | None = None
     #: Last non-empty holdings the roster reported for this agent (P30 D9 bounce).
     #: `_roster` is overwritten after `release_item`, so reap must not read live
     #: holdings — those are empty and the salvage subject would have no item keys.
@@ -526,6 +530,97 @@ class Child:
         return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:])
 
 
+#: GRPH-3781. Share of the temp folder's space, or of its file limit, above which the drain
+#: says so. One event per kind until the share falls back under it.
+TMP_PRESSURE_SHARE = 0.80
+CHILD_TMP = "child-tmp"
+_pressure_reported: set[str] = set()
+
+
+def tmp_pressure(path: Path, share: float = TMP_PRESSURE_SHARE) -> list[dict]:
+    """Which of space or file limit is above `share` on the folder's filesystem, with numbers.
+
+    Each kind is reported once; it is reported again only after it has dropped below `share`.
+    Where the filesystem has no statvfs, or reports no inode limit, nothing is said.
+    """
+    try:
+        st = os.statvfs(path)
+    except (AttributeError, OSError):
+        return []
+    found = []
+    for kind, total, free in (("space", st.f_blocks, st.f_bavail),
+                              ("files", st.f_files, st.f_ffree)):
+        if not total:
+            _pressure_reported.discard(kind)
+            continue
+        used = total - free
+        if used / total >= share:
+            if kind not in _pressure_reported:
+                _pressure_reported.add(kind)
+                unit = st.f_frsize or 1
+                found.append({
+                    "kind": kind, "path": str(path), "share": round(used / total, 3),
+                    "used": used * unit if kind == "space" else used,
+                    "total": total * unit if kind == "space" else total,
+                })
+        else:
+            _pressure_reported.discard(kind)
+    return found
+
+
+def report_tmp_pressure(path: Path, share: float = TMP_PRESSURE_SHARE) -> None:
+    for f in tmp_pressure(path, share):
+        observe.emit(
+            "tmp_pressure", limit=f["kind"], path=f["path"], share=f["share"],
+            used=f["used"], total=f["total"],
+            detail=(f"the temp folder's {'space' if f['kind'] == 'space' else 'file limit'} is "
+                    f"{f['share']:.0%} used ({f['used']} of {f['total']})"),
+        )
+
+
+def _git(args: list[str], cwd: Path) -> tuple[int, str]:
+    try:
+        r = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True,
+                           timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return 1, ""
+    return r.returncode, r.stdout
+
+
+def _unpushed_checkouts(root: Path) -> list[Path]:
+    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged)."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        if ".git" in dirnames or ".git" in filenames:
+            here = Path(dirpath)
+            if ".git" in dirnames:
+                dirnames.remove(".git")
+            rc, dirty = _git(["status", "--porcelain"], here)
+            rc2, ahead = _git(["rev-list", "--branches", "--not", "--remotes", "-n", "1"], here)
+            if rc or rc2 or dirty.strip() or ahead.strip():
+                found.append(here)
+    return found
+
+
+def clear_child_tmp(child: Child) -> bool:
+    """Remove the child's own temp directory once it has exited. True when it is gone.
+
+    A directory holding a git checkout with work on no remote is kept and reported. Only the
+    directory `spawn` made for this child is ever touched.
+    """
+    tmp = child.tmpdir
+    if tmp is None or child.running or not tmp.is_dir() or tmp.is_symlink():
+        return True
+    kept = _unpushed_checkouts(tmp)
+    if kept:
+        observe.emit("child_tmp_kept", path=str(tmp), branch=child.branch,
+                     checkouts=[str(k) for k in kept],
+                     detail="a checkout in the child's temp directory has work on no remote")
+        return False
+    shutil.rmtree(tmp, ignore_errors=True)
+    return not tmp.exists()
+
+
 def spawn(
     launch: Launch, worktree: Path, branch: str, log_dir: Path, base: str = "",
     shim_dir: Path | None = None
@@ -575,6 +670,13 @@ def spawn(
     # downstream can drop it; recorded on the Child and persisted with the roster.
     marker = secrets.token_hex(16)
     env[CHILD_MARKER_ENV] = marker
+    # GRPH-3781: the child's own temp directory, beside its logs, removed by the drain after
+    # the child exits. Scratch checkouts then cannot pile up in the shared /tmp.
+    tmpdir = log_dir / CHILD_TMP
+    tmpdir.mkdir(exist_ok=True)
+    for name in ("TMPDIR", "TEMP", "TMP"):
+        env[name] = str(tmpdir)
+    report_tmp_pressure(tmpdir)
     started = time.monotonic()
     stdin = subprocess.DEVNULL
     if launch.stdin_file is not None:
@@ -616,6 +718,7 @@ def spawn(
         debug_path=launch.debug_path,
         binary_version=launch.binary_version,
         marker=marker,
+        tmpdir=tmpdir,
     )
 
 
