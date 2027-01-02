@@ -124,7 +124,7 @@ without stopping the other.
 | vendor | version seen | range | MCP config | prompt reaches the child by | seat inside the worktree? |
 |---|---|---|---|---|---|
 | `claude` | `2.1.233 (Claude Code)` | 2.0 – 3.0 | `--mcp-config <path>` | stdin | **no** — private temp file |
-| `gbagent` | `gbagent 0.18.78rc30` | **exactly `0.18.78rc30`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
+| `gbagent` | `gbagent 0.18.78rc31` | **exactly `0.18.78rc31`** — a pin, not a range | `--mcp-config <path>` | `--instruction-file <path>` | **no** — private temp file |
 | `cursor-agent` | `2026.04.17-787b533` | 2026.1 – 2027.1 | none; reads `.cursor/mcp.json` from the project dir | stdin | **yes** — forced |
 | `grok` | `grok 1.0.25 (f7e67d6988e2) [stable]` | 1.0 – 2.0 | project-scoped `<worktree>/.grok/config.toml` (**TOML**), needs `--trust`; from grok 1.0.116, and on every 2.x build, `--allow` for `Read`, `Edit`, `Grep`, `Bash` and `MCPTool(<server>__*)` | `--prompt-file <path>` | yes — `.grok/config.toml`, see below |
 | `qwen-code` | `0.23.0` | 0.23 – 1.0 | `--mcp-config <path>` + `--allowed-mcp-server-names graphban`; the entry must be `httpUrl` | stdin | **no** — private temp file |
@@ -1180,6 +1180,16 @@ default, Code Mode's `execute` tool still offered).
 is `Cancelled a request for input this run cannot answer: <thing>`, the reported meaning names
 `<thing>` instead of "could not run"; any other exit 1 keeps that meaning and appends the last
 error event as before.
+
+**One data directory per child** (GRPH-3801). OpenCode keeps its session database in
+`$XDG_DATA_HOME/opencode/opencode.db`, shared by every process on the machine. Each child the
+fleet launches gets its own private `XDG_DATA_HOME` directory (marked on the `Launch` as
+`data_dir`), with the operator's `auth.json` linked into it and the operator's config directory
+and `OPENCODE_CONFIG_CONTENT` left alone, so sign-in and provider settings still work. The
+directory is removed when the child's worktree is reaped, never while the child is running. A
+child that exits 1 with the recorded SQLite lock error event (`Failed to execute statement`, or
+a message naming the lock) is reported as `OpenCode's database was locked`; it is not counted as
+a failed attempt, and the ticket is offered again with any salvaged branch named.
 
 ## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 

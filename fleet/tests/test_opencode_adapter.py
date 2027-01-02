@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -40,6 +41,37 @@ def _launch(git_repo: Path, tmp_path: Path, binary: Path, seat: Seat = SEAT, mod
     instruction = tmp_path / "instr"
     instruction.write_text("build it", encoding="utf-8")
     return ADAPTERS["opencode"].launch(seat, tree, instruction, binary, model=model), tree
+
+
+def _run_binary(tmp_path: Path) -> Path:
+    """A stand-in that also runs: prints its data directory and whether it found the login."""
+    path = tmp_path / "opencode-run"
+    path.write_text(
+        "#!/bin/sh\ncase \"$1\" in\n"
+        "--version) echo 'opencode v2.7.0';;\n"
+        "models) echo 'openscale/deepseek/v4';;\n"
+        f"debug) echo '{json.dumps(CONFIG)}';;\n"
+        "run)\n"
+        "  printf 'data=%s\\n' \"$XDG_DATA_HOME\"\n"
+        "  if [ -f \"$XDG_DATA_HOME/opencode/auth.json\" ]; then echo 'auth=found'; "
+        "else echo 'auth=missing'; fi\n"
+        "  if [ -f \"$XDG_CONFIG_HOME/opencode/opencode.json\" ]; then echo 'config=found'; "
+        "else echo 'config=missing'; fi\n"
+        "  exit 0;;\n"
+        "esac\n", encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _readings(child) -> dict[str, str]:
+    return dict(line.split("=", 1) for line in child.stdout_text().splitlines() if "=" in line)
+
+
+def _cleanup(child) -> None:
+    from gbfleet import spawn as sp
+    sp.clear_child_tmp(child)
+    sp.clear_child_data(child)
+    child.seat_path.unlink(missing_ok=True)
 
 
 def test_no_secret_is_on_argv_or_in_the_worktree(git_repo, tmp_path):
@@ -245,3 +277,198 @@ def test_dsh_and_opencode_deepseek_are_one_company():
     reviewer = matrix.declaration("dsh", "deepseek-v4.1-flash")
     assert canonical_vendor(builder["vendor"]) == canonical_vendor(reviewer["vendor"])
     assert watcher.same_harness("opencode", builder["model"], builder["vendor"], builder["model"])
+
+
+# --- GRPH-3801: a shared OpenCode database lock killed a running build -----------------
+
+
+def test_two_children_are_given_their_own_data_directories(git_repo, tmp_path):
+    """Two children started at once must not open the same OpenCode session database."""
+    from gbfleet import spawn as sp
+
+    binary = _run_binary(tmp_path)
+    seen = []
+    children = []
+    try:
+        for slot in ("1", "2"):
+            tree = create(git_repo, tmp_path / f"wt-{slot}", "wave", slot)
+            instruction = tmp_path / f"instr-{slot}"
+            instruction.write_text("build it", encoding="utf-8")
+            launch = ADAPTERS["opencode"].launch(SEAT, tree, instruction, binary)
+            child = sp.spawn(launch, tree.path, tree.branch,
+                             tmp_path / f"logs-{slot}", base=tree.base)
+            children.append(child)
+            assert child.process.wait(timeout=20) == 0
+            reading = _readings(child)
+            assert reading["data"] == launch.env["XDG_DATA_HOME"]
+            seen.append(Path(reading["data"]))
+    finally:
+        for child in children:
+            _cleanup(child)
+    assert len(seen) == 2
+    assert seen[0] != seen[1]
+    assert (seen[0] / "opencode" / "opencode.db") != (seen[1] / "opencode" / "opencode.db")
+
+
+def test_the_child_finds_the_sign_in_and_provider_settings_without_leaking_the_key(
+        git_repo, tmp_path, monkeypatch):
+    """The private data directory keeps the person's login and config, not a copy anywhere
+    else; no key reaches the worktree, the logs or the command line."""
+    from gbfleet import spawn as sp
+
+    operator_data = tmp_path / "operator-data"
+    (operator_data / "opencode").mkdir(parents=True)
+    secret = "sk-opencode-signin-secret-3801"
+    (operator_data / "opencode" / "auth.json").write_text(
+        json.dumps({"provider": {"key": secret}}), encoding="utf-8")
+    config_home = tmp_path / "operator-config"
+    (config_home / "opencode").mkdir(parents=True)
+    (config_home / "opencode" / "opencode.json").write_text(
+        json.dumps({"provider": {"mine": {"npm": "x"}}}), encoding="utf-8")
+    monkeypatch.setenv("XDG_DATA_HOME", str(operator_data))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config_home))
+
+    binary = _run_binary(tmp_path)
+    launch, tree = _launch(git_repo, tmp_path, binary)
+    data = Path(launch.env["XDG_DATA_HOME"])
+    assert data.resolve() != operator_data.resolve()
+    auth = data / "opencode" / "auth.json"
+    assert auth.exists()
+    assert json.loads(auth.read_text(encoding="utf-8")) == {"provider": {"key": secret}}
+    assert "XDG_CONFIG_HOME" not in launch.env, "provider config stays the operator's"
+
+    child = sp.spawn(launch, tree.path, tree.branch, tmp_path / "logs", base=tree.base)
+    try:
+        assert child.process.wait(timeout=20) == 0
+        reading = _readings(child)
+        assert reading["auth"] == "found"
+        assert reading["config"] == "found"
+        logs = ((child.log_dir / "stdout.log").read_text(encoding="utf-8", errors="replace")
+                + (child.log_dir / "stderr.log").read_text(encoding="utf-8", errors="replace"))
+        assert secret not in logs
+        assert secret not in " ".join([*launch.argv, *launch.env.values()])
+        assert secret not in launch.seat_path.read_text(encoding="utf-8", errors="replace")
+        for path in tree.path.rglob("*"):
+            if path.is_file():
+                assert secret not in path.read_text(encoding="utf-8", errors="replace"), path
+    finally:
+        _cleanup(child)
+
+
+RECORDED_LOCK_EVENT = json.dumps({
+    "type": "error", "timestamp": 1798918828000, "sessionID": "ses_d2827a5a3ffeMaAtpbQXqLCx1G",
+    "error": {"type": "unknown", "message": "Failed to execute statement"},
+})
+
+
+def test_a_database_lock_is_named_and_is_not_another_could_not_run():
+    adapter = ADAPTERS["opencode"]
+    assert adapter.exit_meaning(1, RECORDED_LOCK_EVENT) == "OpenCode's database was locked"
+    assert "could not run" not in adapter.exit_meaning(1, RECORDED_LOCK_EVENT)
+    assert adapter.exit_detail(1, RECORDED_LOCK_EVENT) == ""
+    direct = json.dumps({"type": "error", "error": {
+        "type": "unknown", "message": "SQLiteError: database is locked"}})
+    assert adapter.exit_meaning(1, direct) == "OpenCode's database was locked"
+    other = json.dumps({"type": "error", "error": {
+        "type": "provider.no-route", "message": "Model unavailable: a/b"}})
+    assert adapter.exit_meaning(1, other) == (
+        "could not run (exit 1: the JSON `error` event says why)")
+
+
+def test_a_lock_exit_reports_as_locked_releases_and_names_the_saved_work(
+        git_repo, tmp_path):
+    """The ticket is offered again, not counted failed, and its saved branch is named."""
+    import time
+    from unittest.mock import MagicMock
+
+    from gbfleet import supervisor
+    from gbfleet.client import Graphban
+    from gbfleet.spawn import Child
+    from gbfleet.supervisor import Wave, _reap_exited
+    from gbfleet.worktree import create
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+    (tree.path / "feature.py").write_text("print('saved')\n", encoding="utf-8")
+    log_dir = workspace / "logs"
+    log_dir.mkdir()
+    (log_dir / "stdout.log").write_text(RECORDED_LOCK_EVENT + "\n", encoding="utf-8")
+
+    class Dead:
+        pid = 4242
+        returncode = 1
+
+        def poll(self):
+            return 1
+
+    child = Child(adapter="opencode", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=workspace / "seat.json", process=Dead(),
+                  started_at=time.monotonic() - 30, log_dir=log_dir, agent_id="GRPH-A3801")
+    child.held_items = ["GRPH-3801"]
+    child.ever_held = ["GRPH-3801"]
+
+    assert supervisor._exit_meaning(child, 1) == "OpenCode's database was locked"
+
+    client = MagicMock(spec=Graphban)
+    client.allowed = frozenset({"get_item_details", "release_item"})
+    client.call = MagicMock(side_effect=lambda tool, **kw: (
+        {"id": kw.get("id"), "claimed_by": "GRPH-A3801"}
+        if tool == "get_item_details" else {}))
+    wave = Wave()
+
+    _reap_exited(wave, [child], client=client)
+
+    released = [c.kwargs.get("id") for c in client.call.call_args_list
+                if c.args and c.args[0] == "release_item"]
+    assert released == ["GRPH-3801"]
+    assert not any(c.args and c.args[0] == "bounce" for c in client.call.call_args_list)
+    assert wave.failures == []
+    salvages = [c.kwargs for c in client.post_observation.call_args_list
+                if c.kwargs.get("kind") == "salvage"]
+    assert salvages, "the saved work must be named on the ticket"
+    assert salvages[0]["item_id"] == "GRPH-3801"
+    assert salvages[0]["branch"] == child.branch
+    assert salvages[0]["commit"]
+
+
+def test_the_data_directory_is_removed_with_the_worktree_never_while_running(
+        git_repo, tmp_path):
+    import time
+    from types import SimpleNamespace
+
+    from gbfleet import spawn as sp
+    from gbfleet.spawn import Child
+    from gbfleet.supervisor import Wave, _reap_exited
+    from gbfleet.worktree import create
+
+    data = tmp_path / "child-data"
+    (data / "opencode").mkdir(parents=True)
+    (data / "opencode" / "opencode.db").write_text("db", encoding="utf-8")
+    running = SimpleNamespace(data_dir=data, running=True)
+    assert sp.clear_child_data(running) is False
+    assert data.exists()
+    stopped = SimpleNamespace(data_dir=data, running=False)
+    assert sp.clear_child_data(stopped) is True
+    assert not data.exists()
+
+    (data / "opencode").mkdir(parents=True)
+    (data / "opencode" / "opencode.db").write_text("db", encoding="utf-8")
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    tree = create(git_repo, workspace / "wave-1", "wave", "1")
+
+    class Dead:
+        pid = 4243
+        returncode = 0
+
+        def poll(self):
+            return 0
+
+    child = Child(adapter="opencode", worktree=tree.path, branch=tree.branch, base=tree.base,
+                  seat_path=workspace / "seat.json", process=Dead(),
+                  started_at=time.monotonic() - 30, log_dir=workspace / "logs",
+                  data_dir=data)
+    _reap_exited(Wave(), [child], client=None)
+    assert not tree.path.exists()
+    assert not data.exists()
