@@ -2,7 +2,7 @@ import type { SpecSecurityFinding } from "@/lib/api";
 import { useState } from "react";
 import {
   useAcceptSpecVerdictRisk, useMe, useMembers, useRateSpecFinding, useSetSpecReviewLevel,
-  useSpecReviewLevel, useSpecSecurityReview,
+  useSpecEnforceHolds, useSpecReviewLevel, useSpecSecurityReview,
 } from "@/lib/queries";
 
 /** The last section of a system spec (GRPH-3472): what was reviewed, statements that are not
@@ -105,14 +105,28 @@ const LEVELS = ["off", "advise", "enforce"] as const;
 const LEVEL_SAYS: Record<(typeof LEVELS)[number], string> = {
   off: "Nothing is asked for and nothing is held.",
   advise: "Findings are shown. Nothing is held.",
-  enforce: "An open critical or high finding, a missing required review or a rule that differs holds approval and sign-off.",
+  enforce: "An open critical or high finding or a missing required review holds approval. A rule that differs holds a sign-off.",
 };
+
+const ENFORCE_HOLD_SHOWN = 8;
+
+function enforceQuestion(preview: { isSuccess: boolean; data?: { holds: string[] } }): string {
+  if (!preview.isSuccess || !preview.data) {
+    return "What enforce would hold could not be worked out.";
+  }
+  const holds = preview.data.holds;
+  if (!holds.length) return "Enforce would hold nothing now.";
+  const shown = holds.slice(0, ENFORCE_HOLD_SHOWN);
+  const more = holds.length - shown.length;
+  return `Enforce would hold now:\n- ${shown.join("\n- ")}` + (more ? `\nand ${more} more` : "");
+}
 
 /** The review level with how often findings were marked right, wrong and not useful
  *  (GRPH-3477). An owner or admin changes the level or accepts the risk of a rule that
  *  differs; anyone who can edit marks a finding. A person who cannot sees no button. */
 export function ReviewLevelControls({ projectId, slug, canEdit, differingRules }: { projectId: string; slug: string; canEdit: boolean; differingRules?: string[] }) {
   const level = useSpecReviewLevel(projectId);
+  const preview = useSpecEnforceHolds(projectId);
   const review = useSpecSecurityReview(projectId, slug);
   const me = useMe();
   const members = useMembers(projectId);
@@ -129,13 +143,10 @@ export function ReviewLevelControls({ projectId, slug, canEdit, differingRules }
   const r = level.data.ratings;
   const findings = review.data && review.data.status !== "Not reviewed" ? review.data.findings : [];
   const differs = differingRules ?? (review.data && review.data.status !== "Not reviewed" ? review.data.final_check?.named.differs ?? [] : []);
-  const openHigh = findings.filter((f) => f.state === "open" && (f.severity === "critical" || f.severity === "high"));
   const chooseLevel = (l: (typeof LEVELS)[number]) => {
     setErr(null);
     if (l === "enforce") {
-      const now = [...openHigh.map((f) => `open ${f.severity} finding: ${f.summary}`), ...differs.map((d) => `rule ${d} differs`)];
-      const say = now.length ? `Enforce would hold now:\n- ${now.join("\n- ")}` : "Enforce would hold nothing now.";
-      if (!window.confirm(`${say}\nSet the level to enforce?`)) return;
+      if (!window.confirm(`${enforceQuestion(preview)}\nSet the level to enforce?`)) return;
     }
     setLevel.mutate(l, { onError: fail });
   };

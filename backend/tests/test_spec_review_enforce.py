@@ -247,6 +247,48 @@ def test_evidence_blocks_only_at_enforce_and_matches_the_refusal(db, pid, monkey
     assert e["differing_rules"] == ["r1"]
 
 
+def test_enforce_would_hold_names_a_missing_review_at_advise(db, pid):  # noqa: F811
+    """At advise approval_holds is empty; the preview still names the missing review."""
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    assert reviews.review_level(db, pid) == "advise"
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    preview = reviews.enforce_would_hold(db, pid)["holds"]
+    assert any(h.startswith("auth-flow:") and "not reviewed" in h for h in preview)
+
+
+def test_enforce_would_hold_names_another_spec_of_the_project(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _review(db, pid, "low")
+    _idea(db, pid, SPEC, slug="billing", title="Billing")
+    _accept(db, pid, slug="billing")
+    reviews.record_review(db, project_id=pid, slug="billing", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"],
+                          findings=[{"severity": "high", "summary": "keys in the clear"}])
+    preview = reviews.enforce_would_hold(db, pid)["holds"]
+    assert any(h.startswith("billing:") and "keys in the clear" in h for h in preview)
+    assert not any(h.startswith("auth-flow:") and "finding" in h for h in preview)
+
+
+def test_missing_review_is_one_blocking_row_with_the_agent_action(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    _level(db, pid, "enforce")
+    e = _evidence(db, pid, monkeypatch)
+    keys = [t["key"] for t in e["todo"]]
+    assert keys.count("security_review") == 1
+    assert "approval_held" not in keys
+    row = next(t for t in e["todo"] if t["key"] == "security_review")
+    assert row["blocking"] is True and row["who"] == "agent"
+    assert e["todo"][0]["key"] == "security_review"
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+
+
 def test_evidence_differing_rules_empty_once_the_risk_is_accepted(db, pid, monkeypatch):  # noqa: F811
     _idea(db, pid, SPEC)
     _accept(db, pid)

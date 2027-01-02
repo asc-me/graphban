@@ -585,5 +585,26 @@ describe("Evidence tab at each security review level", () => {
     expect(tag.dataset.level).toBe("enforce");
     expect(tag.textContent).toBe("Enforced");
     expect(screen.getByTestId("key-enforce").textContent).toMatch(/Security review/);
+    expect(screen.getByTestId("key-enforce").textContent).not.toMatch(/No rules/);
+    expect(screen.getByTestId("key-enforce").textContent).toMatch(/holds approval/);
+    expect(screen.getByTestId("key-enforce").textContent).toMatch(/holds a sign-off/);
+  });
+
+  it("at enforce a missing review is one Blocking row with the button and Agent can do this", () => {
+    render(<SpecEvidenceView ev={{
+      ...held(),
+      holds: { approval: ["the required security review has not been made on this version (not reviewed — a review that failed or had no model is not a pass)"], signoff: [] },
+      todo: [
+        { key: "security_review", action: "Get the security review done", why: "the required security review has not been made on this version (not reviewed — a review that failed or had no model is not a pass)", who: "agent", blocking: true },
+        { key: "fix_labels", action: "Fix labels", why: "x", who: "agent", blocking: false },
+      ],
+      todo_count: 2,
+    }} canEdit />);
+    const rows = screen.getAllByTestId("todo-row");
+    expect(rows.map((r) => r.dataset.key)).toEqual(["security_review", "fix_labels"]);
+    expect(rows[0].textContent).toMatch(/Blocking/);
+    expect(rows[0].textContent).toMatch(/Agent can do this/);
+    expect(rows[0].querySelector("[data-testid=todo-button]")).toBeTruthy();
+    expect(screen.queryByText("Approving this spec is held")).toBeNull();
   });
 });

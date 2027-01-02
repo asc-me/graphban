@@ -1781,6 +1781,9 @@ export const api = {
   /** GRPH-3476/GRPH-3477: the security review level and how often findings were marked right. */
   specReviewLevel: (projectId: string) =>
     request<SpecReviewLevel>(`/specs/reviews/level?project_id=${encodeURIComponent(projectId)}`),
+  /** What enforce would hold now, for every live spec (GRPH-3795). */
+  specEnforceHolds: (projectId: string) =>
+    request<{ holds: string[] }>(`/specs/reviews/enforce-holds?project_id=${encodeURIComponent(projectId)}`),
   setSpecReviewLevel: (projectId: string, level: SpecReviewLevel["level"]) =>
     request<SpecReviewLevel>("/specs/reviews/level", {
       method: "PUT", body: JSON.stringify({ project_id: projectId, level }) }),

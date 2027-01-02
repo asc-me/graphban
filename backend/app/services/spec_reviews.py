@@ -565,6 +565,9 @@ def waiting(db: Session, *, project_id: str) -> dict:
 LEVELS = ("off", "advise", "enforce")
 RATINGS = ("right", "wrong", "not useful")
 HOLDING = ("critical", "high")
+MISSING_REVIEW_HOLD = (
+    "the required security review has not been made on this version "
+    "(not reviewed — a review that failed or had no model is not a pass)")
 
 
 def _is_person(actor: str) -> bool:
@@ -631,14 +634,10 @@ def rate_finding(db: Session, *, project_id: str, slug: str, finding_id: str, ra
     return finding_view(f)
 
 
-def approval_holds(db: Session, *, project_id: str, slug: str) -> list[str]:
-    """What holds approving this spec. Empty unless the project is at enforce.
-
-    An open critical or high finding holds it; so does a required review that was not made on
-    the newest version, because a review that failed, timed out or had no model is never a
-    pass. Medium and low findings hold nothing; an accepted risk is not open."""
-    if review_level(db, project_id) != "enforce":
-        return []
+def _approval_holds_at_enforce(db: Session, *, project_id: str, slug: str) -> list[str]:
+    """The approval holds with the level taken as enforce. `approval_holds` and the
+    enforce preview both read this, so the question before enforce cannot disagree
+    with the refusal (GRPH-3795)."""
     slug = docs._spec_slug(slug)
     holds: list[str] = []
     for f in db.scalars(select(SpecFinding).where(
@@ -652,9 +651,19 @@ def approval_holds(db: Session, *, project_id: str, slug: str) -> list[str]:
             SpecReview.project_id == project_id, SpecReview.slug == slug
         ).order_by(SpecReview.created_at.desc())).first()
         if rows and (newest is None or newest.spec_version != docs.spec_label(rows[-1])):
-            holds.append("the required security review has not been made on this version "
-                         "(not reviewed — a review that failed or had no model is not a pass)")
+            holds.append(MISSING_REVIEW_HOLD)
     return holds
+
+
+def approval_holds(db: Session, *, project_id: str, slug: str) -> list[str]:
+    """What holds approving this spec. Empty unless the project is at enforce.
+
+    An open critical or high finding holds it; so does a required review that was not made on
+    the newest version, because a review that failed, timed out or had no model is never a
+    pass. Medium and low findings hold nothing; an accepted risk is not open."""
+    if review_level(db, project_id) != "enforce":
+        return []
+    return _approval_holds_at_enforce(db, project_id=project_id, slug=slug)
 
 
 def require_approval_clear(db: Session, *, project_id: str, slug: str) -> None:
@@ -745,6 +754,18 @@ NAME_THE_COMMIT = ("sign-off at enforce names the reviewed commit: pass the comm
                    "checked, so differences from other commits are not held against this one")
 
 
+def _signoff_holds_at_enforce(db: Session, *, project_id: str, commit: str | None) -> list[str]:
+    """The sign-off holds with the level taken as enforce. `signoff_holds` and the
+    enforce preview both read this (GRPH-3795)."""
+    named = (commit or "").strip()
+    if not named:
+        return [NAME_THE_COMMIT]
+    now = datetime.now(timezone.utc)
+    rows = [row for row in db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id)) if items_svc.same_commit(row.commit, named)]
+    return _differs_holds(db, project_id, rows, now)
+
+
 def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[str]:
     """What holds signing off a change at `commit`: the newest stored verdict for each spec
     and rule at that commit is `differs`, with no accepted risk. Empty unless the project is
@@ -756,13 +777,32 @@ def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[s
     review are never listed."""
     if review_level(db, project_id) != "enforce":
         return []
-    named = (commit or "").strip()
-    if not named:
-        return [NAME_THE_COMMIT]
-    now = datetime.now(timezone.utc)
-    rows = [row for row in db.scalars(select(SpecChangeVerdict).where(
-        SpecChangeVerdict.project_id == project_id)) if items_svc.same_commit(row.commit, named)]
-    return _differs_holds(db, project_id, rows, now)
+    return _signoff_holds_at_enforce(db, project_id=project_id, commit=commit)
+
+
+def enforce_would_hold(db: Session, project_id: str) -> dict:
+    """What setting the project to enforce would hold now, for every live spec.
+
+    Worked out by the same code as `approval_holds` and `signoff_holds`, with the level
+    taken as enforce, so the question before a person picks enforce cannot say nothing
+    would be held when a missing review or another spec would hold (GRPH-3795). Each
+    line names the spec. Sign-off holds are read at the project's head commit, as the
+    Evidence tab does; with no head they are omitted rather than listed as a missing
+    commit."""
+    from app.services import stack as stack_svc
+
+    slugs = [d.slug for d in db.scalars(select(Document).where(
+        Document.project_id == project_id, Document.kind == docs.SYSTEM_SPEC,
+        Document.status == docs.LOCKED, Document.governing.is_(True),
+        Document.slug != docs.STACK_SLUG).order_by(Document.slug)).all() if d.slug]
+    holds: list[str] = []
+    for slug in slugs:
+        for h in _approval_holds_at_enforce(db, project_id=project_id, slug=slug):
+            holds.append(f"{slug}: {h}")
+    head = stack_svc.project_head_sha(db, project_id)
+    if head:
+        holds.extend(_signoff_holds_at_enforce(db, project_id=project_id, commit=head))
+    return {"holds": holds}
 
 
 def require_signoff_clear(db: Session, *, project_id: str, item_key: str,

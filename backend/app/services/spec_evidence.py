@@ -1051,8 +1051,25 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
     level = reviews.review_level(db, project_id)
     a_holds = reviews.approval_holds(db, project_id=project_id, slug=slug)
     s_holds = reviews.signoff_holds(db, project_id=project_id, commit=head) if head else []
-    todo = ([_hold("approval_held", "Approving this spec is held", h) for h in a_holds]
-            + [_hold("signoff_held", "Signing off work is held", h) for h in s_holds] + todo)
+    # A missing required review is one Blocking row: the hold, with the agent's action
+    # and button, not a hold row plus a later "Get the security review done" (GRPH-3795).
+    missing = reviews.MISSING_REVIEW_HOLD in a_holds
+    finding_holds = [h for h in a_holds if h != reviews.MISSING_REVIEW_HOLD]
+    review_row = None
+    rest = []
+    for t in todo:
+        if missing and t["key"] == "security_review":
+            review_row = {**t, "blocking": True, "who": "agent",
+                          "why": reviews.MISSING_REVIEW_HOLD}
+        else:
+            rest.append(t)
+    if missing and review_row is None:
+        review_row = {"key": "security_review", "action": "Get the security review done",
+                      "why": reviews.MISSING_REVIEW_HOLD, "who": "agent", "blocking": True}
+    todo = ([_hold("approval_held", "Approving this spec is held", h) for h in finding_holds]
+            + ([review_row] if review_row else [])
+            + [_hold("signoff_held", "Signing off work is held", h) for h in s_holds]
+            + rest)
     return {"slug": slug, "spec_version": ap["spec_version"], "approval": ap,
             "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
             "security_review": sec, "project_head_sha": head or "",

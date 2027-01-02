@@ -742,6 +742,16 @@ export function useSpecReviewLevel(projectId: string) {
   });
 }
 
+/** What enforce would hold now, for every live spec (GRPH-3795). */
+export function useSpecEnforceHolds(projectId: string) {
+  return useQuery({
+    queryKey: ["spec-enforce-holds", projectId] as const,
+    queryFn: () => api.specEnforceHolds(projectId),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
 export function useSetSpecReviewLevel(projectId: string) {
   const qc = useQueryClient();
   return useMutation({

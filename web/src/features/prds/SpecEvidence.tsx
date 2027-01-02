@@ -151,6 +151,14 @@ function keyNames(rules: SpecRuleCheck[], level: "enforce" | "observe"): string 
     : `${head}. Breaking it is recorded, but nothing is refused.`;
 }
 
+const SECURITY_ENFORCED = "Security review: an open critical or high finding or a missing required review holds approval. A rule that differs holds a sign-off.";
+
+function enforceKey(rules: SpecRuleCheck[], secEnforced: boolean): string {
+  const named = keyNames(rules, "enforce");
+  if (!secEnforced) return named;
+  return named === "No rules" ? SECURITY_ENFORCED : `${named} ${SECURITY_ENFORCED}`;
+}
+
 const TODO_SECTION: Record<string, string> = {
   accept_version: "se-approval", independent_approval: "se-approval", settle_commit: "se-approval",
   still_correct: "se-current", update_map: "se-match", settle_match: "se-match", fix_line: "se-match",
@@ -357,7 +365,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
       <section className="py-4" data-testid="enforced-key">
         <h2 className="mb-2 text-lead font-medium">What is enforced</h2>
         <dl className="grid grid-cols-[110px_minmax(0,1fr)] gap-y-1 text-small">
-          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{keyNames(ev.rules.rules, "enforce")}{secEnforced && " Security review: an open critical or high finding, a missing required review or a rule that differs holds approval and sign-off."}</dd>
+          <dt><Tag level="enforce" /></dt><dd data-testid="key-enforce">{enforceKey(ev.rules.rules, secEnforced)}</dd>
           <dt><Tag level="observe" /></dt><dd data-testid="key-observe">{keyNames(ev.rules.rules, "observe")}</dd>
           <dt><Tag level="report" /></dt><dd>Approval, up to date, matches the system, security labels{secEnforced ? "" : ", security review"} and the other rule checks. They show problems and never refuse anything.</dd>
         </dl>
