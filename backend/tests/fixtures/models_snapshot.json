@@ -15741,6 +15741,13 @@
       "negotiation_id"
      ],
      "unique": false
+    },
+    {
+     "name": "ix_negotiation_starts_open_slot",
+     "columns": [
+      "open_slot"
+     ],
+     "unique": true
     }
    ],
    "constraints": [
@@ -15761,13 +15768,6 @@
       "contract_negotiations.id"
      ],
      "ondelete": "CASCADE"
-    },
-    {
-     "kind": "unique",
-     "name": null,
-     "columns": [
-      "open_slot"
-     ]
     }
    ]
   },

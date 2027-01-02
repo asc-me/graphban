@@ -6388,7 +6388,9 @@ class NegotiationStart(Base):
     ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     ending: Mapped[str | None] = mapped_column(String, nullable=True)
     detail: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
-    open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
+    open_slot: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (Index("ix_negotiation_starts_open_slot", "open_slot", unique=True),)
 
 
 class Release(Base):

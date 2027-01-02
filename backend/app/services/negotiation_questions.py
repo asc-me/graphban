@@ -136,6 +136,25 @@ def ask(db: Session, neg: ContractNegotiation, clause: ContractClause, *, cause:
     return item
 
 
+def ask_agent_failed(db: Session, neg: ContractNegotiation, link: ProjectLink, side: str,
+                     rnd: int, description: str) -> Item:
+    """The one question when the agents failed twice on a turn (GRPH-3675): no clause, one
+    option, `Try again`; no commit. Filed in the linking project like a clause question."""
+    from app.services import items as items_svc
+
+    item = items_svc.create_item(
+        db, title="Contract negotiation: the agents stopped and need a person",
+        description=description, tags=["wait:decision", "contract-clause"],
+        status="blocked", project_id=link.from_project_id,
+        question=f"The {side} side's agent failed twice on its turn. Try again?",
+        options=["Try again"], question_kind="scope", commit=False)
+    item.decision = {**(item.decision or {}), "negotiation": {
+        "id": neg.id, "clause_id": None, "link_id": link.id, "cause": "agent_failed",
+        "round": rnd, "side": side, "action": None, "prd": None,
+        "from_project_id": link.from_project_id, "to_project_id": link.to_project_id}}
+    return item
+
+
 def _clause_questions(db: Session, project_ids) -> list[Item]:
     ids = list(project_ids)
     if not ids:

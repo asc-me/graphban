@@ -31,6 +31,7 @@ from sqlalchemy.orm import Session
 from app.models import (ContractNegotiation, Item, NegotiationStart, Project, ProjectLink,
                         utcnow)
 from app.services import arbiter_config, arbiter_pause, arbiter_starts
+from app.services import negotiation_questions as nq
 
 GIVE_UP_SECONDS = arbiter_starts.GIVE_UP_SECONDS
 GAVE_UP = "gave_up"
@@ -112,8 +113,6 @@ def needs_person(db: Session, neg: ContractNegotiation) -> bool:
 def _tell_person(db: Session, neg: ContractNegotiation, row: NegotiationStart) -> bool:
     """File the one question, in the linking project; no commit. Not again while one is open.
     Returns whether it filed one."""
-    from app.services import items as items_svc
-
     if any(not _answered(q) for q in _questions(db, neg.id, row.round)):
         return False
     link = db.get(ProjectLink, neg.link_id)
@@ -123,16 +122,7 @@ def _tell_person(db: Session, neg: ContractNegotiation, row: NegotiationStart) -
             NegotiationStart.negotiation_id == neg.id, NegotiationStart.round == row.round,
             NegotiationStart.ending.in_(FAILURES)).order_by(NegotiationStart.started_at)):
         lines.append(f"- {r.ending}" + (f": {r.detail}" if r.detail else ""))
-    item = items_svc.create_item(
-        db, title="Contract negotiation: the agents stopped and need a person",
-        description="\n".join(lines), tags=["wait:decision", "contract-clause"],
-        status="blocked", project_id=link.from_project_id,
-        question=f"The {row.side} side's agent failed twice on its turn. Try again?",
-        options=["Try again"], question_kind="scope", commit=False)
-    item.decision = {**(item.decision or {}), "negotiation": {
-        "id": neg.id, "clause_id": None, "link_id": link.id, "cause": CAUSE,
-        "round": row.round, "side": row.side, "action": None, "prd": None,
-        "from_project_id": link.from_project_id, "to_project_id": link.to_project_id}}
+    nq.ask_agent_failed(db, neg, link, row.side, row.round, "\n".join(lines))
     return True
 
 
@@ -274,10 +264,10 @@ def start_one(db: Session, *, user_id: str, negotiation_id: str, side: str, roun
         settle(db)
         db.commit()
         arbiter_starts._lock_starts(db)  # the lock lasts one transaction
-        neg = db.get(ContractNegotiation, negotiation_id, with_for_update=True)
+        neg = db.get(ContractNegotiation, negotiation_id)
         if neg is None:
             raise NotFound(f"no negotiation {negotiation_id}")
-        db.refresh(neg)
+        db.refresh(neg)  # the advisory lock above serialises starts; read what was committed
         if not _turn_is_open(neg, NegotiationStart(side=side, round=round)):
             raise Refused(409, f"it is no longer the {side} side's turn {round} of "
                           f"{neg.id}; no key was minted", rule_id=NOT_TURN_RULE,
@@ -349,13 +339,16 @@ def record_end(db: Session, *, start_id: str, ended: str, detail: str = "",
 
     if ended not in REPORTABLE:
         raise Validation(f"ended is one of {', '.join(REPORTABLE)}")
+    arbiter_starts._lock_starts(db)  # two endings of one start count one failure
     row = db.get(NegotiationStart, start_id)
     if row is None:
         raise NotFound("no such start")
+    db.refresh(row)
     if row.open_slot is None:
         return {"start_id": row.id, "ending": row.ending, "counted": False, "late": True,
                 "told_person": False}
-    neg = db.get(ContractNegotiation, row.negotiation_id, with_for_update=True)
+    neg = db.get(ContractNegotiation, row.negotiation_id)
+    db.refresh(neg)
     now = utcnow()
     told = False
     if not _turn_is_open(neg, row):
