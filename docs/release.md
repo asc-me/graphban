@@ -597,3 +597,25 @@ later; before that the card says "Available after installing". It opens the page
 reader is in; a reader without the role, or a page switched off on this server, sees the reason in
 its place; a command is shown to copy. A picture's values may carry `measured_by` and
 `measured_on`; an opened card shows them when present. Each card also shows a "How it helps" link.
+
+### The rules a draft must pass: sources and numbers
+
+`backend/app/services/release_story_rules.py`. Graphban checks these itself; the model never
+judges its own draft. `draft_cards` runs the checks on each model card: a card that fails is
+kept and marked with the reasons, and the batch is not retried for a broken rule. `save_story`
+keeps a marked card; it does not refuse the draft. Approving a page with a marked card is
+GRPH-3760. Reading an approved page checks the file's shape only.
+
+- Every claim (what changed, how it helps) names a source of that claim, and the source exists: a
+  ticket in this release, its evidence, or its PRD section (the section text at the version the
+  ticket was built from).
+- A card's own ticket is always a source for its title. A plain card never fails a rule.
+- Every number in the title, the text or a picture's values appears in the card's sources (as digits
+  or a word such as "twice") or comes from Graphban's records (ticket count, send-backs). "one"
+  and "once" count only in a comparison or with a unit.
+- A comparison such as "over five times faster" passes when the sources hold two numbers whose ratio
+  reaches it, and fails when they hold one. Graphban does the maths, never the AI.
+- A measurement says who measured it and on what: "measured by ... on ..." in the text, or
+  `measured_by` and `measured_on` in the picture's values.
+- A before/after picture needs a `before` and an `after` value that carry numbers from a source.
+- Whether a sentence is a fair reading of its source is the approver's judgment, not a rule.
