@@ -6986,6 +6986,7 @@ from app.models.drain import (  # noqa: E402,F401
 from app.models.knowledge import (  # noqa: E402,F401
     AppTopology,
     StackFirstSeen,
+    SpecCauseDecision,
     CodeEdge,
     CodeNode,
     CodeRef,
