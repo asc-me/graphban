@@ -4298,7 +4298,8 @@ def lock_review_row(db: Session, item: Item) -> None:
 def _bug_inputs(item: Item) -> str:
     """What a review verdict reads off a bug (`harness.on_bug_updated`, GRPH-3575)."""
     return json.dumps([item.status, sorted(map(str, item.touchpoints or [])),
-                       sorted(map(str, item.tags or [])), item.resolution],
+                       sorted(map(str, item.tags or [])), item.resolution,
+                       item.title, item.description],
                       sort_keys=True, default=str)
 
 
