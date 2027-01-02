@@ -1487,8 +1487,11 @@ def parse_failing_tests(detail: str) -> list[str]:
     """
     import re
 
+    # Forced colour (`--color=yes`, FORCE_COLOR, PY_COLORS) puts escape codes at line starts.
+    plain = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)",
+                   "", str(detail or ""))
     names: dict[str, None] = {}
-    for raw in str(detail or "").splitlines():
+    for raw in plain.splitlines():
         line = raw.strip()
         if line.startswith(("FAIL: ", "ERROR: ")):
             found = line.partition(": ")[2].strip()
