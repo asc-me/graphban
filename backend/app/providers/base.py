@@ -11,12 +11,29 @@ so the whole stack runs offline. Ollama / OpenAI / Anthropic adapters are opt-in
 from __future__ import annotations
 
 import math
+import re
 from contextlib import contextmanager
 from typing import Protocol, runtime_checkable
 
 import httpx
 
 from app import errors
+
+#: Key-shaped secrets a provider may echo in an error body. Anchored on known prefixes
+#: rather than entropy, so a model name or a status phrase is left intact (GRPH-3749).
+_KEY_IN_DETAIL = re.compile(
+    r"(?:sk-|pk-|xai-|AIza|gsk_|ghp_|gho_|github_pat_|xox[abposr]-|al_sk_|gb_sk_|AKIA|ASIA)"
+    r"[A-Za-z0-9._\-]{8,}"
+)
+
+
+def redact_provider_detail(text: str, *, api_key: str = "") -> str:
+    """Remove the key actually sent, then catch known key shapes in unbound errors."""
+    if not text:
+        return text
+    if api_key:
+        text = text.replace(api_key, "[redacted:key]")
+    return _KEY_IN_DETAIL.sub("[redacted:key]", text)
 
 
 #: HTTP statuses worth trying a DIFFERENT credential for (PRD-25 D-h, S3).
@@ -71,8 +88,10 @@ def provider_errors(provider: str, *, model: str = "", endpoint: str = ""):
         # The snippet is best-effort: no failure to read a body may cost the tag.
         try:
             e.response.read()
-            body = (e.response.text or "")[:200]
+            raw_body = e.response.text or ""
+            body = raw_body[:200]
         except (httpx.StreamError, httpx.TransportError):
+            raw_body = ""
             body = ""
         # `status` is carried on the exception, not only formatted into the message.
         # PRD-25 S3 has to decide whether to fail over, and parsing "returned HTTP 429" back
@@ -83,8 +102,13 @@ def provider_errors(provider: str, *, model: str = "", endpoint: str = ""):
                 hint=f"pull it on the provider (`ollama pull {model}`) or correct the "
                      "model name in Settings -> AI providers; retrying will not help",
             ), status=404, retryable=False) from e
+        # Use the credential on this request, including custom OpenAI-compatible keys.
+        # Redact before clipping so a key crossing the snippet boundary can't leak.
+        scheme, _, token = e.request.headers.get("Authorization", "").partition(" ")
+        api_key = token.strip() if scheme.lower() == "bearer" else ""
+        shown = redact_provider_detail(raw_body, api_key=api_key)[:200]
         raise _tagged(errors.Unavailable(
-            f"{where} returned HTTP {status}" + (f": {body}" if body else ""),
+            f"{where} returned HTTP {status}" + (f": {shown}" if shown else ""),
             hint="check the provider's credentials and model configuration in "
                  "Settings -> AI providers",
         ), status=status) from e
