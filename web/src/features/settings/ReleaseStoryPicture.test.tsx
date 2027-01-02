@@ -64,3 +64,44 @@ it("does not invent a zero bar or filler words", () => {
   expect(container.querySelector("[data-refused]")).toBeNull();
   expect(container.querySelector("[data-draw]")?.textContent ?? "").not.toMatch(/refused/i);
 });
+
+it("draws allowed and refused as two labelled sides, each with a large mark and the story's entries", () => {
+  const values = { allowed: ["read", "comment"], refused: ["write"] };
+  const { container } = render(<ReleaseStoryPicture picture={{ template: "allowed_refused", values }} />);
+  const draw = container.querySelector('[data-draw="allowed-refused"]')!;
+  expect(draw.className).toContain("grid-cols-2");
+  const allowed = draw.querySelector("[data-allowed]")!;
+  const refused = draw.querySelector("[data-refused]")!;
+  expect(allowed.querySelector('[data-mark="allowed"]')?.textContent).toBe("✓");
+  expect(refused.querySelector('[data-mark="refused"]')?.textContent).toBe("✗");
+  expect([...allowed.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["read", "comment"]);
+  expect([...refused.querySelectorAll("li")].map((li) => li.textContent)).toEqual(["write"]);
+  expect(allowed.textContent).toContain("Allowed");
+  expect(refused.textContent).toContain("Refused");
+});
+
+it("gives the one side a story holds the whole width", () => {
+  const { container } = render(<ReleaseStoryPicture picture={{ template: "allowed_refused", values: { refused: ["write"] } }} />);
+  const draw = container.querySelector('[data-draw="allowed-refused"]')!;
+  expect(draw.className).toContain("grid-cols-1");
+  expect(draw.querySelector("[data-allowed]")).toBeNull();
+  expect(draw.textContent ?? "").not.toMatch(/allowed/i);
+});
+
+// A test cannot measure layout here, so this holds the rules the layout depends on (GRPH-3773):
+// the area centres its drawing, the drawing stretches, and none of the three takes a percent
+// height. Measured in a browser: with `h-full` on the figure and on the drawing, the figure's
+// parent has no set height, so the drawing kept its content's height and did not fill the area.
+it.each(Object.keys(DRAW) as PictureTemplate[])("centres the %s drawing in its area and stretches it to fill", (template) => {
+  const { container } = render(<ReleaseStoryPicture picture={{ template, values: VALUES[template] }} />);
+  const area = container.querySelector("[data-picture-area]")!;
+  expect(area.className.split(" ")).toEqual(expect.arrayContaining(["flex", "flex-1", "items-center", "justify-center"]));
+  const draw = area.querySelector("[data-draw]")!;
+  expect(draw.parentElement).toBe(area);
+  const classes = draw.className.split(" ");
+  expect(classes).toContain("self-stretch");
+  expect(classes).toContain("w-full");
+  for (const el of [container.querySelector("figure")!, area, draw]) {
+    expect(el.className.split(" ")).not.toContain("h-full");
+  }
+});

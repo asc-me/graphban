@@ -101,7 +101,7 @@ function Bars({ values }: { values: Record<string, unknown> }) {
     { key: "after", label: labelOf(after, "After"), n: a, tone: "bg-accent" },
   ];
   return (
-    <div data-draw="bars" className="flex h-full w-full flex-col justify-center gap-4 px-2">
+    <div data-draw="bars" className="flex w-full min-w-0 flex-col justify-center gap-4 self-stretch px-2">
       {rows.map((r) => (
         <div key={r.key} className="flex min-w-0 flex-col gap-1">
           <span className="text-small text-faint">{r.label}</span>
@@ -125,7 +125,7 @@ function Screens({ values }: { values: Record<string, unknown> }) {
     { key: "after", label: labelOf(after, "After"), text: flat(after), fill: "h-4/5 bg-accent" },
   ];
   return (
-    <div data-draw="screens" className="grid h-full w-full grid-cols-2 gap-4 px-2">
+    <div data-draw="screens" className="grid w-full min-w-0 grid-cols-2 gap-4 self-stretch px-2">
       {cells.map((c) => (
         <div key={c.key} className="flex min-h-0 min-w-0 flex-col items-stretch gap-1">
           <span className="text-small text-faint">{c.label}</span>
@@ -143,10 +143,10 @@ function Screens({ values }: { values: Record<string, unknown> }) {
 function Steps({ values }: { values: Record<string, unknown> }) {
   const steps = texts(values.steps ?? values.items ?? values.list);
   return (
-    <ol data-draw="steps" className="flex h-full w-full flex-col justify-center gap-2 px-2">
+    <ol data-draw="steps" className="flex w-full min-w-0 flex-col justify-center gap-2 self-stretch px-2">
       {steps.map((s, i) => (
         <li key={`${s}-${i}`} data-step={i + 1}
-          className="flex min-h-10 min-w-0 items-center gap-3 rounded-full border border-control px-3 text-body text-fg">
+          className="flex max-h-16 min-h-10 min-w-0 flex-1 items-center gap-3 rounded-full border border-control px-4 text-lead text-fg">
           <span className="font-mono text-accent">{i + 1}</span>
           <span className="min-w-0 flex-1 truncate">{s}</span>
         </li>
@@ -155,29 +155,38 @@ function Steps({ values }: { values: Record<string, unknown> }) {
   );
 }
 
+/** One side of allowed and refused: a large mark, the side's name, then the story's own entries. */
+function Side({ side, entries }: { side: "allowed" | "refused"; entries: string[] }) {
+  const ok = side === "allowed";
+  return (
+    <div {...{ [`data-${side}`]: "" }}
+      className={`flex min-w-0 flex-col items-center justify-center gap-2 rounded-[10px] border px-3 py-4 ${
+        ok ? "border-accent/40 bg-accent/5" : "border-danger/40 bg-danger/5"}`}>
+      <span data-mark={side}
+        className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-2 text-[28px] leading-none ${
+          ok ? "border-accent text-accent" : "border-danger text-danger"}`}>
+        {ok ? "✓" : "✗"}
+      </span>
+      <span className={`font-mono text-small ${ok ? "text-accent" : "text-danger"}`}>{ok ? "Allowed" : "Refused"}</span>
+      <ul className="w-full min-w-0 space-y-1">
+        {entries.map((x, i) => (
+          <li key={`${x}-${i}`} className="break-words text-center text-title font-semibold text-fg">{x}</li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
 function AllowedRefused({ values }: { values: Record<string, unknown> }) {
   const allowed = texts(values.allowed ?? values.allow);
   const refused = texts(values.refused ?? values.deny ?? values.blocked);
+  // A side the story does not hold is not drawn; the other takes the whole width.
+  const both = allowed.length > 0 && refused.length > 0;
   return (
-    <div data-draw="allowed-refused" className="grid h-full w-full grid-cols-1 content-center gap-3 px-2 sm:grid-cols-2">
-      {allowed.length ? (
-        <ul data-allowed="" className="space-y-2">
-          {allowed.map((x) => (
-            <li key={x} className="flex items-center gap-2 text-body text-fg">
-              <span aria-hidden className="text-accent">✓</span>{x}
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      {refused.length ? (
-        <ul data-refused="" className="space-y-2">
-          {refused.map((x) => (
-            <li key={x} className="flex items-center gap-2 text-body text-fg">
-              <span aria-hidden className="text-danger">✗</span>{x}
-            </li>
-          ))}
-        </ul>
-      ) : null}
+    <div data-draw="allowed-refused"
+      className={`grid w-full min-w-0 gap-3 self-stretch px-2 ${both ? "grid-cols-2" : "grid-cols-1"}`}>
+      {allowed.length ? <Side side="allowed" entries={allowed} /> : null}
+      {refused.length ? <Side side="refused" entries={refused} /> : null}
     </div>
   );
 }
@@ -185,10 +194,10 @@ function AllowedRefused({ values }: { values: Record<string, unknown> }) {
 function ListStates({ values }: { values: Record<string, unknown> }) {
   const rows = rowsOf(values);
   return (
-    <ul data-draw="list-states" className="flex h-full w-full flex-col justify-center gap-2 px-2">
+    <ul data-draw="list-states" className="flex w-full min-w-0 flex-col justify-center gap-2 self-stretch px-2">
       {rows.map((r, i) => (
         <li key={`${r.label}-${i}`} data-row={i + 1}
-          className="flex min-w-0 items-center justify-between gap-2 rounded-[7px] border border-line-2 bg-bg px-3 py-2">
+          className="flex max-h-16 min-h-11 min-w-0 flex-1 items-center justify-between gap-2 rounded-[7px] border border-line-2 bg-bg px-3 py-2">
           <span className="truncate text-body text-fg">{r.label}</span>
           {r.state ? <span className="shrink-0 font-mono text-small text-accent">{r.state}</span> : null}
         </li>
@@ -201,17 +210,18 @@ function PageOutline({ values }: { values: Record<string, unknown> }) {
   const heads = texts(values.outline ?? values.sections ?? values.headings ?? values.items);
   const body = flat(values.body ?? values.title ?? values.page);
   return (
-    <div data-draw="page-outline" className="flex h-full min-h-[160px] w-full overflow-hidden rounded-[9px] border border-line bg-surface">
-      <ol data-outline="" className="w-1/3 space-y-1.5 border-r border-line-2 p-3">
+    <div data-draw="page-outline" className="flex min-h-[160px] w-full min-w-0 self-stretch overflow-hidden rounded-[9px] border border-line bg-surface">
+      <ol data-outline="" className="w-1/3 space-y-2 border-r border-line-2 p-4">
         {heads.map((h, i) => (
-          <li key={`${h}-${i}`} className={`truncate text-small ${i === 0 ? "text-accent" : "text-faint"}`}>{h}</li>
+          <li key={`${h}-${i}`} className={`truncate text-body ${i === 0 ? "text-accent" : "text-faint"}`}>{h}</li>
         ))}
       </ol>
-      <div className="flex min-w-0 flex-1 flex-col gap-2 p-3">
-        {body ? <span className="truncate text-body font-semibold text-fg">{body}</span> : null}
-        <span className="h-1.5 w-4/5 rounded-sm bg-fg-2" />
-        <span className="h-1.5 w-full rounded-sm bg-line-2" />
-        <span className="h-1.5 w-3/4 rounded-sm bg-line-2" />
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5 p-4">
+        {body ? <span className="truncate text-lead font-semibold text-fg">{body}</span> : null}
+        <span className="h-2 w-4/5 rounded-sm bg-fg-2" />
+        {["w-full", "w-3/4", "w-full", "w-5/6", "w-2/3"].map((w, i) => (
+          <span key={i} className={`h-2 rounded-sm bg-line-2 ${w}`} />
+        ))}
       </div>
     </div>
   );
@@ -233,8 +243,8 @@ export function ReleaseStoryPicture({ picture }: { picture: Picture }) {
   if (!pictureUsable(picture)) return null;
   const text = describePicture(picture);
   return (
-    <figure data-testid="story-picture" data-template={picture.template} className="m-0 flex h-full w-full min-w-0 flex-col">
-      <div aria-hidden className="flex h-full min-h-[220px] w-full flex-1 items-stretch rounded-[8px] bg-bg p-3">
+    <figure data-testid="story-picture" data-template={picture.template} className="m-0 flex w-full min-w-0 flex-col">
+      <div aria-hidden data-picture-area="" className="flex min-h-[220px] w-full flex-1 items-center justify-center rounded-[8px] bg-bg p-3">
         <Drawing picture={picture} />
       </div>
       <figcaption className="sr-only" data-testid="story-picture-text">{text}</figcaption>
