@@ -3,7 +3,8 @@
 Sabotage: drop the `running` early return in `start`, or stop tagging the call in `make_ask`,
 or stop passing the batch timeout to `chat.chat`, or drop the `mark_interrupted` call in
 main's lifespan, or skip `_draft_check`, or let `_merge` keep a ticket that left the release,
-or mark a live heartbeat interrupted; the matching test fails.
+or mark a live heartbeat interrupted, or drop the quiet-heartbeat check in `get_draft`, or lay
+every card `draft_cards` returns over the earlier ones in `run`; the matching test fails.
 """
 from __future__ import annotations
 
@@ -26,6 +27,8 @@ class FakeChat:
     def __init__(self):
         self.calls, self.tags, self.timeouts = 0, [], []
         self.only: set[str] | None = None
+        self.word = "Drafted"
+        self.fail_after: int | None = None
 
     def chat(self, *, system, context, question, timeout=None):
         import json
@@ -34,10 +37,12 @@ class FakeChat:
         self.calls += 1
         self.tags.append((llm_meter.feature_var.get(), llm_meter.project_var.get()))
         self.timeouts.append(timeout)
+        if self.fail_after is not None and self.calls > self.fail_after:
+            raise RuntimeError("model down")
         cards = []
         for n, key in enumerate(re.findall(r"<<<TICKET (\S+) \(data\)", question)):
-            cards.append({"ticket": key, "group": rs.UNDER_THE_HOOD, "title": f"Drafted {key}",
-                          "order": n})
+            cards.append({"ticket": key, "group": rs.UNDER_THE_HOOD,
+                          "title": f"{self.word} {key}", "order": n})
         return json.dumps({"cards": cards})
 
 
@@ -147,6 +152,137 @@ def test_a_restart_marks_a_running_draft_failed(client, auth, proj, db):
     row = db.query(ReleaseStoryDraft).one()
     assert row.state == "failed" and "restarted" in row.error
     assert runs.mark_interrupted(db) == 0
+
+
+def _quiet_card(ticket="GRPH-1"):
+    return {"ticket": ticket, "group": rs.UNDER_THE_HOOD, "title": "Finished before the restart",
+            "order": 0}
+
+
+def test_a_quick_restart_leaves_a_running_draft_failed_once_its_beat_is_old(
+        client, auth, proj, db, monkeypatch):
+    """The server comes back five seconds after the draft's last beat. The start leaves the
+    row alone (another worker could be writing it); a read after the beat has gone quiet says
+    failed and saves it, so nothing reads `running` for ever."""
+    from datetime import datetime, timedelta, timezone
+
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    began = datetime.now(timezone.utc)
+    db.add(ReleaseStoryDraft(project_id=proj, version=VERSION, state="running",
+                             cards=[_quiet_card()], edited=[], commits=[],
+                             heartbeat_at=began - timedelta(seconds=5)))
+    db.commit()
+    with TestClient(app):  # the new process starts while the last beat is still fresh
+        pass
+    url = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    assert client.get(url, headers=auth).json()["state"] == "running"
+    # the clock moves past the quiet limit and no worker has written a beat
+    monkeypatch.setattr(runs, "_now",
+                        lambda: began + timedelta(seconds=runs.STALE_SECONDS + 1))
+    got = client.get(url, headers=auth).json()
+    assert got["state"] == "failed" and "restarted" in got["error"]
+    assert got["finished_at"] is not None
+    assert [c["title"] for c in got["cards"]] == ["Finished before the restart"]
+    db.expire_all()
+    row = db.query(ReleaseStoryDraft).one()
+    assert row.state == "failed" and "restarted" in row.error  # saved, not only reported
+    assert client.get(url, headers=auth).json() == got
+
+
+def test_stopping_or_editing_a_draft_whose_worker_is_gone_answers_failed(
+        client, auth, proj, db, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    keys = _items(db, proj, 1, monkeypatch)
+    quiet = datetime.now(timezone.utc) - timedelta(seconds=runs.STALE_SECONDS + 5)
+    db.add(ReleaseStoryDraft(project_id=proj, version=VERSION, state="running",
+                             cards=[_quiet_card(keys[0])], edited=[], commits=[],
+                             heartbeat_at=quiet))
+    db.commit()
+    url = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    got = client.post(f"{url}/stop", headers=auth).json()
+    assert got["state"] == "failed" and got["stop_requested"] is False
+    assert [c["title"] for c in got["cards"]] == ["Finished before the restart"]
+    # it is no longer running, so a person can edit its cards
+    mine = {**_quiet_card(keys[0]), "title": "By a person"}
+    assert client.put(f"{url}/card", json={"card": mine}, headers=auth).status_code == 200
+
+
+def test_a_read_leaves_a_draft_with_a_fresh_beat_running(client, auth, proj, db):
+    from datetime import datetime, timedelta, timezone
+
+    fresh = datetime.now(timezone.utc) - timedelta(seconds=runs.STALE_SECONDS - 20)
+    db.add(ReleaseStoryDraft(project_id=proj, version=VERSION, state="running", cards=[],
+                             edited=[], commits=[], heartbeat_at=fresh))
+    db.commit()
+    url = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    assert client.get(url, headers=auth).json()["state"] == "running"
+    assert client.post(f"{url}/stop", headers=auth).json()["stop_requested"] is True
+    db.expire_all()
+    assert db.query(ReleaseStoryDraft).one().state == "running"
+
+
+def _first_draft(client, auth, proj, db, monkeypatch):
+    """A ready draft of 25 cards, each with the model's first text."""
+    _items(db, proj, 25, monkeypatch)
+    assert _start(client, auth, proj).status_code == 202
+    url = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    first = client.get(url, headers=auth).json()
+    assert first["state"] == "ready"
+    assert all(c["title"] == f"Drafted {c['ticket']}" for c in first["cards"])
+    return url, first
+
+
+@pytest.mark.parametrize("how,state", [("stop", "stopped"), ("failed batch", "partial"),
+                                       ("out of time", "timed_out")])
+def test_a_whole_redraft_cut_short_keeps_the_earlier_cards_it_did_not_reach(
+        client, auth, proj, db, fake, monkeypatch, how, state):
+    url, first = _first_draft(client, auth, proj, db, monkeypatch)
+    fake.word, fake.calls = "Again", 0
+    if how == "stop":
+        monkeypatch.setattr(runs, "_stop_requested", lambda _id: fake.calls >= 1)
+    elif how == "failed batch":
+        fake.fail_after = 1
+    else:
+        # the start, then the first batch's time check, begin and end; after that the
+        # 30 minutes are over
+        ticks = iter([0.0, 0.0, 0.0, 1.0])
+
+        def clock():
+            return next(ticks, float(rsd.TOTAL_SECONDS + 1))
+
+        real_run = runs.run
+        monkeypatch.setattr(runs, "run", lambda *a, **k: real_run(*a, **{**k, "clock": clock}))
+    assert _start(client, auth, proj).status_code == 202
+    got = client.get(url, headers=auth).json()
+    assert got["state"] == state
+    assert [c["ticket"] for c in got["cards"]] == [c["ticket"] for c in first["cards"]]
+    titles = [c["title"] for c in got["cards"]]
+    again = [t for t in titles if t.startswith("Again ")]
+    earlier = [t for t in titles if t.startswith("Drafted ")]
+    assert len(again) == 10  # the batch the model wrote this time
+    assert len(earlier) == 15  # the rest keep their earlier text, not the ticket title
+    assert not [t for t in titles if t.startswith("Ticket ")]
+
+
+def test_a_stopped_replace_everything_redraft_keeps_unreached_edited_cards_and_marks(
+        client, auth, proj, db, fake, monkeypatch):
+    url, first = _first_draft(client, auth, proj, db, monkeypatch)
+    early, late = first["cards"][2]["ticket"], first["cards"][20]["ticket"]
+    for n, t in ((2, early), (20, late)):
+        mine = {"ticket": t, "group": rs.UNDER_THE_HOOD, "title": "By a person", "order": n}
+        assert client.put(f"{url}/card", json={"card": mine}, headers=auth).status_code == 200
+    fake.word, fake.calls = "Again", 0
+    monkeypatch.setattr(runs, "_stop_requested", lambda _id: fake.calls >= 1)
+    assert _start(client, auth, proj, replace_edited=True).status_code == 202
+    got = client.get(url, headers=auth).json()
+    cards = {c["ticket"]: c for c in got["cards"]}
+    assert got["state"] == "stopped"
+    assert cards[early]["title"] == f"Again {early}"  # replaced, on the explicit yes
+    assert cards[late]["title"] == "By a person"  # the run never reached it
+    assert got["edited"] == [late]
 
 
 def test_redrafting_one_card_keeps_its_place_and_order(

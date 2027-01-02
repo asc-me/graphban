@@ -7,8 +7,10 @@ model is the project's own (`platform.resolve_chat`, the path other chat calls t
 tagged `release_story` so it is recorded with the other AI calls.
 
 The owning thread writes `heartbeat_at` while it runs. A `running` row whose heartbeat has gone
-quiet is a draft whose worker died; a worker start marks only those failed, so a draft still
-running in another worker is left alone.
+quiet is a draft whose worker died. A worker start marks only those failed, so a draft still
+running in another worker is left alone; a restart quicker than `STALE_SECONDS` finds the last
+beat still fresh, so every read, stop and edit checks again (`get_draft`) and saves the draft
+as failed once the beat is too old. No draft reads as running for ever.
 """
 # area: accounts
 from __future__ import annotations
@@ -43,6 +45,8 @@ BEAT_SECONDS = 5.0
 #: database delays a beat by seconds, and calling a live draft dead would start a second
 #: one beside it.
 STALE_SECONDS = 60.0
+#: What a draft whose worker is gone says in `error`.
+LOST = "the server restarted during the draft"
 
 
 class DraftInvalid(ValueError):
@@ -117,10 +121,15 @@ def _release_of(row: ReleaseStoryDraft) -> Release:
 
 
 def get_draft(db: Session, project_id: str, version: str) -> ReleaseStoryDraft:
+    """The saved draft. One still `running` with a heartbeat gone quiet is saved as failed
+    first, so a read, a stop or an edit never answers `running` for a draft nobody writes."""
     row = db.scalar(select(ReleaseStoryDraft).where(
         ReleaseStoryDraft.project_id == project_id, ReleaseStoryDraft.version == version))
     if row is None:
         raise errors.NotFound(f"no draft for release {version}")
+    if row.state == "running" and not _live(row):
+        _fail_lost(db, ReleaseStoryDraft.id == row.id)
+        db.refresh(row)
     return row
 
 
@@ -142,6 +151,25 @@ def _stale_clause(now: datetime):
     return or_(ReleaseStoryDraft.state != "running",
                ReleaseStoryDraft.heartbeat_at.is_(None),
                ReleaseStoryDraft.heartbeat_at < cutoff)
+
+
+def _fail_lost(db: Session, *where) -> int:
+    """Save as failed each `running` draft matching `where` whose heartbeat has gone quiet.
+
+    One statement that names the quiet heartbeat itself: a beat or a new start that lands
+    first leaves the row as it is. The cards saved so far are kept."""
+    now = _now()
+    cutoff = now - timedelta(seconds=STALE_SECONDS)
+    done = db.execute(
+        update(ReleaseStoryDraft)
+        .where(ReleaseStoryDraft.state == "running",
+               or_(ReleaseStoryDraft.heartbeat_at.is_(None),
+                   ReleaseStoryDraft.heartbeat_at < cutoff), *where)
+        .values(state="failed", error=LOST, finished_at=now),
+        execution_options={"synchronize_session": False},
+    )
+    db.commit()
+    return done.rowcount
 
 
 def start(db: Session, project_id: str, version: str, commits: list[str], *, started_by: str,
@@ -310,21 +338,20 @@ def run(draft_id: str, *, ticket: str | None = None, ask=None, clock=time.monoto
         out = rsd.draft_cards(entries, facts, ask, clock=clock, kept=kept,
                               should_stop=lambda: _stop_requested(draft_id),
                               on_progress=progress, on_batch=batch, source_texts=texts)
-        new = {c["ticket"]: c for c in out["cards"]}
         if ticket is not None and out["state"] != "ready":
             cards = _cap_large(_merge(base, {}, tickets), edited)
             _save(draft_id, cards=cards, cards_done=len(cards), state="failed",
                   error="the redraft failed", finished_at=_now(), heartbeat_at=_now())
             return
-        cards = _cap_large(_merge(base, new, tickets),
-                           [t for t in edited if t != ticket] if ticket else
-                           ([] if replace_edited else edited))
-        saved_edited = list(edited)
-        if ticket is not None:
-            saved_edited = [t for t in saved_edited if t != ticket]
-        elif replace_edited:
-            saved_edited = []
-        saved_edited = [t for t in saved_edited if t in live]
+        # Only what the model wrote in this run goes over the earlier cards. A ticket the run
+        # did not reach (stopped, out of time, a failed batch) keeps the card it already has,
+        # and gets a plain card only when it has none.
+        written = {t for t in finished if t not in kept}
+        new = {c["ticket"]: c for c in out["cards"]
+               if c["ticket"] in written or c["ticket"] not in old}
+        # A card a person edited stays marked until a new card for it is saved.
+        saved_edited = [t for t in edited if t in live and t not in written]
+        cards = _cap_large(_merge(base, new, tickets), saved_edited)
         _save(draft_id, cards=cards, cards_done=len(cards) if ticket is None else total,
               state=out["state"], edited=saved_edited, error="", finished_at=_now(),
               heartbeat_at=_now())
@@ -380,7 +407,8 @@ def _cap_large(cards: list[dict], edited: list[str]) -> list[dict]:
 
 
 def stop(db: Session, project_id: str, version: str) -> ReleaseStoryDraft:
-    """Ask a running draft to stop. It keeps what it has; the rest is plain cards."""
+    """Ask a running draft to stop. It keeps what it has: a ticket with no card yet gets a
+    plain one, and a ticket that already has a card keeps it."""
     row = get_draft(db, project_id, version)
     if row.state == "running":
         row.stop_requested = True
@@ -412,13 +440,4 @@ def mark_interrupted(db: Session) -> int:
 
     A draft whose heartbeat is still fresh is running in this or another worker and is left
     alone, so a worker start does not fail a draft the others are still writing."""
-    now = _now()
-    cutoff = now - timedelta(seconds=STALE_SECONDS)
-    rows = db.scalars(select(ReleaseStoryDraft).where(
-        ReleaseStoryDraft.state == "running",
-        or_(ReleaseStoryDraft.heartbeat_at.is_(None),
-            ReleaseStoryDraft.heartbeat_at < cutoff))).all()
-    for r in rows:
-        r.state, r.error, r.finished_at = "failed", "the server restarted during the draft", now
-    db.commit()
-    return len(rows)
+    return _fail_lost(db)
