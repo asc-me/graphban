@@ -129,7 +129,56 @@ def test_a_rule_not_the_section_asks_and_the_live_path_reads_prompt_issue(
     got = causes.summary(db, proj)
     trail = next(t for t in got["trails"] if t["gap"] == {"kind": "part", "key": "app:web"})
     assert trail["status"] == "traced" and trail["missing"] == []
-    assert trail["possible_cause"]["cause"] == causes.PROMPT_ISSUE
+    # One ticket missed it: the trail stands, the tag does not (GRPH-3733).
+    assert trail["possible_cause"]["cause"] == causes.SINGLE_MISS
+
+
+def _pt(key, ticket):
+    return {"gap": {"kind": "part", "key": key}, "tickets": [{"id": ticket}],
+            "possible_cause": {"cause": causes.PROMPT_ISSUE, "label": "Prompt issue",
+                               "possible": True, "missing": []}}
+
+
+def test_one_ticket_gives_no_prompt_issue_and_two_do():
+    needs = {("part", "a"): "spec", ("part", "b"): "spec", ("part", "c"): "label"}
+    one = [_pt("a", "T1")]
+    causes.limit_prompt_issues(one, needs)
+    assert one[0]["possible_cause"]["cause"] == causes.SINGLE_MISS
+    two = [_pt("a", "T1"), _pt("b", "T2")]
+    causes.limit_prompt_issues(two, needs)
+    assert [t["possible_cause"]["cause"] for t in two] == [causes.PROMPT_ISSUE] * 2
+    same = [_pt("a", "T1"), _pt("b", "T1")]
+    causes.limit_prompt_issues(same, needs)
+    assert {t["possible_cause"]["cause"] for t in same} == {causes.SINGLE_MISS}
+    diff = [_pt("a", "T1"), _pt("c", "T2")]
+    causes.limit_prompt_issues(diff, needs)
+    assert {t["possible_cause"]["cause"] for t in diff} == {causes.SINGLE_MISS}
+
+
+@pytest.mark.parametrize("step", ["range", "files", "prd_section", "instructions"])
+def test_removing_each_step_gives_no_cause_and_names_it(client, auth, key, proj, db,
+                                                        monkeypatch, step):
+    from app.models import StackFirstSeen
+
+    _mapped(monkeypatch)
+    _live_spec(client, auth, proj, SPEC_DRAWS_API + "- Keep auth-flow current.\n")
+    item = _traced_web(client, key, proj, db, section="Add a web. Keep auth-flow current.",
+                       ticket="draw auth-flow", instructions="build the web")
+    fs = db.query(StackFirstSeen).filter_by(key="app:web").one()
+    if step == "range":
+        db.delete(fs)
+    elif step == "files":
+        fs.files = []
+    elif step == "prd_section":
+        db.get(Item, item).baseline_at_claim = None
+    else:
+        db.query(Delegation).filter_by(item_id=item).delete()
+    db.commit()
+    got = causes.summary(db, proj)
+    t = next(t for t in got["trails"] if t["gap"] == {"kind": "part", "key": "app:web"})
+    assert t["possible_cause"]["cause"] == causes.UNKNOWN_CAUSE
+    assert t["possible_cause"]["missing"] and step in t["possible_cause"]["missing"][0]
+    assert got["counts"]["with_missing_step"] >= 1
 
 
 def test_a_rule_not_the_section_asks_and_unread_tickets_are_lost_in_split(

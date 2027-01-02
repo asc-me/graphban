@@ -230,12 +230,17 @@ PRD_GAP_LOST_IN_SPLIT = "prd_gap_lost_in_split"
 PROMPT_ISSUE = "prompt_issue"
 NONE = "none"
 UNKNOWN_CAUSE = "unknown"
+# One ticket missed it: the trail shows the miss, with no tag (GRPH-3733).
+SINGLE_MISS = "single_miss"
+# A prompt issue needs this many distinct tickets that missed the same thing.
+PROMPT_ISSUE_MIN_TICKETS = 2
 
 CAUSE_LABELS = {
     PRD_GAP_LEFT_OUT: "PRD gap: left out",
     PRD_GAP_LOST_IN_SPLIT: "PRD gap: lost when it was split into tickets",
     PROMPT_ISSUE: "Prompt issue",
     NONE: "None. The trail says the agent was told",
+    SINGLE_MISS: "One ticket missed it: not enough to call a prompt issue",
 }
 
 # What a label gap should have carried: the tokens the diagram format defines.
@@ -337,6 +342,24 @@ def gap_needs(db: Session, project_id: str, mat=None, lab=None) -> dict[tuple[st
     return need
 
 
+def limit_prompt_issues(trails: list[dict], needs: dict[tuple[str, str], str]) -> None:
+    """A prompt issue is shown only when two or more tickets missed the same thing (the spec
+    a part or connection should have cited, or the security labels). One miss keeps its trail
+    and loses the tag. Each gap keeps at most one possible cause. Edits `trails` in place."""
+    who: dict[str, set[str]] = {}
+    for t in trails:
+        if t["possible_cause"]["cause"] == PROMPT_ISSUE and t["tickets"]:
+            need = needs.get((t["gap"]["kind"], t["gap"]["key"]), "spec")
+            who.setdefault(need, set()).add(t["tickets"][0]["id"])
+    for t in trails:
+        pc = t["possible_cause"]
+        if pc["cause"] != PROMPT_ISSUE:
+            continue
+        need = needs.get((t["gap"]["kind"], t["gap"]["key"]), "spec")
+        if len(who.get(need, ())) < PROMPT_ISSUE_MIN_TICKETS:
+            pc.update(cause=SINGLE_MISS, label=CAUSE_LABELS[SINGLE_MISS])
+
+
 def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
     """Every gap's trail, its possible cause, and the counts the Specs page shows.
     `with_missing_step` is how many trails name a missing step, so recording that has stopped
@@ -353,6 +376,7 @@ def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
         terms = needed_terms(db, project_id, needs[(k, key)], specs=specs)
         t["possible_cause"] = cause_of(db, t, terms, rule_asks=rules_ask(rul, terms))
         trails.append(t)
+    limit_prompt_issues(trails, needs)
     by: dict[str, int] = {}
     for t in trails:
         c = t["possible_cause"]["cause"]
