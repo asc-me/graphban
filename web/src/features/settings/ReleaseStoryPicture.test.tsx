@@ -2,7 +2,7 @@ import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 
 import type { PictureTemplate } from "@/lib/types";
-import { ReleaseStoryPicture, describePicture } from "./ReleaseStoryPicture";
+import { ReleaseStoryPicture, describePicture, pictureUsable } from "./ReleaseStoryPicture";
 
 afterEach(cleanup);
 
@@ -46,4 +46,21 @@ it.each(Object.keys(DRAW) as PictureTemplate[])("draws the %s template as its ow
   if (template === "steps") {
     expect(container.querySelectorAll("[data-step]").length).toBe(2);
   }
+});
+
+it.each(Object.keys(DRAW) as PictureTemplate[])("draws nothing for %s when its values are missing", (template) => {
+  for (const values of [{}, { before: "", after: null, steps: [], allowed: [], items: [], outline: [] }]) {
+    const picture = { template, values };
+    expect(pictureUsable(picture)).toBe(false);
+    const { container } = render(<ReleaseStoryPicture picture={picture} />);
+    expect(container.innerHTML).toBe("");
+    cleanup();
+  }
+});
+
+it("does not invent a zero bar or filler words", () => {
+  expect(pictureUsable({ template: "before_after_bars", values: { before: 5 } })).toBe(false);
+  const { container } = render(<ReleaseStoryPicture picture={{ template: "allowed_refused", values: { allowed: ["read"] } }} />);
+  expect(container.querySelector("[data-refused]")).toBeNull();
+  expect(container.querySelector("[data-draw]")?.textContent ?? "").not.toMatch(/refused/i);
 });
