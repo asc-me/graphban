@@ -14,7 +14,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import errors
-from app.models import Agent, Document, Item, SpecFinding, SpecReview, SpecReviewSetting
+from app.models import (Agent, Document, Item, SpecChangeVerdict, SpecFinding, SpecReview,
+                        SpecReviewLevel, SpecReviewSetting, SpecVerdictAcceptance)
 from app.services import citations as cites
 from app.services import documents as docs
 from app.services import items as items_svc
@@ -315,7 +316,7 @@ def finding_view(f: SpecFinding, *, details: bool = False) -> dict:
     out = {"id": f.id, "severity": f.severity, "summary": f.summary, "item_id": f.item_id,
            "spec_part": f.spec_part, "confirmation": f.confirmation,
            "recommendation": f.recommendation, "state": effective_state(f),
-           "fixed_by_item": f.fixed_by_item, "accepted_by": f.accepted_by,
+           "fixed_by_item": f.fixed_by_item, "rating": f.rating, "accepted_by": f.accepted_by,
            "accepted_reason": f.accepted_reason,
            "accepted_until": f.accepted_until.isoformat() if f.accepted_until else None}
     if details:
@@ -558,3 +559,188 @@ def waiting(db: Session, *, project_id: str) -> dict:
         if newest is None or newest.spec_version != version:
             wanted.append({"slug": slug, "spec_version": version})
     return {"wanted": wanted}
+
+
+# GRPH-3476 (P165): advise first, then block.
+LEVELS = ("off", "advise", "enforce")
+RATINGS = ("right", "wrong", "not useful")
+HOLDING = ("critical", "high")
+
+
+def _is_person(actor: str) -> bool:
+    return bool(actor) and not actor.startswith(("agent:", "key:"))
+
+
+def review_level(db: Session, project_id: str) -> str:
+    """The project's level. Without a row it is `advise`: nothing is refused."""
+    row = db.scalars(select(SpecReviewLevel).where(
+        SpecReviewLevel.project_id == project_id)).first()
+    return row.level if row is not None else "advise"
+
+
+def rating_counts(db: Session, project_id: str) -> dict:
+    """How often the reviewer was right, by a person's marks: what the choice to enforce rests on."""
+    counts = {"right": 0, "wrong": 0, "not useful": 0, "unrated": 0}
+    for rating in db.scalars(select(SpecFinding.rating).where(
+            SpecFinding.project_id == project_id)):
+        counts[rating if rating in RATINGS else "unrated"] += 1
+    return counts
+
+
+def level_view(db: Session, project_id: str) -> dict:
+    row = db.scalars(select(SpecReviewLevel).where(
+        SpecReviewLevel.project_id == project_id)).first()
+    return {"level": row.level if row is not None else "advise",
+            "source": "person" if row is not None else "default",
+            "set_by": row.set_by if row is not None else None,
+            "set_at": row.set_at.isoformat() if row is not None and row.set_at else None,
+            "ratings": rating_counts(db, project_id)}
+
+
+def set_review_level(db: Session, *, project_id: str, level: str, actor: str,
+                     role: str | None) -> dict:
+    """A person of the project's owner or admin role sets off, advise or enforce."""
+    if level not in LEVELS:
+        raise errors.Validation(f"level is one of {', '.join(LEVELS)}")
+    if not _is_person(actor):
+        raise NotPermitted("an agent cannot set the security review level: only a person does")
+    if role not in ("owner", "admin"):
+        raise NotPermitted("only the project's owner or an admin sets the security review level")
+    row = db.scalars(select(SpecReviewLevel).where(
+        SpecReviewLevel.project_id == project_id)).first()
+    if row is None:
+        row = SpecReviewLevel(id=f"SRL-{uuid.uuid4().hex[:12]}", project_id=project_id)
+        db.add(row)
+    row.level, row.set_by, row.set_at = level, actor, datetime.now(timezone.utc)
+    db.commit()
+    return level_view(db, project_id)
+
+
+def rate_finding(db: Session, *, project_id: str, slug: str, finding_id: str, rating: str,
+                 actor: str) -> dict:
+    """A person marks a finding right, wrong or not useful. An agent cannot."""
+    f = db.get(SpecFinding, finding_id)
+    if f is None or f.project_id != project_id or f.slug != docs._spec_slug(slug):
+        raise errors.NotFound(f"finding not found: {finding_id}")
+    if not _is_person(actor):
+        raise NotPermitted("an agent cannot rate a finding: only a person does")
+    if rating not in RATINGS:
+        raise errors.Validation(f"rating is one of {', '.join(RATINGS)}")
+    f.rating, f.rated_by = rating, actor
+    db.commit()
+    return finding_view(f)
+
+
+def approval_holds(db: Session, *, project_id: str, slug: str) -> list[str]:
+    """What holds approving this spec. Empty unless the project is at enforce.
+
+    An open critical or high finding holds it; so does a required review that was not made on
+    the newest version, because a review that failed, timed out or had no model is never a
+    pass. Medium and low findings hold nothing; an accepted risk is not open."""
+    if review_level(db, project_id) != "enforce":
+        return []
+    slug = docs._spec_slug(slug)
+    holds: list[str] = []
+    for f in db.scalars(select(SpecFinding).where(
+            SpecFinding.project_id == project_id, SpecFinding.slug == slug,
+            SpecFinding.severity.in_(HOLDING))):
+        if effective_state(f) == "open":
+            holds.append(f"open {f.severity} finding {f.id}: {f.summary}")
+    if review_setting(db, project_id=project_id, slug=slug)["required"]:
+        rows = docs._spec_rows(db, project_id, slug)
+        newest = db.scalars(select(SpecReview).where(
+            SpecReview.project_id == project_id, SpecReview.slug == slug
+        ).order_by(SpecReview.created_at.desc())).first()
+        if rows and (newest is None or newest.spec_version != docs.spec_label(rows[-1])):
+            holds.append("the required security review has not been made on this version "
+                         "(not reviewed — a review that failed or had no model is not a pass)")
+    return holds
+
+
+def require_approval_clear(db: Session, *, project_id: str, slug: str) -> None:
+    holds = approval_holds(db, project_id=project_id, slug=slug)
+    if holds:
+        raise errors.Refused(
+            409, f"approving {docs._spec_slug(slug)} is held at enforce: " + "; ".join(holds),
+            rule_id="spec_review.approval_held",
+            hint="fix or correct the finding, or the project's owner or an admin accepts the "
+                 "risk with a reason and an end date")
+
+
+def _accepted(db: Session, project_id: str, slug: str, rule: str, now: datetime) -> bool:
+    for a in db.scalars(select(SpecVerdictAcceptance).where(
+            SpecVerdictAcceptance.project_id == project_id, SpecVerdictAcceptance.slug == slug,
+            SpecVerdictAcceptance.rule == rule)):
+        until = _utc(a.until)
+        if until is not None and until > now:
+            return True
+    return False
+
+
+def accept_verdict_risk(db: Session, *, project_id: str, slug: str, rule: str, reason: str,
+                        until: datetime | None, actor: str, role: str | None) -> dict:
+    """The owner or an admin goes ahead past a rule that differs, whichever of spec and code
+    is wrong. Needs a reason and an end date; never an agent."""
+    if not _is_person(actor):
+        raise NotPermitted("an agent cannot accept a risk: only a person does")
+    if role not in ("owner", "admin"):
+        raise NotPermitted("only the project's owner or an admin accepts a risk")
+    if not (reason or "").strip() or not (rule or "").strip():
+        raise errors.Validation("an accepted risk names the rule and gives a reason")
+    now = datetime.now(timezone.utc)
+    until = _utc(until)
+    if until is None or until <= now:
+        raise errors.Validation("an accepted risk needs an end date in the future")
+    if until > now + timedelta(days=MAX_CRITICAL_HIGH_DAYS):
+        raise errors.Validation(f"an end date is at most {MAX_CRITICAL_HIGH_DAYS} days away")
+    db.add(SpecVerdictAcceptance(
+        id=f"SVA-{uuid.uuid4().hex[:12]}", project_id=project_id,
+        slug=docs._spec_slug(slug), rule=rule.strip(), accepted_by=actor,
+        reason=reason.strip(), until=until))
+    db.commit()
+    return {"slug": docs._spec_slug(slug), "rule": rule.strip(), "accepted_by": actor,
+            "reason": reason.strip(), "until": until.isoformat()}
+
+
+def _differs_holds(db: Session, project_id: str, rows, now: datetime) -> list[str]:
+    holds: list[str] = []
+    for row in rows:
+        for v in row.verdicts or []:
+            if v.get("verdict") == "differs" and not _accepted(
+                    db, project_id, row.slug, v.get("rule", ""), now):
+                holds.append(f"{row.slug}: rule {v.get('rule')!r} differs "
+                             f"({v.get('wrong')} is wrong) at {v.get('code_location')}")
+    return holds
+
+
+def signoff_holds(db: Session, *, project_id: str, commit: str | None) -> list[str]:
+    """What holds signing off a change at `commit`: a stored verdict of `differs` with no
+    accepted risk. Empty unless the project is at enforce. `not verified` holds nothing here.
+
+    Commits are compared with `same_commit`, so a 12-character SHA matches a stored 40-character
+    one. A missing commit at enforce still holds when the project has an open `differs`:
+    omitting the revision must not read as a clean sign-off."""
+    if review_level(db, project_id) != "enforce":
+        return []
+    now = datetime.now(timezone.utc)
+    rows = list(db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id)))
+    named = (commit or "").strip()
+    if not named:
+        holds = _differs_holds(db, project_id, rows, now)
+        if holds:
+            return ["sign-off at enforce names the reviewed commit"] + holds
+        return []
+    matched = [row for row in rows if items_svc.same_commit(row.commit, named)]
+    return _differs_holds(db, project_id, matched, now)
+
+
+def require_signoff_clear(db: Session, *, project_id: str, item_key: str,
+                          commit: str | None) -> None:
+    holds = signoff_holds(db, project_id=project_id, commit=commit)
+    if holds:
+        raise errors.Refused(
+            409, f"{item_key} is held at enforce: " + "; ".join(holds),
+            rule_id="spec_review.signoff_held",
+            hint="the project's owner or an admin accepts the risk with a reason and an end "
+                 "date, or the code or the spec is corrected")

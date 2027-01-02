@@ -1147,6 +1147,11 @@ def accept_spec(
     rows = _spec_rows(db, project_id, slug)
     if not rows:
         raise errors.NotFound(f"system spec not found: {slug}")
+    from app.services import spec_reviews as reviews_svc
+
+    # GRPH-3476: at enforce, an open critical or high finding or a missing required review
+    # holds the approval; at advise or off nothing is refused.
+    reviews_svc.require_approval_clear(db, project_id=project_id, slug=slug)
     ideas = _idea_rows(rows)
     if not ideas:
         top = rows[-1]

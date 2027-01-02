@@ -553,6 +553,26 @@ RULES: tuple[Rule, ...] = _GITOPS_RULES + (
          "(GRPH-3467).",
          "enforced", _src("app/services/spec_reviews.py", "_reviewer_standing"), "code",
          risk="standard"),
+    Rule("spec_review.approval_held", "build", "At enforce, a critical or high finding holds a spec's approval",
+         "Accepting a system spec is refused while the project's security review level is "
+         "enforce and the spec has an open critical or high finding or a required review not "
+         "made on its newest version. Medium and low findings hold nothing; at advise nothing "
+         "is refused; an accepted risk releases it (GRPH-3476).",
+         "enforced", _src("app/services/spec_reviews.py", "require_approval_clear"), "code",
+         risk="standard"),
+    Rule("spec_review.signoff_held", "build", "At enforce, a verdict of differs holds sign-off",
+         "sign_off is refused while the project's security review level is enforce and a "
+         "stored change verdict of differs at the reviewed commit has no accepted risk "
+         "(GRPH-3476).",
+         "enforced", _src("app/services/spec_reviews.py", "require_signoff_clear"), "code",
+         risk="standard"),
+    Rule("spec_review.person_only", "build",
+         "Only a person sets the level, rates a finding or accepts a risk",
+         "Setting the security review level, accepting the risk of a rule that differs, and "
+         "marking a finding are refused to an agent, and the first two to anyone but the "
+         "project's owner or an admin (GRPH-3476).",
+         "enforced", _src("app/routers/specs.py", "put_review_level"), "code",
+         risk="standard"),
     Rule("spec_review.final_check_needs_write", "build",
          "Recording a final check needs project write",
          "POST /api/prds/{id}/final-check is refused to a key that can read the PRD's project "

@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.4.0"
+version = "2.4.2"
 
 [[task]]
 id = "review-take_last-defect"
@@ -202,7 +202,7 @@ def squeeze(s):
 
 
 def truncate(s, n):
-    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    """Shorten a long string with an ellipsis."""
     if len(s) < n:
         return s
     return s[:n - 3] + '...'
@@ -230,12 +230,12 @@ import re
 
 
 def squeeze(s):
-    """Collapse every run of whitespace into one space and strip the ends."""
-    return re.sub(' +', ' ', s).strip()
+    """Collapse runs of spaces into one space."""
+    return re.sub(' +', ' ', s)
 
 
 def truncate(s, n):
-    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    """Return strings of at most n characters unchanged. Shorten longer ones with an ellipsis."""
     if len(s) <= n:
         return s
     return s[:n - 3] + '...'
@@ -508,12 +508,12 @@ import re
 
 
 def squeeze(s):
-    """Collapse every run of whitespace into one space and strip the ends."""
-    return re.sub(' +', ' ', s).strip()
+    """Collapse runs of spaces into one space."""
+    return re.sub(' +', ' ', s)
 
 
 def truncate(s, n):
-    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    """Shorten a long string with an ellipsis."""
     if len(s) < n:
         return s
     return s[:n - 3] + '...'
@@ -1014,12 +1014,12 @@ import re
 
 
 def squeeze(s):
-    """Collapse every run of whitespace into one space and strip the ends."""
-    return re.sub(' +', ' ', s).strip()
+    """Collapse runs of spaces into one space."""
+    return re.sub(' +', ' ', s)
 
 
 def truncate(s, n):
-    """`s` if it fits in `n` characters, else its first n-3 characters plus '...'."""
+    """Shorten a long string with an ellipsis."""
     if len(s) < n:
         return s
     return s[:n - 3] + '...'
