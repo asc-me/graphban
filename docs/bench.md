@@ -403,6 +403,21 @@ Any string inside a row may be null. Before the snapshot is returned, a scrub pa
 string that carried an API key, an agent id, a person's or org's name, or an absolute path from
 the machine that ran the bench, and lists where under `redacted`, never what it held.
 
+## Is a model ready?
+
+`GET /api/bench/readiness?vendor=V&model=M` says, for each role, `ready`, `ready with limits`,
+`not ready` or `not measured`, with the reason. Only full runs count.
+
+- **Builder**: at least 80% of runs pass and the score is no more than 10 points below Sonnet on
+  the tasks where both models have a counted run, on the same suite version. It needs 5 counted
+  tasks at each size, 5 shared tasks at each size, and 5 data safety (G2) tasks; fewer is
+  `not measured` and the reason names what is short. Failing G2 makes it `ready with limits`.
+  G1 and G3 are shown but never change the state.
+- **Reviewer**: catches at least 80% of seeded defects and sends back no more than 20% of clean
+  changes, with at least 5 counted defect tasks and 5 counted clean tasks. Real review results
+  are returned separately and never change the state.
+- **Planner**: averages at least 80% on each of the four checks, over at least 5 tasks.
+
 ## Outside studies
 
 A study is a measurement someone else ran, such as a lab comparing models on its own jobs.
