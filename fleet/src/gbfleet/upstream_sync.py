@@ -1983,7 +1983,25 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         tests_text = "no CI and no test command; waiting for a person"
         status_reason = tests_text
 
-    if tests_passed is True and not auto_merge:
+    # A repository with CI never merges our branch into the update PR. When the only
+    # integration conflicts are files whose target version we sent, no ticket is filed
+    # and nothing is pushed, so without this the PR stays conflicting and CI keeps
+    # reading as pending. Name the conflicting files and wait for a person (GRPH-3743).
+    integration_blocker = ""
+    has_ci = (ci_state in _REPO_CI_STATES or early_state in _REPO_CI_STATES)
+    if (integration_kept and has_ci
+            and _is_ancestor(repo_path, integration_head, head) is not True):
+        integration_blocker = (
+            "our branch conflicts with the update in "
+            + ", ".join(integration_kept)
+            + "; waiting for a person to resolve it"
+        )
+
+    if integration_blocker:
+        tests_passed = None
+        waiting_person = True
+        status_reason = integration_blocker
+    elif tests_passed is True and not auto_merge:
         waiting_person = True
         status_reason = "tests passed; waiting for a person to merge"
     elif no_ci and not command:
