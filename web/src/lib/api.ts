@@ -1253,6 +1253,18 @@ export const api = {
       `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
       { method: "POST", body: JSON.stringify(body) },
     ),
+  /** GRPH-3567, P170: a signed-in person presses Send on one exact prepared preview. */
+  sendContributionRequest: (
+    projectId: string,
+    contributionId: string,
+    repo: string,
+    commit: string,
+    previewId: string,
+  ) =>
+    request<ContributionRequest>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests/${encodeURIComponent(contributionId)}/send`,
+      { method: "POST", body: JSON.stringify({ repo, commit, preview_id: previewId }) },
+    ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>
     request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),

@@ -12,6 +12,7 @@ the server can show the preview and remember what was sent.
 from __future__ import annotations
 
 import fnmatch
+import json
 import os
 import re
 import shutil
@@ -753,7 +754,10 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
         return {
             "repo": str(setting.get("repo") or request.get("repo") or ""),
             "branch": branch,
+            "commit": new_sha,
             "target_commit": target_commit,
+            "target_repo": target_repo,
+            "target_branch": target_branch,
             "files": files,
             "size": size,
             "title": title,
@@ -768,6 +772,325 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
     finally:
         _git(repo, "worktree", "remove", "--force", str(worktree))
         shutil.rmtree(parent, ignore_errors=True)
+
+
+def _gh(repo_path: Path | str, *args: str, timeout: float = 30.0):
+    """The local `gh` login on this machine; tests replace this helper."""
+    return upstream_sync._gh(repo_path, *args, timeout=timeout)
+
+
+#: Contribution methods whose finished work is sent to a target by PR.
+SENDING_METHODS = ("fork", "shared")
+
+
+def opening_refusal(request: dict, setting: dict) -> str:
+    """Why this prepared contribution may not be opened now, or "" when it may.
+
+    The watcher opens exactly the preview a signed-in person sent: the server must say it
+    is approved, the repository setting must still send to a target, and the branch,
+    prepared commit, target commit, title, description and target must all still match
+    the stored Send snapshot. There is no fallback target from the request: a removed or
+    non-sending setting refuses opening. A preview that changed after Send is not opened
+    until a person presses Send again.
+    """
+    approval = request.get("approval")
+    preview = request.get("preview")
+    if not isinstance(approval, dict) or not approval.get("by") or not approval.get("at"):
+        return "not approved by a person"
+    if not isinstance(preview, dict):
+        return "no prepared preview"
+    if str(approval.get("branch") or "") != str(preview.get("branch") or ""):
+        return "the prepared branch differs from what was approved"
+    if str(approval.get("commit") or "") != str(preview.get("commit") or ""):
+        return "the prepared commit differs from what was approved"
+    if str(approval.get("target_commit") or "") != str(preview.get("target_commit") or ""):
+        return "the target commit differs from what was approved"
+    if str(approval.get("title") or "") != str(preview.get("title") or ""):
+        return "the title differs from what was approved"
+    if str(approval.get("description") or "") != str(preview.get("description") or ""):
+        return "the description differs from what was approved"
+    if not approval.get("preview_id") or approval["preview_id"] != preview.get("preview_id"):
+        return "the preview changed since it was approved"
+    preview_target_repo = str(preview.get("target_repo") or "")
+    if preview_target_repo and str(approval.get("target_repo") or "") != preview_target_repo:
+        return "the target repository differs from what was approved"
+    if not isinstance(setting, dict) or setting.get("method") not in SENDING_METHODS:
+        return "the contribution setting does not send to a target"
+    target_repo = str(setting.get("target_repo") or "")
+    if not target_repo:
+        return "the contribution setting has no target repository"
+    if str(approval.get("target_repo") or "") != target_repo:
+        return "the target repository differs from what was approved"
+    setting_branch = str(setting.get("target_branch") or "")
+    approved_target_branch = str(approval.get("target_branch") or "")
+    preview_target_branch = str(preview.get("target_branch") or "")
+    if setting_branch:
+        if approved_target_branch != setting_branch:
+            return "the target branch differs from what was approved"
+    elif not approved_target_branch:
+        return "the contribution setting has no target branch"
+    if (
+        preview_target_branch
+        and approved_target_branch
+        and preview_target_branch != approved_target_branch
+    ):
+        return "the target branch differs from what was approved"
+    if request.get("approved") is not True:
+        return "the preview is not approved"
+    return ""
+
+
+def _pr_refusal(detail: str) -> str:
+    text = str(detail or "").strip()
+    return f"the target pull request could not be opened: {text[:200]}"
+
+
+def _pr_row_matches(
+    row: dict, *, branch: str, commit: str, base: str, title: str, description: str,
+) -> bool:
+    head = row.get("head") if isinstance(row.get("head"), dict) else {}
+    base_ref = row.get("base") if isinstance(row.get("base"), dict) else {}
+    return (
+        str(head.get("ref") or "") == branch
+        and str(head.get("sha") or "") == commit
+        and str(base_ref.get("ref") or "") == base
+        and row.get("title") == title
+        and (row.get("body") or "") == description
+    )
+
+
+def _existing_pr(
+    repo_path: Path | str, target_repo: str, head: str, *, branch: str,
+    commit: str, base: str, title: str, description: str,
+) -> tuple[int, str] | None:
+    """An existing PR for this exact approved branch commit, open or closed.
+
+    Looks at all states so a lost opened report plus a closed or merged PR never opens a
+    second one. The head branch, commit, base, title and body must match the approval.
+    """
+    slug = upstream_sync._github_slug(target_repo)
+    if not slug:
+        raise ContributeError("the target is not a github.com repository")
+    done = _gh(
+        repo_path, "api",
+        f"repos/{slug}/pulls?state=all&head={head}", timeout=30.0,
+    )
+    if done is None:
+        raise ContributeError("gh could not be run to look for a pull request")
+    if done.returncode != 0:
+        said = (getattr(done, "stderr", "") or getattr(done, "stdout", "") or "").strip()
+        raise ContributeError(_pr_refusal(said.splitlines()[-1] if said else "gh failed"))
+    try:
+        rows = json.loads(done.stdout or "[]")
+    except ValueError as exc:
+        raise ContributeError("the pull request lookup was not readable") from exc
+    if not isinstance(rows, list):
+        raise ContributeError("the pull request lookup was not readable")
+    seen_head = False
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        head_info = row.get("head") if isinstance(row.get("head"), dict) else {}
+        if str(head_info.get("ref") or "") != branch:
+            continue
+        seen_head = True
+        number = row.get("number")
+        url = str(row.get("html_url") or "").strip()
+        if (
+            _pr_row_matches(row, branch=branch, commit=commit, base=base,
+                            title=title, description=description)
+            and isinstance(number, int)
+            and not isinstance(number, bool)
+            and number > 0
+            and url
+        ):
+            return number, url
+    if seen_head:
+        raise ContributeError(
+            "a pull request from this branch exists with a different commit, base "
+            "branch, title or description than the approved preview; not opening another"
+        )
+    return None
+
+
+def _create_pr(
+    repo_path: Path | str, target_repo: str, *, head: str, base: str, title: str,
+    description: str,
+) -> tuple[int, str]:
+    slug = upstream_sync._github_slug(target_repo)
+    if not slug:
+        raise ContributeError("the target is not a github.com repository")
+    args = [
+        "api", "-X", "POST", f"repos/{slug}/pulls",
+        "-f", f"title={title}",
+        "-f", f"head={head}",
+        "-f", f"base={base}",
+        "-f", f"body={description}",
+    ]
+    done = _gh(repo_path, *args, timeout=30.0)
+    if done is None:
+        raise ContributeError("gh could not be run to open the pull request")
+    if done.returncode != 0:
+        said = (getattr(done, "stderr", "") or getattr(done, "stdout", "") or "").strip()
+        raise ContributeError(
+            _pr_refusal(said.splitlines()[-1] if said else "gh failed"))
+    try:
+        made = json.loads(done.stdout or "{}")
+    except ValueError as exc:
+        raise ContributeError("the opened pull request reply was not readable") from exc
+    if not isinstance(made, dict):
+        raise ContributeError("the opened pull request reply was not readable")
+    number = made.get("number")
+    url = str(made.get("html_url") or "").strip()
+    if isinstance(number, bool) or not isinstance(number, int) or number < 1 or not url:
+        raise ContributeError("gh reported success without a pull request number and link")
+    return number, url
+
+
+def _push_contribution_branch(
+    repo_path: Path | str, branch: str, target_commit: str, commit: str,
+) -> None:
+    """Push the exact approved commit to origin's branch after checking its parent.
+
+    The local branch may have moved since Send; pushing `<commit>:refs/heads/<branch>`
+    sends the approved commit itself, and refuses unless that commit exists and is one
+    commit whose only parent is the approved target commit.
+    """
+    verify = _git(repo_path, "rev-list", "--parents", "-n", "1", commit)
+    if verify.returncode != 0:
+        raise ContributeError("the approved prepared commit is not in this checkout")
+    parts = (verify.stdout or "").strip().split()
+    if len(parts) != 2 or parts[0] != commit or parts[1] != target_commit:
+        raise ContributeError(
+            "the approved prepared commit is not one commit on the approved target commit")
+    from .worktree import git_env
+
+    done = _git(
+        repo_path, "push", "--quiet", "--force", "origin",
+        f"{commit}:refs/heads/{branch}",
+        env=git_env(repo_path), timeout=120.0,
+    )
+    if done.returncode != 0:
+        said = (done.stderr or done.stdout or "").strip()
+        raise ContributeError(
+            f"the prepared branch could not be pushed: {said.splitlines()[-1][:160] if said else 'git push failed'}")
+
+
+def _open_pr_for_request(
+    repo_path: Path | str, request: dict, setting: dict, *, origin: str,
+) -> tuple[int, str]:
+    approval = request.get("approval") or {}
+    # Open against the approved target stored with the preview, never the setting's.
+    target_repo = str(approval.get("target_repo") or "")
+    target_branch = str(approval.get("target_branch") or "")
+    if not target_repo:
+        raise ContributeError("the approved preview has no target repository")
+    if not target_branch:
+        raise ContributeError("the approved preview has no target branch")
+    branch = str(approval.get("branch") or "")
+    commit = str(approval.get("commit") or "")
+    target_commit = str(approval.get("target_commit") or "")
+    if not branch or not commit or not target_commit:
+        raise ContributeError("the approved preview is missing its branch or commits")
+    origin_slug = str(origin or "")
+    target_slug = upstream_sync._github_slug(target_repo)
+    if not target_slug:
+        raise ContributeError("the target is not a github.com repository")
+    if origin_slug == target_slug:
+        head = branch
+    else:
+        fork_owner = origin_slug.split("/")[1] if len(origin_slug.split("/")) >= 3 else ""
+        if not fork_owner:
+            raise ContributeError("the checkout's origin does not name a GitHub fork")
+        head = f"{fork_owner}:{branch}"
+    title = str(approval.get("title") or "")
+    description = str(approval.get("description") or "")
+    existing = _existing_pr(
+        repo_path, target_repo, head, branch=branch, commit=commit, base=target_branch,
+        title=title, description=description,
+    )
+    if existing is not None:
+        return existing
+    _push_contribution_branch(repo_path, branch, target_commit, commit)
+    return _create_pr(
+        repo_path, target_repo, head=head, base=target_branch,
+        title=title, description=description,
+    )
+
+
+def _report_opening_problem(
+    client, *, request_id: str, repo: str, problem: str, project_id: str,
+    log: Callable[[str], None],
+) -> None:
+    """Best-effort plain problem report, so the page stops waiting for ever."""
+    try:
+        client.post_contribution_opening_problem(
+            request_id=request_id, repo=repo, problem=str(problem)[:500],
+            project_id=project_id,
+        )
+    except Exception as post_exc:  # noqa: BLE001 — a problem report never stops the others
+        log(f"watcher: contribution {request_id} opening problem was not reported "
+            f"({post_exc})")
+
+
+def open_approved(client, *, repo: Path | str, project_id: str = "",
+                  log: Callable[[str], None] = print) -> list[str]:
+    """Open the target pull request for every prepared contribution a person sent.
+
+    The watcher opens exactly the stored approved preview from the local `gh` login and
+    reports the resulting PR number and link. A preview that changed after Send is left
+    alone until a person presses Send again. A repeated cycle finds the existing PR rather
+    than opening a second one.
+    """
+    origin = upstream_sync.local_origin(repo)
+    if not origin:
+        log(f"watcher: no origin under {repo}; no contribution to open")
+        return []
+    project = _project_id(client, project_id)
+    got = client.get_contribution_requests(project, repo=origin, status="prepared")
+    rows = [row for row in (got.get("requests") or []) if isinstance(row, dict)]
+    if not rows:
+        return []
+    settings = client.get_contributions(project, repo=origin).get("contributions") or []
+    setting = settings[0] if settings else {}
+    opened: list[str] = []
+    for request in rows:
+        request_id = str(request.get("id") or "")
+        if not request_id:
+            continue
+        repo_name = str(request.get("repo") or origin)
+        refusal = opening_refusal(request, setting)
+        if refusal:
+            log(f"watcher: contribution {request_id} was not opened ({refusal})")
+            if request.get("approved") is True:
+                _report_opening_problem(
+                    client, request_id=request_id, repo=repo_name, problem=refusal,
+                    project_id=project, log=log)
+            continue
+        try:
+            preview_id = request["approval"]["preview_id"]
+            number, url = _open_pr_for_request(repo, request, setting, origin=origin)
+            client.post_contribution_opened(
+                request_id=request_id, repo=repo_name, pr_number=number, pr_url=url,
+                preview_id=preview_id, project_id=project,
+            )
+        except ContributeError as exc:
+            problem = str(exc) or "the target pull request could not be opened"
+            log(f"watcher: contribution {request_id} was not opened ({problem})")
+            _report_opening_problem(
+                client, request_id=request_id, repo=repo_name, problem=problem,
+                project_id=project, log=log)
+            continue
+        except Exception as exc:  # noqa: BLE001 — one failure never stops the others
+            problem = str(exc) or "the target pull request could not be opened"
+            log(f"watcher: contribution {request_id} was not opened ({problem})")
+            _report_opening_problem(
+                client, request_id=request_id, repo=repo_name, problem=problem,
+                project_id=project, log=log)
+            continue
+        opened.append(request_id)
+        log(f"watcher: contribution {request_id} opened as pull request #{number} ({url})")
+    return opened
 
 
 def _project_id(client, project_id: str) -> str:
@@ -811,7 +1134,10 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
                                     integration_branch=integration, box_url=box_url)
             client.post_contribution_preview(
                 request_id=request_id, repo=preview["repo"], branch=preview["branch"],
-                target_commit=preview["target_commit"], files=preview["files"],
+                commit=preview["commit"], target_commit=preview["target_commit"],
+                target_repo=preview["target_repo"],
+                target_branch=preview["target_branch"],
+                files=preview["files"],
                 size=preview["size"], title=preview["title"],
                 description=preview["description"], dependencies=preview["dependencies"],
                 file_versions=preview["file_versions"], project_id=project,

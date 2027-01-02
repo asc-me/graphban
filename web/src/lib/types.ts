@@ -5956,7 +5956,15 @@ export interface ContributionPreview {
   /** Total changed lines (additions + deletions). */
   size: number;
   branch: string;
+  /** The prepared branch's own commit id; Send approves this exact commit. */
+  commit: string;
   target_commit: string;
+  /** The target repository the watcher really built against. */
+  target_repo?: string;
+  /** The target branch the watcher really built from (a blank setting resolves here). */
+  target_branch: string;
+  /** Opaque id of this exact preview (commit, target, title, description, files); Send sends it. */
+  preview_id: string;
 }
 
 /** A ticket named in a contribution request or preview. */
@@ -5972,16 +5980,43 @@ export interface ContributionRequest {
   status: ContributionRequestStatus;
   target_repo: string | null;
   target_branch: string | null;
+  /** Present once prepared: the opaque id of the exact preview; Send sends it back. */
+  preview_id?: string;
   items: (ContributionTicketRef & { description?: string })[];
   /** Picked tickets that depend on tickets not picked; named in the preview. */
   dependencies: ContributionTicketRef[];
   preview: ContributionPreview | null;
   /** Plain reason the watcher could not prepare the branch, when status is `failed`. */
   failure_reason?: string;
+  /** Plain reason the watcher could not open the approved preview's target PR. */
+  opening_problem?: string;
   /** Exact file versions in the preview, retained after the target PR opens. */
   file_versions: Record<string, string>;
+  /** The preview snapshot a signed-in person sent (GRPH-3567), when one was sent. */
+  approval?: ContributionApproval | null;
+  /** True when the stored Send is for this exact preview and target. */
+  approved?: boolean;
+  /** Plain words when the setting's target changed after this preview was made. */
+  target_problem?: string;
+  pr_number?: number | null;
+  pr_url?: string | null;
+  opened_at?: string | null;
   created_at: string | null;
   prepared_at: string | null;
+}
+
+/** The exact preview and target a person sent (GRPH-3567). */
+export interface ContributionApproval {
+  by: string | null;
+  at: string;
+  branch: string;
+  commit: string;
+  target_commit: string;
+  title: string;
+  description: string;
+  target_repo: string;
+  target_branch: string;
+  preview_id?: string;
 }
 
 /** Release story (GRPH-3767): one card per ticket, from `release-story.json`. */

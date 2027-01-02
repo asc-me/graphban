@@ -1548,7 +1548,8 @@ def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
     req = contrib.request_contribution(db, "core", REPO, [item.key])
     versions = {"bad\udcff": "a" * 40, r"bad\xff": "b" * 40}
     contrib.record_contribution_preview(
-        db, "core", req["id"], repo=REPO, branch="preview", target_commit="c" * 40,
+        db, "core", req["id"], repo=REPO, branch="preview", commit="e" * 40,
+        target_commit="c" * 40,
         files=[{"path": path} for path in versions], size=2, title="Add two files",
         description="", file_versions=versions,
     )
@@ -1557,7 +1558,13 @@ def test_preview_keeps_raw_bytes_distinct_from_literal_escapes(db):
     assert saved["file_versions"] == expected
     assert {entry["path"] for entry in saved["preview"]["files"]} == set(expected)
     assert contrib.sent_files(db, "core", REPO) == {}
-    contrib.record_contribution_opened(db, "core", req["id"], repo=REPO)
+    contrib.approve_contribution(
+        db, "core", req["id"], repo=REPO, commit="e" * 40,
+        preview_id=saved["preview"]["preview_id"], approved_by="u1")
+    contrib.record_contribution_opened(
+        db, "core", req["id"], repo=REPO, pr_number=7,
+        preview_id=saved["preview"]["preview_id"],
+        pr_url="https://github.com/upstream/project/pull/7")
     assert contrib.sent_files(db, "core", REPO) == {k: [v] for k, v in expected.items()}
 
 
@@ -1577,7 +1584,7 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
     versions = {"src/a.py": "a" * 40, "src/gone.py": "deleted"}
     saved = contrib.record_contribution_preview(
         db, "core", req["id"], repo=REPO, branch="gbfleet/contribute/" + req["id"],
-        target_commit="c" * 40, files=files, size=6,
+        commit="e" * 40, target_commit="c" * 40, files=files, size=6,
         title="Add a feature", description="Adds the feature in plain words.",
         file_versions=versions,
     )
@@ -1588,8 +1595,13 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
         "files": files,
         "size": 6,
         "branch": "gbfleet/contribute/" + req["id"],
+        "commit": "e" * 40,
         "target_commit": "c" * 40,
+        "target_repo": TARGET,
+        "target_branch": "trunk",
+        "preview_id": saved["preview"]["preview_id"],
     }
+    assert len(saved["preview"]["preview_id"]) == 64
     assert saved["file_versions"] == versions
     assert contrib.sent_files(db, "core", REPO) == {}
     listed = contrib.list_contributions(db, "core", status="prepared")
@@ -1599,17 +1611,19 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
     # Re-reporting replaces this contribution's versions instead of duplicating them.
     updated = contrib.record_contribution_preview(
         db, "core", req["id"], repo=REPO, branch="gbfleet/contribute/" + req["id"],
-        target_commit="d" * 40, files=[{"path": "src/a.py", "additions": 4, "deletions": 0}],
+        commit="f" * 40, target_commit="d" * 40,
+        files=[{"path": "src/a.py", "additions": 4, "deletions": 0}],
         size=4, title="Add a feature", description="Updated.",
         file_versions={"src/a.py": "b" * 40},
     )
     assert updated["file_versions"] == {"src/a.py": "b" * 40}
+    assert updated["preview"]["preview_id"] != saved["preview"]["preview_id"]
     assert contrib.sent_files(db, "core", REPO) == {}
 
     with pytest.raises(Validation):
         contrib.record_contribution_preview(
-            db, "core", "missing", repo=REPO, branch="b", target_commit="c",
-            files=[], size=0, title="x", description="",
+            db, "core", "missing", repo=REPO, branch="b", commit="e",
+            target_commit="c", files=[], size=0, title="x", description="",
         )
 
 
@@ -1618,13 +1632,15 @@ def test_only_the_opened_contribution_supplies_versions_for_squash_resolution(cl
     first = contrib.request_contribution(db, "core", REPO, [item.key])
     second = contrib.request_contribution(db, "core", REPO, [item.key])
     with pytest.raises(Validation, match="prepared"):
-        contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+        contrib.record_contribution_opened(db, "core", first["id"], repo=REPO, preview_id="x")
     blob = "5626abf0f72e58d7a153368ba57db4c673c0e171"
     preview = dict(repo=REPO, branch="preview", target_commit="c" * 40,
                    files=[{"path": "work.py"}], size=1, title="Add work", description="")
-    for request, version in ((first, blob), (second, "b" * 40)):
-        contrib.record_contribution_preview(
-            db, "core", request["id"], **preview, file_versions={"work.py": version})
+    prepared: dict[str, dict] = {}
+    for request, version, commit in ((first, blob, "e" * 40), (second, "b" * 40, "f" * 40)):
+        prepared[request["id"]] = contrib.record_contribution_preview(
+            db, "core", request["id"], **preview, commit=commit,
+            file_versions={"work.py": version})
     db.commit()
 
     def sent():
@@ -1634,21 +1650,31 @@ def test_only_the_opened_contribution_supplies_versions_for_squash_resolution(cl
         return response.json()["files"]
 
     assert sent() == {}
-    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.approve_contribution(
+        db, "core", first["id"], repo=REPO, commit="e" * 40,
+        preview_id=prepared[first["id"]]["preview"]["preview_id"], approved_by="u1")
+    contrib.record_contribution_opened(
+        db, "core", first["id"], repo=REPO, pr_number=11,
+        preview_id=prepared[first["id"]]["preview"]["preview_id"],
+        pr_url="https://github.com/upstream/project/pull/11")
     db.commit()
     assert sent() == {"work.py": [blob]}
     opened, = contrib.list_contributions(db, "core", status="opened")
     assert opened["file_versions"] == {"work.py": blob}
     assert opened["preview"]["files"][0]["path"] == "work.py"
-    contrib.record_contribution_opened(db, "core", first["id"], repo=REPO)
+    contrib.record_contribution_opened(
+        db, "core", first["id"], repo=REPO, pr_number=11,
+        preview_id=prepared[first["id"]]["preview"]["preview_id"],
+        pr_url="https://github.com/upstream/project/pull/11")
     contrib.record_contribution_failure(db, "core", second["id"], repo=REPO, reason="failed")
     with pytest.raises(Validation, match="prepared"):
-        contrib.record_contribution_opened(db, "core", second["id"], repo=REPO)
+        contrib.record_contribution_opened(db, "core", second["id"], repo=REPO, preview_id="x")
 
     # A late watcher report cannot replace or hide the versions already sent.
     with pytest.raises(Validation, match="opened"):
         contrib.record_contribution_preview(
-            db, "core", first["id"], **preview, file_versions={"work.py": "d" * 40})
+            db, "core", first["id"], **preview, commit="e" * 40,
+            file_versions={"work.py": "d" * 40})
     with pytest.raises(Validation, match="opened"):
         contrib.record_contribution_failure(db, "core", first["id"], repo=REPO, reason="late")
     assert sent() == {"work.py": [blob]}
@@ -1693,7 +1719,7 @@ def test_the_contribution_request_and_preview_routes(client, auth, db):
         f"/api/projects/core/contributions/requests/{request_id}/preview",
         json={
             "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
-            "target_commit": "c" * 40,
+            "commit": "e" * 40, "target_commit": "c" * 40,
             "files": [{"path": path, "additions": 1, "deletions": 0} for path in versions],
             "size": 3, "title": "Ready work",
             "description": "Adds it in plain words.",

@@ -897,6 +897,31 @@ def _contribution_person(
     return get_current_user(request=request, authorization=authorization, db=db)
 
 
+#: GRPH-3567, P170. Sending a prepared contribution to its target is a signed-in writer's
+#: act; an agent or API key cannot press Send.
+CONTRIBUTION_SEND_RULE = "project.contribution_send_person_only"
+CONTRIBUTION_SEND_CURRENT_RULE = "project.contribution_send_preview_current"
+
+
+def _contribution_sender(
+    request: Request,
+    authorization: str | None = Header(default=None),
+    x_api_key: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+) -> User:
+    """A signed-in person writer; an API key is refused by name before any project lookup."""
+    bearer = _bearer(authorization)
+    if x_api_key or (bearer and is_api_key(bearer)):
+        raise Refused(
+            403,
+            "sending a contribution to its target is a person's act: a signed-in project "
+            "writer presses Send on the preview, and an API key cannot",
+            rule_id=CONTRIBUTION_SEND_RULE,
+            hint="a signed-in writer presses Send on the Contributions page",
+        )
+    return get_current_user(request=request, authorization=authorization, db=db)
+
+
 def _contribution_reader(
     request: Request,
     authorization: str | None = Header(default=None),
@@ -1015,13 +1040,99 @@ def create_contribution_request(
     return saved
 
 
+class ContributionSend(BaseModel):
+    """The person sends one exact prepared preview (GRPH-3567, P170)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    commit: str = Field(min_length=1)
+    preview_id: str = Field(min_length=1)
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/send")
+def send_contribution_request(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionSend,
+    db: Session = Depends(get_db),
+    user: User = Depends(_contribution_sender),
+):
+    """A signed-in writer presses Send on one prepared contribution preview (GRPH-3567).
+
+    Stores the approved branch, prepared commit, target commit, title, description,
+    target branch and preview id. The body names the commit and preview id the person saw;
+    when either differs from the preview the server holds the press is refused 409 and the
+    page reloads the preview. The repository must have a setting that sends to a target
+    (fork or shared), or the press is 422. An API key or agent is refused as not a person
+    before any project lookup. The watcher opens exactly this preview; a later preview
+    that differs needs Send again.
+    """
+    authz.require_writable(db, user.id, project_id)
+    try:
+        saved = contributions_svc.approve_contribution(
+            db, project_id, contribution_id, repo=body.repo, commit=body.commit,
+            preview_id=body.preview_id, approved_by=user.id,
+        )
+    except contributions_svc.ContributionPreviewChanged as e:
+        raise Refused(
+            409, str(e), rule_id=CONTRIBUTION_SEND_CURRENT_RULE,
+            hint="reload the preview and press Send on the commit now shown",
+        ) from e
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionOpenedReport(BaseModel):
+    """The target pull request the watcher opened for an approved preview (GRPH-3567)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    preview_id: str = Field(min_length=1)
+    pr_number: int = Field(ge=1)
+    pr_url: str
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/opened")
+def report_contribution_opened(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionOpenedReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher confirms the target PR it opened for an approved contribution (GRPH-3567).
+
+    Marks the contribution `opened` with its PR number and link in the same transaction, so
+    its file versions count as sent. Refuses an unapproved preview or one that changed since
+    Send: press Send again. A repeated report for the same Send preserves the first.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_contribution_opened(
+            db, project_id, contribution_id, repo=body.repo, preview_id=body.preview_id,
+            pr_number=body.pr_number, pr_url=body.pr_url,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 class ContributionPreviewReport(BaseModel):
     """The branch and preview the watcher built for a contribution request (GRPH-3566)."""
 
     model_config = ConfigDict(extra="forbid")
     repo: str
     branch: str
+    commit: str
     target_commit: str
+    target_repo: str = ""
+    target_branch: str = ""
     files: list[dict] = Field(default_factory=list)
     size: int = Field(default=0, ge=0)
     title: str
@@ -1041,7 +1152,8 @@ def report_contribution_preview(
 ):
     """The watcher reports the branch and preview it prepared (GRPH-3566, P170).
 
-    The preview carries the file list, its size, and the plain-language title and
+    The preview carries the target repository and branch the watcher really built from,
+    the branch's own commit id, the file list, its size, and the plain-language title and
     description, never ticket ids or links to this box. Each file's exact version is
     stored with the contribution. An API key with write reach or a signed-in writer may
     report.
@@ -1053,10 +1165,47 @@ def report_contribution_preview(
     try:
         saved = contributions_svc.record_contribution_preview(
             db, project_id, contribution_id, repo=body.repo, branch=body.branch,
-            target_commit=body.target_commit, files=body.files, size=body.size,
-            title=body.title, description=body.description,
-            dependencies=body.dependencies, file_versions=body.file_versions,
-            prepared_at=body.prepared_at,
+            commit=body.commit, target_commit=body.target_commit,
+            target_repo=body.target_repo, target_branch=body.target_branch,
+            files=body.files, size=body.size, title=body.title,
+            description=body.description, dependencies=body.dependencies,
+            file_versions=body.file_versions, prepared_at=body.prepared_at,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionOpeningProblemReport(BaseModel):
+    """Why the watcher could not open an approved contribution's target PR (GRPH-3567)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    problem: str
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/opening-problem")
+def report_contribution_opening_problem(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionOpeningProblemReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher reports why the approved preview's target PR did not open (GRPH-3567).
+
+    The contribution stays `prepared` and keeps its approval; the page shows the plain
+    problem instead of waiting for ever. A successful `/opened` report or a new preview
+    clears it. An API key with write reach or a signed-in writer may report.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_contribution_opening_problem(
+            db, project_id, contribution_id, repo=body.repo, problem=body.problem,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e

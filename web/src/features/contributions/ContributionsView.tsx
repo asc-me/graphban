@@ -8,6 +8,7 @@ import {
   useContributionRequests,
   useContributions,
   useCreateContributionRequest,
+  useSendContributionRequest,
 } from "@/lib/queries";
 import type {
   ContributionReadyGroup,
@@ -30,7 +31,15 @@ function GroupHeading({ group }: { group: ContributionReadyGroup }) {
   );
 }
 
-function RequestCard({ request }: { request: ContributionRequest }) {
+function RequestCard({
+  request,
+  onSend,
+  sending,
+}: {
+  request: ContributionRequest;
+  onSend: (request: ContributionRequest) => void;
+  sending: boolean;
+}) {
   const preview = request.preview;
   return (
     <section
@@ -83,7 +92,72 @@ function RequestCard({ request }: { request: ContributionRequest }) {
             </p>
           </div>
           <p className="mt-2 font-mono text-xs text-muted">{preview.branch}</p>
+          <p
+            data-testid={`contribution-preview-target-repo-${request.id}`}
+            className="mt-1 text-xs text-muted"
+          >
+            Target repository:{" "}
+            <span className="font-mono">
+              {preview.target_repo || request.target_repo || ""}
+            </span>
+          </p>
+          <p
+            data-testid={`contribution-preview-target-${request.id}`}
+            className="mt-1 text-xs text-muted"
+          >
+            Target branch:{" "}
+            <span className="font-mono">
+              {preview.target_branch || request.target_branch || ""}
+            </span>
+          </p>
+          {request.status === "prepared" && !request.approved && request.approval && request.target_problem && (
+            <p
+              role="alert"
+              data-testid={`contribution-target-changed-${request.id}`}
+              className="mt-3 text-sm text-red-600"
+            >
+              {request.target_problem}
+            </p>
+          )}
+          {request.status === "prepared" &&
+            !request.approved &&
+            !(request.approval && request.target_problem) && (
+            <button
+              type="button"
+              data-testid={`send-contribution-${request.id}`}
+              className="mt-3 rounded border px-3 py-1 text-sm disabled:opacity-50"
+              disabled={sending}
+              onClick={() => onSend(request)}
+            >
+              {sending ? "Sending…" : "Send to target"}
+            </button>
+          )}
+          {request.status === "prepared" && request.approved && request.opening_problem && (
+            <p
+              role="alert"
+              data-testid={`contribution-opening-problem-${request.id}`}
+              className="mt-3 text-sm text-red-600"
+            >
+              {request.opening_problem}
+            </p>
+          )}
+          {request.status === "prepared" && request.approved && !request.opening_problem && (
+            <p
+              data-testid={`contribution-sent-${request.id}`}
+              className="mt-3 text-sm text-muted"
+            >
+              Sent to the watcher; waiting for the target pull request.
+            </p>
+          )}
         </>
+      )}
+      {request.status === "opened" && request.pr_url && (
+        <p data-testid={`contribution-opened-${request.id}`} className="mt-3 text-sm">
+          Opened as{" "}
+          <a className="text-accent underline" href={request.pr_url} target="_blank" rel="noreferrer">
+            pull request #{request.pr_number ?? ""}
+          </a>
+        </p>
       )}
       {request.dependencies.length > 0 && (
         <div
@@ -103,14 +177,27 @@ function RequestCard({ request }: { request: ContributionRequest }) {
   );
 }
 
+function contributionError(exc: unknown): string {
+  const raw = exc instanceof Error ? exc.message : String(exc);
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown };
+    if (typeof parsed.detail === "string" && parsed.detail) return parsed.detail;
+  } catch {
+    // Plain text or a network error; show it as it is.
+  }
+  return raw;
+}
+
 export function ContributionsView() {
   const { activeId } = useProjectCtx();
   const { data, isLoading, error } = useContributionReady(activeId);
   const contributionsQ = useContributions(activeId);
   const requestsQ = useContributionRequests(activeId);
   const createRequest = useCreateContributionRequest(activeId);
+  const sendRequest = useSendContributionRequest(activeId);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [actionError, setActionError] = useState<string | null>(null);
+  const [sendingId, setSendingId] = useState<string | null>(null);
 
   const sendsAnywhere = contributionsQ.isSuccess
     && hasSendingRepository(contributionsQ.data?.contributions);
@@ -150,6 +237,32 @@ export function ContributionsView() {
     }
   };
 
+  const send = async (request: ContributionRequest) => {
+    const commit = request.preview?.commit;
+    const previewId = request.preview?.preview_id;
+    if (!commit || !previewId) return;
+    setActionError(null);
+    setSendingId(request.id);
+    try {
+      await sendRequest.mutateAsync({
+        contributionId: request.id,
+        repo: request.repo,
+        commit,
+        previewId,
+      });
+    } catch (exc) {
+      const status = (exc as { status?: number } | null)?.status;
+      if (status === 409) {
+        await requestsQ.refetch();
+        setActionError(contributionError(exc) || "the preview changed; check it again");
+      } else {
+        setActionError(contributionError(exc));
+      }
+    } finally {
+      setSendingId(null);
+    }
+  };
+
   return (
     <div className="p-6 max-w-4xl">
       <div className="mb-4">
@@ -158,6 +271,11 @@ export function ContributionsView() {
           Finished tickets that have not been sent to a target yet.
         </p>
       </div>
+      {actionError && (
+        <p role="alert" className="mb-4 text-sm text-red-600">
+          {actionError}
+        </p>
+      )}
       {isLoading ? (
         <p>Loading…</p>
       ) : error ? (
@@ -216,11 +334,6 @@ export function ContributionsView() {
             >
               {createRequest.isPending ? "Preparing…" : "Prepare contribution"}
             </button>
-            {actionError && (
-              <p role="alert" className="text-sm text-red-600">
-                {actionError}
-              </p>
-            )}
           </div>
         </div>
       )}
@@ -228,7 +341,12 @@ export function ContributionsView() {
         <div className="mt-8 space-y-4">
           <h2 className="text-base font-medium">Prepared contributions</h2>
           {requests.map((request) => (
-            <RequestCard key={request.id} request={request} />
+            <RequestCard
+              key={request.id}
+              request={request}
+              onSend={(picked) => void send(picked)}
+              sending={sendingId === request.id}
+            />
           ))}
         </div>
       )}

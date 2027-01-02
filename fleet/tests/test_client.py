@@ -305,6 +305,8 @@ def test_the_proxy_door_holds_no_credential_and_the_supervisor_never_serves_it()
 #: report an update that needs work, POSTing through the checked `_post` by path shape.
 #: `get_contribution_requests` and `post_contribution_preview` (GRPH-3566) read pending
 #: picks and report the prepared branch and preview, POSTing through `_post` by path shape.
+#: `post_contribution_opened` and `post_contribution_opening_problem` (GRPH-3567) report the
+#: opened target PR or why opening it failed, through the same checked path shape.
 NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_watcher_attempts", "get_spend_limits", "get_unreported_qwen_attempts", "list_tools", "server_info", "post_attempt", "post_seat_launch", "post_surface", "post_observation", "get_grid",
                  "get_suite", "adopt_suite", "open_bench_run", "post_bench_result",
                  "list_bench_results", "list_sendback_pairs", "bench_task_seat", "post_drain_notice", "post_model_inventory",
@@ -317,7 +319,8 @@ NOT_TOOL_CALLS = {"get_cap_notice", "get_paused_watchers", "get_tier_map", "get_
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure"}
+                 "post_contribution_failure", "post_contribution_opened",
+                 "post_contribution_opening_problem"}
 
 
 def test_every_named_helper_goes_through_the_checked_call():
@@ -367,7 +370,8 @@ def test_the_exemptions_from_the_allowlist_are_pinned():
                  "get_contributions", "post_target_report", "post_look_report",
                  "get_sent_files", "post_update_problem",
                  "get_contribution_requests", "post_contribution_preview",
-                 "post_contribution_failure"}
+                 "post_contribution_failure", "post_contribution_opened",
+                 "post_contribution_opening_problem"}
 
 
 def test_the_rest_surface_is_pinned_and_every_post_is_checked_against_it():
@@ -641,6 +645,24 @@ def test_bench_task_outcome_sends_baseline_id_only_when_given():
     client.bench_task_outcome("r1", "GRPH-A9", "anthropic", "sonnet", "t2", "harness_error")
     assert bodies[0]["baseline_id"] == "bnb_abc"
     assert "baseline_id" not in bodies[1]
+
+
+def test_opened_report_sends_the_approved_preview_id():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"status": "opened"})
+
+    client = Graphban("http://graphban.invalid", "gbk_test", transport=httpx.MockTransport(handler))
+    client.post_contribution_opened(
+        project_id="core", request_id="req123", repo="github.com/acme/fork",
+        preview_id="a" * 64, pr_number=7, pr_url="https://github.com/upstream/project/pull/7",
+    )
+    assert seen == [("/api/projects/core/contributions/requests/req123/opened", {
+        "repo": "github.com/acme/fork", "preview_id": "a" * 64, "pr_number": 7,
+        "pr_url": "https://github.com/upstream/project/pull/7",
+    })]
 
 
 def test_post_model_inventory_goes_to_its_own_permitted_path():

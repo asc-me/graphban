@@ -2619,6 +2619,10 @@ def target_report_cycle(client: Graphban, *, repo: Path | str,
             contribute.prepare_pending(client, repo=repo, project_id=project_id, log=log)
         except Exception as exc:  # noqa: BLE001 — a preparation fault never stops the cycle
             log(f"watcher: its contribution preparation did not run ({exc})")
+        try:
+            contribute.open_approved(client, repo=repo, project_id=project_id, log=log)
+        except Exception as exc:  # noqa: BLE001 — an opening fault never stops the cycle
+            log(f"watcher: its contribution opening did not run ({exc})")
 
     if event != TARGET_MOVED:
         return report_target_reads(client, repo=repo, project_id=project_id,

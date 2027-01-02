@@ -104,6 +104,7 @@ def _request(**overrides):
 def _setting(**overrides):
     base = {
         "repo": REPO,
+        "method": "fork",
         "target_repo": TARGET,
         "target_branch": "trunk",
         "never_sent_paths": ["vendor/", "*.lock"],
@@ -322,23 +323,33 @@ def test_prepare_pending_reports_the_preview_and_file_versions(tmp_path, monkeyp
     assert payload["size"] == 1
     assert "GRPH-1" not in payload["title"]
     assert payload["dependencies"] == [{"id": "GRPH-9", "title": "Unpicked prerequisite"}]
+    assert payload["commit"] == _run(repo, "rev-parse", f"refs/heads/{payload['branch']}")
+    assert payload["target_repo"] == TARGET
+    assert payload["target_branch"] == "trunk"
     blob = _run(repo, "rev-parse", f"refs/heads/{payload['branch']}:a.py")
     assert payload["file_versions"] == {"a.py": blob}
 
 
-def test_the_watcher_cycle_prepares_contributions(monkeypatch, tmp_path):
+def test_the_watcher_cycle_prepares_and_opens_contributions(monkeypatch, tmp_path):
     calls: list[dict] = []
+    opened: list[dict] = []
 
     def prepare_pending(client, **kwargs):
         calls.append(kwargs)
         return ["req123"]
 
+    def open_approved(client, **kwargs):
+        opened.append(kwargs)
+        return ["req456"]
+
     monkeypatch.setattr(watcher.contribute, "prepare_pending", prepare_pending)
+    monkeypatch.setattr(watcher.contribute, "open_approved", open_approved)
     monkeypatch.setattr(upstream_sync, "notice_targets", lambda *a, **kw: [])
     saved = watcher.target_report_cycle(
         object(), repo=tmp_path, event=watcher.TARGET_MOVED, log=lambda _line: None)
     assert saved is None
     assert calls and calls[0]["repo"] == tmp_path
+    assert opened and opened[0]["repo"] == tmp_path
 
 
 def _simple_repos(tmp_path: Path, target_files: dict[str, str] | None = None):
@@ -695,3 +706,483 @@ def test_preview_keeps_an_android_link_and_code_indentation(tmp_path, monkeypatc
     assert "https://developer.android.com/p/guide" in preview["description"]
     assert "  b: 2" in preview["description"]
     assert "UNB-1" not in preview["description"]
+
+
+
+# ---- Sending to the target: the watcher opens only the approved preview (GRPH-3567, P170) ----
+
+
+def _approved_request(preview: dict, request_id: str = "req123") -> dict:
+    preview["preview_id"] = "a" * 64
+    return {
+        "id": request_id,
+        "repo": REPO,
+        "status": "prepared",
+        "target_repo": TARGET,
+        "target_branch": "trunk",
+        "preview": preview,
+        "approved": True,
+        "approval": {
+            "preview_id": preview["preview_id"],
+            "by": "u_person",
+            "at": "2027-01-02T12:00:00+00:00",
+            "branch": preview["branch"],
+            "commit": preview["commit"],
+            "target_commit": preview["target_commit"],
+            "title": preview["title"],
+            "description": preview["description"],
+            "target_repo": TARGET,
+            "target_branch": "trunk",
+        },
+    }
+
+
+class _OpenClient:
+    def __init__(self, requests: list[dict], settings: list[dict]):
+        self.requests = requests
+        self.settings = settings
+        self.posted: list[dict] = []
+        self.problems: list[dict] = []
+
+    project_id = "core"
+    base_url = "http://box.local"
+
+    def get_contribution_requests(self, project, *, repo=None, status=None):
+        assert (project, repo, status) == ("core", REPO, "prepared")
+        return {"requests": self.requests}
+
+    def get_contributions(self, project, *, repo=None):
+        assert project == "core"
+        return {"contributions": self.settings}
+
+    def post_contribution_opened(self, **payload):
+        self.posted.append(payload)
+        return {"id": payload["request_id"], "status": "opened"}
+
+    def post_contribution_opening_problem(self, **payload):
+        self.problems.append(payload)
+        return {"id": payload["request_id"], "status": "prepared"}
+
+
+class _GhDone:
+    def __init__(self, returncode=0, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _pr_row(preview: dict, number: int = 5, *, sha: str | None = None,
+            base: str = "trunk", branch: str | None = None) -> dict:
+    return {
+        "number": number,
+        "html_url": f"https://github.com/upstream/project/pull/{number}",
+        "head": {"ref": branch or preview["branch"], "sha": sha or preview["commit"]},
+        "base": {"ref": base},
+        "title": preview["title"],
+        "body": preview["description"],
+    }
+
+
+def _prepared_for_open(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "GRPH-1: add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "GRPH-1", "title": "GRPH-1: Add feature",
+                               "description": "Adds it."}], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    return repo, preview
+
+
+def test_open_approved_opens_against_the_approved_preview_target(
+        tmp_path, monkeypatch):
+    """Fault D: the PR opens against the target stored with the approved preview."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["preview"]["target_repo"] = TARGET
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 5)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    assert "repos/upstream/project/pulls" in created[0]
+    assert "base=trunk" in " ".join(created[0])
+
+
+def test_build_preview_reports_the_prepared_commit_sha(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    assert preview["commit"] == _run(repo, "rev-parse", preview["branch"])
+    assert preview["target_repo"] == TARGET
+    assert _run(repo, "rev-list", "--parents", "-n", "1", preview["commit"]) == (
+        f"{preview['commit']} {preview['target_commit']}"
+    )
+
+
+def test_open_approved_opens_one_pr_for_the_approved_preview(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[dict] = []
+    lookups: list[list[str]] = []
+    prs: list[dict] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            prs.append(_pr_row(preview, 5))
+            return _GhDone(stdout=json.dumps(prs[-1]))
+        lookups.append(list(args))
+        return _GhDone(stdout=json.dumps(prs))
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    assert any("pulls?state=all&head=acme:" in " ".join(args) for args in lookups)
+    create_args = created[0]
+    assert "repos/upstream/project/pulls" in create_args
+    joined = " ".join(create_args)
+    assert f"title={preview['title']}" in joined
+    assert "head=acme:gbfleet/contribute/req123" in joined
+    assert "base=trunk" in joined
+    assert client.posted == [{
+        "request_id": "req123", "repo": REPO, "pr_number": 5,
+        "preview_id": request["approval"]["preview_id"],
+        "pr_url": "https://github.com/upstream/project/pull/5", "project_id": "core",
+    }]
+    assert client.problems == []
+    origin = _run(repo, "remote", "get-url", "origin")
+    head = _run(repo, "rev-parse", f"refs/heads/{preview['branch']}")
+    assert _run(Path(origin), "rev-parse", f"refs/heads/{preview['branch']}") == head
+
+    # The same Send reported again finds the existing PR instead of opening another.
+    again = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert again == ["req123"]
+    assert len(created) == 1
+    assert len(client.posted) == 2
+    assert client.posted[1]["pr_number"] == 5
+
+
+def test_open_approved_pushes_the_approved_commit_not_the_moved_local_branch(tmp_path, monkeypatch):
+    """Fault 3: replacing the local branch on the same base cannot be pushed instead."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    tree = _run(repo, "rev-parse", f"{preview['branch']}^{{tree}}")
+    other = _run(repo, "commit-tree", tree, "-p", preview["target_commit"], "-m", "another")
+    _run(repo, "update-ref", f"refs/heads/{preview['branch']}", other)
+    assert other != preview["commit"]
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 5)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    origin = Path(_run(repo, "remote", "get-url", "origin"))
+    assert _run(origin, "rev-parse", f"refs/heads/{preview['branch']}") == preview["commit"]
+
+
+def test_open_approved_refuses_an_approved_commit_whose_parent_is_not_the_target(
+        tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    tree = _run(repo, "rev-parse", f"{preview['branch']}^{{tree}}")
+    other = _run(repo, "commit-tree", tree, "-p", preview["commit"], "-m", "wrong parent")
+    preview = {**preview, "commit": other}
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 5)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert created == []
+    assert client.posted == []
+    assert client.problems and "target commit" in client.problems[0]["problem"]
+
+
+def test_open_approved_reports_a_missing_approved_commit_as_a_problem(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    preview = {**preview, "commit": "d" * 40}
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 5)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert created == []
+    assert client.posted == []
+    assert client.problems and "not in this checkout" in client.problems[0]["problem"]
+
+
+def test_open_approved_reports_a_refused_pr_as_a_problem(tmp_path, monkeypatch):
+    """Fault 6: a refused PR is stored as a plain problem, not only logged."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            return _GhDone(returncode=1, stderr="HTTP 403: pull request refused")
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert client.posted == []
+    assert len(client.problems) == 1
+    assert client.problems[0]["request_id"] == "req123"
+    assert "could not be opened" in client.problems[0]["problem"]
+    assert "403" in client.problems[0]["problem"]
+
+
+def test_open_approved_reports_a_refused_push_as_a_problem(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    origin = Path(_run(repo, "remote", "get-url", "origin"))
+    hook = origin / "hooks" / "pre-receive"
+    hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+    hook.chmod(0o755)
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            raise AssertionError("no PR should be created after a refused push")
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert client.posted == []
+    assert client.problems and "could not be pushed" in client.problems[0]["problem"]
+
+
+def test_open_approved_reuses_a_closed_or_merged_matching_pr(tmp_path, monkeypatch):
+    """Fault 4: a lost report plus a closed or merged PR must not open a second one."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+    row = _pr_row(preview, 5)
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 6)))
+        assert "pulls?state=all" in " ".join(args)
+        return _GhDone(stdout=json.dumps([row]))
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert created == []
+    assert client.posted[0]["pr_number"] == 5
+
+
+@pytest.mark.parametrize("change", ["sha", "base", "title", "body"])
+def test_open_approved_stops_when_an_existing_pr_differs_from_the_approval(
+        tmp_path, monkeypatch, change):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+    row = _pr_row(
+        preview, 5,
+        sha="d" * 40 if change == "sha" else preview["commit"],
+        base="other" if change == "base" else "trunk",
+    )
+    if change in ("title", "body"):
+        row[change] = "Edited on GitHub"
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 6)))
+        return _GhDone(stdout=json.dumps([row]))
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert created == []
+    assert client.posted == []
+    assert client.problems
+    assert "approved preview" in client.problems[0]["problem"]
+
+
+def test_open_approved_refuses_without_a_person_send(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["approval"] = None
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+
+
+def test_open_approved_requires_the_servers_approved_true_and_a_sending_setting(
+        tmp_path, monkeypatch):
+    """Fault 5: approved=false or a removed/non-sending setting never falls back to the request."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    for mutation in ("approved_false", "setting_removed", "setting_own"):
+        changed = json.loads(json.dumps(request))
+        settings = [_setting()]
+        if mutation == "approved_false":
+            changed["approved"] = False
+        elif mutation == "setting_removed":
+            settings = []
+        else:
+            settings = [_setting(method="own")]
+        client = _OpenClient([changed], settings)
+        opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+        assert opened == [], mutation
+        assert client.posted == [], mutation
+    assert called == []
+
+
+@pytest.mark.parametrize("field,value,phrase", [
+    ("branch", "gbfleet/contribute/other", "prepared branch"),
+    ("commit", "d" * 40, "prepared commit"),
+    ("target_commit", "d" * 40, "target commit"),
+    ("title", "Different title", "title"),
+    ("description", "Different words.", "description"),
+    ("preview_id", "b" * 64, "preview changed"),
+])
+def test_open_approved_refuses_a_preview_that_changed_after_send(
+        tmp_path, monkeypatch, field, value, phrase):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["preview"] = {**preview, field: value}
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    lines: list[str] = []
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+    assert any(phrase in line for line in lines)
+
+
+def test_open_approved_refuses_a_changed_target_branch(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting(target_branch="release")])
+    lines: list[str] = []
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+    assert opened == []
+    assert called == []
+    assert client.posted == []
+    assert any("target branch" in line for line in lines)
+
+
+def test_blank_target_branch_builds_and_opens_against_the_resolved_default(
+        tmp_path, monkeypatch):
+    """Fault A: a blank setting resolves the default branch, reports it, approves it
+    and opens the PR against it, with a real git repository."""
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "GRPH-1: add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    monkeypatch.setattr(
+        upstream_sync, "read_target",
+        lambda target_repo, **kw: upstream_sync.TargetReading(
+            True, "2027-01-02T00:00:00+00:00", "read", default_branch="trunk"),
+    )
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "GRPH-1", "title": "GRPH-1: Add feature",
+                               "description": "Adds it."}], dependencies=[]),
+        _setting(target_branch=""), integration_branch="main",
+        box_url="http://box.local")
+    assert preview["target_branch"] == "trunk"
+    request = _approved_request(preview)
+    request["target_branch"] = None
+    request["approval"]["target_branch"] = preview["target_branch"]
+    client = _OpenClient([request], [_setting(target_branch="")])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 9)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    assert "base=trunk" in " ".join(created[0])
+    assert client.posted and client.posted[0]["pr_number"] == 9
+    assert client.problems == []
+
+
+def test_every_refusal_after_send_reaches_the_page_as_an_opening_problem(
+        tmp_path, monkeypatch):
+    """Fault B: an approved preview refused by opening_refusal reports its reason."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    for settings in ([], [_setting(method="own")],
+                     [_setting(target_branch="release")],
+                     [_setting(target_repo="github.com/stranger/other")]):
+        client = _OpenClient([json.loads(json.dumps(request))], settings)
+        lines: list[str] = []
+        opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+        assert opened == []
+        assert len(client.problems) == 1, (settings, lines)
+        assert client.problems[0]["request_id"] == "req123"
+        assert client.problems[0]["problem"]
+    assert called == []
+
+
+def test_an_unapproved_preview_refusal_does_not_report_a_problem(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["approval"] = None
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert called == []
+    assert client.problems == []

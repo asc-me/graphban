@@ -1989,6 +1989,27 @@ export function useCreateContributionRequest(projectId: string) {
   });
 }
 
+/** A signed-in person sends one exact prepared preview to its target (GRPH-3567). */
+export function useSendContributionRequest(projectId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      contributionId,
+      repo,
+      commit,
+      previewId,
+    }: {
+      contributionId: string;
+      repo: string;
+      commit: string;
+      previewId: string;
+    }) => api.sendContributionRequest(projectId, contributionId, repo, commit, previewId),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ["contribution-requests", projectId] });
+    },
+  });
+}
+
 /** Save one repository's contribution setting; owner or admin only. */
 export function useSetContribution(projectId: string, repo: string) {
   const qc = useQueryClient();

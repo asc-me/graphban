@@ -224,6 +224,10 @@ _CONTRIBUTION_PREVIEW_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/requests/[^/]+/preview$")
 _CONTRIBUTION_FAILURE_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/requests/[^/]+/failure$")
+_CONTRIBUTION_OPENED_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/requests/[^/]+/opened$")
+_CONTRIBUTION_OPENING_PROBLEM_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/requests/[^/]+/opening-problem$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
@@ -253,6 +257,14 @@ def _is_contribution_preview(path: str) -> bool:
 
 def _is_contribution_failure(path: str) -> bool:
     return bool(_CONTRIBUTION_FAILURE_RE.match(path))
+
+
+def _is_contribution_opened(path: str) -> bool:
+    return bool(_CONTRIBUTION_OPENED_RE.match(path))
+
+
+def _is_contribution_opening_problem(path: str) -> bool:
+    return bool(_CONTRIBUTION_OPENING_PROBLEM_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1957,22 +1969,29 @@ class Graphban:
         return parsed
 
     def post_contribution_preview(
-        self, *, request_id: str, repo: str, branch: str, target_commit: str,
+        self, *, request_id: str, repo: str, branch: str, commit: str,
+        target_commit: str, target_repo: str = "", target_branch: str = "",
         files: list[dict], size: int, title: str, description: str,
         dependencies: list[dict] | None = None,
         file_versions: dict[str, str] | None = None,
         project_id: str = "", timeout: float = 10.0,
     ) -> dict:
         """Report the branch and preview the watcher prepared for a request (GRPH-3566,
-        P170). Raises ObservationRefused when it did not land."""
+        P170), including the target repository and branch it actually built from. Raises
+        ObservationRefused when it did not land."""
         project = project_id or self.project_id
         path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
                 + f"/{request_id}/preview")
         payload: dict[str, Any] = {
-            "repo": repo, "branch": branch, "target_commit": target_commit,
+            "repo": repo, "branch": branch, "commit": commit,
+            "target_commit": target_commit,
             "files": list(files), "size": int(size),
             "title": title, "description": description,
         }
+        if target_repo:
+            payload["target_repo"] = target_repo
+        if target_branch:
+            payload["target_branch"] = target_branch
         if dependencies is not None:
             payload["dependencies"] = list(dependencies)
         if file_versions is not None:
@@ -1992,6 +2011,38 @@ class Graphban:
         path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
                 + f"/{request_id}/failure")
         payload: dict[str, Any] = {"repo": repo, "reason": reason}
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
+    def post_contribution_opened(
+        self, *, request_id: str, repo: str, preview_id: str, pr_number: int, pr_url: str,
+        project_id: str = "", timeout: float = 10.0,
+    ) -> dict:
+        """Confirm the target pull request opened for an approved preview (GRPH-3567,
+        P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
+                + f"/{request_id}/opened")
+        payload: dict[str, Any] = {
+            "repo": repo, "preview_id": preview_id, "pr_number": int(pr_number), "pr_url": pr_url,
+        }
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
+    def post_contribution_opening_problem(
+        self, *, request_id: str, repo: str, problem: str,
+        project_id: str = "", timeout: float = 10.0,
+    ) -> dict:
+        """Report why an approved contribution's target PR did not open (GRPH-3567,
+        P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
+                + f"/{request_id}/opening-problem")
+        payload: dict[str, Any] = {"repo": repo, "problem": problem}
         got = self._post(path, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):
             raise ObservationRefused(f"{path}: empty reply")
@@ -2123,6 +2174,8 @@ class Graphban:
                 and not _is_contribution_update_problem(path)
                 and not _is_contribution_preview(path)
                 and not _is_contribution_failure(path)
+                and not _is_contribution_opened(path)
+                and not _is_contribution_opening_problem(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

@@ -523,3 +523,636 @@ def test_a_look_report_needs_write_reach_and_a_stored_target(client, auth):
     refused = client.post("/api/projects/core/contributions/look-report", json=body,
                           headers={"X-API-Key": key})
     assert refused.status_code == 422, refused.text
+
+
+# ---- Sending an approved preview and opening its target PR (GRPH-3567, P170) ----------------
+
+def _ready_request(client, auth, *, title="Ready work", setting_body=None,
+                   preview_target_branch="trunk"):
+    """A prepared contribution request with one preview, ready for Send."""
+    from app.db import SessionLocal
+    from app.models import Project, utcnow
+    from app.services import items as items_svc
+
+    assert client.put("/api/projects/core/contributions",
+                      json=setting_body or _fork_body(),
+                      headers=auth).status_code == 200
+    db = SessionLocal()
+    try:
+        project = db.get(Project, "core")
+        project.repo_url = REPO
+        db.commit()
+        item = items_svc.create_item(
+            db, title=title, description="GRPH-1 adds it.", project_id="core")
+        item.status = "done"
+        item.done_at = utcnow()
+        db.commit()
+        key = item.key
+    finally:
+        db.close()
+    created = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [key]}, headers=auth)
+    assert created.status_code == 200, created.text
+    request_id = created.json()["id"]
+    preview = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/preview",
+        json={
+            "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+            "commit": "e" * 40, "target_commit": "c" * 40,
+            "target_branch": preview_target_branch,
+            "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
+            "size": 2, "title": title, "description": "Adds it in plain words.",
+            "file_versions": {"work.py": "a" * 40},
+        },
+        headers=auth,
+    )
+    assert preview.status_code == 200, preview.text
+    return request_id
+
+
+def _preview_of(client, auth, request_id):
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth)
+    assert listed.status_code == 200, listed.text
+    return next(row["preview"] for row in listed.json()["requests"]
+                if row["id"] == request_id)
+
+
+def test_an_api_key_that_tries_to_send_a_contribution_is_refused(client, auth):
+    """Acceptance: an agent or API key that tries to approve is refused."""
+    request_id = _ready_request(client, auth)
+    preview = _preview_of(client, auth, request_id)
+    key = _key(client, auth)
+    for headers in ({"X-API-Key": key}, {"Authorization": f"Bearer {key}"}):
+        r = client.post(
+            f"/api/projects/core/contributions/requests/{request_id}/send",
+            json={"repo": REPO, "commit": "e" * 40,
+                  "preview_id": preview["preview_id"]}, headers=headers)
+        assert r.status_code == 403, (headers, r.text)
+        assert r.json()["rule_id"] == "project.contribution_send_person_only"
+        assert "signed-in project writer presses Send" in r.json()["detail"]
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approval"] is None
+    assert listed[0]["approved"] is False
+
+    sent = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO, "commit": "e" * 40,
+              "preview_id": preview["preview_id"]}, headers=auth)
+    assert sent.status_code == 200, sent.text
+    saved = sent.json()
+    assert saved["approved"] is True
+    assert saved["preview"]["target_branch"] == "trunk"
+    assert saved["approval"]["branch"] == "gbfleet/contribute/" + request_id
+    assert saved["approval"]["commit"] == "e" * 40
+    assert saved["approval"]["target_commit"] == "c" * 40
+    assert saved["approval"]["title"] == "Ready work"
+    assert saved["approval"]["description"] == "Adds it in plain words."
+    assert saved["approval"]["target_repo"] == TARGET
+    assert saved["approval"]["target_branch"] == "trunk"
+    assert saved["approval"]["preview_id"] == preview["preview_id"]
+    assert saved["approval"]["by"]
+
+
+def test_send_must_name_the_commit_the_person_saw_or_it_is_a_conflict(client, auth):
+    """Fault 2: Send approves what the person saw, not what the server holds now."""
+    request_id = _ready_request(client, auth)
+    preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    missing = client.post(send_path, json={"repo": REPO}, headers=auth)
+    assert missing.status_code == 422, missing.text
+    stale = client.post(send_path, json={"repo": REPO, "commit": "d" * 40,
+                                         "preview_id": preview["preview_id"]}, headers=auth)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == "the preview changed; check it again"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["approval"] is None
+
+    good = client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
+                                        "preview_id": preview["preview_id"]}, headers=auth)
+    assert good.status_code == 200, good.text
+    assert good.json()["approved"] is True
+
+
+def test_unseen_files_bound_to_the_prepared_commit_cannot_be_sent(client, auth):
+    """Fault 1: a file added by a new preview after Send is not approved until Send again."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 12, "preview_id": old_preview["preview_id"],
+            "pr_url": "https://github.com/upstream/project/pull/12"}
+    sent = client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
+                                        "preview_id": old_preview["preview_id"]},
+                       headers=auth)
+    assert sent.status_code == 200, sent.text
+
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "f" * 40, "target_commit": "c" * 40,
+        "files": [
+            {"path": "work.py", "additions": 2, "deletions": 0},
+            {"path": "secret.env", "additions": 1, "deletions": 0},
+        ],
+        "size": 3, "title": "Ready work", "description": "Adds it in plain words.",
+        "file_versions": {"work.py": "a" * 40, "secret.env": "s" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    assert reprepared.json()["preview"]["commit"] == "f" * 40
+    assert reprepared.json()["approved"] is False
+    new_preview = reprepared.json()["preview"]
+
+    refused = client.post(opened_path, json=body, headers=auth)
+    assert refused.status_code == 422, refused.text
+    # Sending is bound to the commit that was displayed, so the old commit is stale.
+    stale = client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
+                                         "preview_id": old_preview["preview_id"]},
+                        headers=auth)
+    assert stale.status_code == 409, stale.text
+    resent = client.post(send_path, json={"repo": REPO, "commit": "f" * 40,
+                                          "preview_id": new_preview["preview_id"]},
+                         headers=auth)
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["approval"]["commit"] == "f" * 40
+    assert client.post(opened_path, json={**body, "preview_id": new_preview["preview_id"]},
+                       headers=auth).status_code == 200
+
+
+def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(client, auth):
+    request_id = _ready_request(client, auth)
+    preview_id = _preview_of(client, auth, request_id)["preview_id"]
+    key = _key(client, auth)
+    path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 42, "preview_id": preview_id,
+            "pr_url": "https://github.com/upstream/project/pull/42"}
+    # An API key reporting an opened PR without a person's Send is refused.
+    refused = client.post(path, json=body, headers={"X-API-Key": key})
+    assert refused.status_code == 422, refused.text
+    assert "Send" in refused.text
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {}
+
+    assert client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO, "commit": "e" * 40, "preview_id": preview_id},
+        headers=auth).status_code == 200
+    missing_id = client.post(path, json={"repo": REPO, "pr_number": 42, "pr_url": body["pr_url"]},
+                             headers={"X-API-Key": key})
+    assert missing_id.status_code == 422
+    opened = client.post(path, json=body, headers={"X-API-Key": key})
+    assert opened.status_code == 200, opened.text
+    saved = opened.json()
+    assert saved["status"] == "opened"
+    assert saved["pr_number"] == 42
+    assert saved["pr_url"] == body["pr_url"]
+    assert saved["opened_at"]
+    assert saved["opening_problem"] == ""
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": ["a" * 40]}
+
+    # The same Send reported twice keeps the first PR and does not replace versions.
+    again = client.post(path, json={**body, "pr_number": 99,
+                                    "pr_url": "https://github.com/upstream/project/pull/99"},
+                        headers={"X-API-Key": key})
+    assert again.status_code == 200, again.text
+    assert again.json()["pr_number"] == 42
+    assert again.json()["pr_url"] == body["pr_url"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": ["a" * 40]}
+
+
+@pytest.mark.parametrize("field,value,new_commit", [
+    ("branch", "gbfleet/contribute/other", None),
+    ("commit", "f" * 40, "f" * 40),
+    ("target_commit", "d" * 40, None),
+    ("title", "A different title", None),
+    ("description", "A different description.", None),
+    ("size", 99, None),
+    ("dependencies", [{"id": "GRPH-999", "title": "hidden dep"}], None),
+])
+def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
+        client, auth, field, value, new_commit):
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    body = {"repo": REPO, "pr_number": 7, "preview_id": old_preview["preview_id"],
+            "pr_url": "https://github.com/upstream/project/pull/7"}
+    assert client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
+                                        "preview_id": old_preview["preview_id"]},
+                       headers=auth).status_code == 200
+
+    changed = {
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": new_commit or "e" * 40, "target_commit": "c" * 40,
+        "target_branch": "trunk",
+        "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
+        "size": 2, "title": "Ready work", "description": "Adds it in plain words.",
+        "file_versions": {"work.py": "b" * 40 if field == "commit" else "a" * 40},
+    }
+    changed[field] = value
+    preview = client.post(preview_path, json=changed, headers=auth)
+    assert preview.status_code == 200, preview.text
+    current = preview.json()["preview"]
+    if field == "dependencies":
+        assert preview.json()["dependencies"] == value
+    else:
+        assert current[field] == value
+
+    refused = client.post(opened_path, json=body, headers=auth)
+    assert refused.status_code == 422, refused.text
+    assert "Send" in refused.text
+    assert preview.json()["approved"] is False
+
+    stale = client.post(send_path, json={
+        "repo": REPO, "commit": old_preview["commit"],
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == "the preview changed; check it again"
+
+    if field == "title":
+        # Restoring the original content must not revive the first Send.
+        restored = client.post(preview_path, json={**changed, "title": old_preview["title"]},
+                               headers=auth)
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["preview"]["preview_id"] == old_preview["preview_id"]
+        delayed = client.post(opened_path, json=body, headers=auth)
+        assert delayed.status_code == 422, delayed.text
+        assert restored.json()["approved"] is False
+        assert restored.json()["approval"] is None
+        assert client.post(preview_path, json=changed, headers=auth).status_code == 200
+
+    # A new press on the changed preview opens it.
+    resent = client.post(send_path, json={"repo": REPO, "commit": current["commit"],
+                                          "preview_id": current["preview_id"]}, headers=auth)
+    assert resent.status_code == 200, resent.text
+    identical = client.post(preview_path, json=changed, headers=auth)
+    assert identical.status_code == 200, identical.text
+    assert identical.json()["approved"] is True
+    assert identical.json()["approval"] == resent.json()["approval"]
+    # The first watcher finished after the second Send. Its PR cannot mark B's files sent.
+    delayed = client.post(opened_path, json=body, headers=auth)
+    assert delayed.status_code == 422, delayed.text
+    assert "preview" in delayed.json()["detail"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {}
+    report = {**body, "preview_id": current["preview_id"], "pr_number": 8,
+              "pr_url": "https://github.com/upstream/project/pull/8"}
+    opened = client.post(opened_path, json=report, headers=auth)
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["status"] == "opened"
+    assert opened.json()["pr_number"] == 8
+    assert client.post(opened_path, json=body, headers=auth).status_code == 422
+    replay = client.post(opened_path, json=report, headers=auth)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["opened_at"] == opened.json()["opened_at"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": [changed["file_versions"]["work.py"]]}
+
+
+TARGET_CHANGED = "the target changed after this preview was made; prepare it again"
+
+
+@pytest.mark.parametrize("change,new_value", [
+    ("target_repo", "github.com/stranger/other"),
+    ("target_branch", "release"),
+])
+def test_changing_the_target_before_send_refuses_send_with_the_plain_409(
+        client, auth, change, new_value):
+    """Fault D: a target changed after the preview was made cannot be approved unseen."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    changed_body = {**_fork_body(), change: new_value}
+    changed = client.put("/api/projects/core/contributions",
+                         json=changed_body, headers=auth)
+    assert changed.status_code == 200, changed.text
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["target_problem"] == TARGET_CHANGED
+    refused = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == TARGET_CHANGED
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["approval"] is None
+
+    # Preparing the preview again against the new target changes its id and can be sent.
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": changed_body["target_repo"],
+        "target_branch": changed_body["target_branch"],
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    assert new_preview["target_repo"] == changed_body["target_repo"]
+    assert new_preview["target_branch"] == changed_body["target_branch"]
+    assert reprepared.json()["target_problem"] == ""
+    sent = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": new_preview["preview_id"],
+    }, headers=auth)
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["approved"] is True
+    assert sent.json()["approval"]["target_repo"] == changed_body["target_repo"]
+    assert sent.json()["approval"]["target_branch"] == changed_body["target_branch"]
+
+
+@pytest.mark.parametrize("change,new_value", [
+    ("target_repo", "github.com/stranger/other"),
+    ("target_branch", "release"),
+])
+def test_changing_the_target_after_send_keeps_approved_false_and_shows_the_plain_text(
+        client, auth, change, new_value):
+    """Fault D: a changed target after Send invalidates approval and shows why on the page."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    old_body = {"repo": REPO, "pr_number": 8, "preview_id": old_preview["preview_id"],
+                "pr_url": "https://github.com/upstream/project/pull/8"}
+    assert client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth).status_code == 200
+    changed_body = {**_fork_body(), change: new_value}
+    changed = client.put("/api/projects/core/contributions",
+                         json=changed_body, headers=auth)
+    assert changed.status_code == 200, changed.text
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["target_problem"] == TARGET_CHANGED
+    # The old approval still names the target stored with the preview, not the setting's.
+    assert listed[0]["approval"]["target_repo"] == TARGET
+    assert listed[0]["approval"]["target_branch"] == "trunk"
+    refused = client.post(opened_path, json=old_body, headers=auth)
+    assert refused.status_code == 422, refused.text
+
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": changed_body["target_repo"],
+        "target_branch": changed_body["target_branch"],
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    resent = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": new_preview["preview_id"],
+    }, headers=auth)
+    assert resent.status_code == 200, resent.text
+    assert resent.json()["approved"] is True
+    assert resent.json()["approval"]["target_repo"] == changed_body["target_repo"]
+    assert resent.json()["approval"]["target_branch"] == changed_body["target_branch"]
+    link = (
+        "https://github.com/upstream/project/pull/8"
+        if changed_body["target_repo"] == TARGET
+        else "https://github.com/stranger/other/pull/8"
+    )
+    opened = client.post(opened_path, json={
+        "repo": REPO, "pr_number": 8, "pr_url": link, "preview_id": new_preview["preview_id"],
+    }, headers=auth)
+    assert opened.status_code == 200, opened.text
+
+
+def test_preview_id_changes_when_only_the_preview_target_repository_changes(client, auth):
+    """Fault D: target_repo is part of the preview id hash."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": "github.com/stranger/other",
+        "target_branch": "trunk",
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    assert new_preview["target_repo"] == "github.com/stranger/other"
+    assert reprepared.json()["target_repo"] == "github.com/stranger/other"
+
+
+@pytest.mark.parametrize("pr_url,pr_number", [
+    ("https://evil.example/pull/5", 5),
+    ("http://github.com/upstream/project/pull/5", 5),
+    ("https://github.com/someone/else/pull/5", 5),
+    ("https://github.com/upstream/project/pull/6", 5),
+    ("https://github.com/upstream/project/pull/5/files", 5),
+])
+def test_opened_link_must_be_the_targets_own_pull_request_url(
+        client, auth, pr_url, pr_number):
+    """Fault 7: /opened accepts only https://github.com/<target owner>/<name>/pull/<n>."""
+    request_id = _ready_request(client, auth)
+    preview_id = _preview_of(client, auth, request_id)["preview_id"]
+    assert client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO, "commit": "e" * 40, "preview_id": preview_id},
+        headers=auth).status_code == 200
+    refused = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/opened",
+        json={"repo": REPO, "preview_id": preview_id, "pr_number": pr_number, "pr_url": pr_url},
+        headers=auth)
+    assert refused.status_code == 422, refused.text
+    assert "https://github.com/upstream/project/pull/" in refused.text
+
+
+def test_an_opening_problem_stays_prepared_keeps_the_send_and_clears_on_success(
+        client, auth):
+    """Fault 6: a missing branch, refused push or refused PR is visible on the page."""
+    request_id = _ready_request(client, auth)
+    preview_id = _preview_of(client, auth, request_id)["preview_id"]
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    problem_path = f"/api/projects/core/contributions/requests/{request_id}/opening-problem"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    assert client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
+                                        "preview_id": preview_id},
+                       headers=auth).status_code == 200
+
+    problem = client.post(problem_path, json={
+        "repo": REPO, "problem": "the prepared branch could not be pushed: refused",
+    }, headers=auth)
+    assert problem.status_code == 200, problem.text
+    saved = problem.json()
+    assert saved["status"] == "prepared"
+    assert saved["approved"] is True
+    assert saved["approval"]["commit"] == "e" * 40
+    assert saved["opening_problem"] == "the prepared branch could not be pushed: refused"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["opening_problem"] == saved["opening_problem"]
+
+    opened = client.post(opened_path, json={
+        "repo": REPO, "pr_number": 21, "preview_id": preview_id,
+        "pr_url": "https://github.com/upstream/project/pull/21",
+    }, headers=auth)
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["status"] == "opened"
+    assert opened.json()["opening_problem"] == ""
+
+    other = _ready_request(client, auth, title="Another work")
+    other_preview_id = _preview_of(client, auth, other)["preview_id"]
+    other_send = f"/api/projects/core/contributions/requests/{other}/send"
+    other_problem = f"/api/projects/core/contributions/requests/{other}/opening-problem"
+    other_preview = f"/api/projects/core/contributions/requests/{other}/preview"
+    assert client.post(other_send, json={"repo": REPO, "commit": "e" * 40,
+                                         "preview_id": other_preview_id},
+                       headers=auth).status_code == 200
+    assert client.post(other_problem, json={"repo": REPO, "problem": "missing branch"},
+                       headers=auth).status_code == 200
+    cleared = client.post(other_preview, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + other,
+        "commit": "f" * 40, "target_commit": "c" * 40,
+        "target_branch": "trunk",
+        "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
+        "size": 2, "title": "Another work", "description": "Adds it in plain words.",
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["opening_problem"] == ""
+    assert cleared.json()["approved"] is False
+
+
+def test_send_refuses_422_when_the_repository_has_no_sending_setting(client, auth):
+    """Fault B: Send is refused with a plain 422 when the setting does not send."""
+    from app.db import SessionLocal
+    from app.models import RepoContribution
+
+    request_id = _ready_request(client, auth)
+    preview_id = _preview_of(client, auth, request_id)["preview_id"]
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    changed = client.put("/api/projects/core/contributions",
+                         json={"repo": REPO, "method": "own"}, headers=auth)
+    assert changed.status_code == 200, changed.text
+    refused = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40, "preview_id": preview_id,
+    }, headers=auth)
+    assert refused.status_code == 422, refused.text
+    assert "does not send work to a target" in refused.json()["detail"]
+
+    other = _ready_request(client, auth, title="No setting work")
+    other_preview_id = _preview_of(client, auth, other)["preview_id"]
+    db = SessionLocal()
+    try:
+        row = db.query(RepoContribution).filter(
+            RepoContribution.project_id == "core", RepoContribution.repo == REPO
+        ).one()
+        db.delete(row)
+        db.commit()
+    finally:
+        db.close()
+    other_send = f"/api/projects/core/contributions/requests/{other}/send"
+    missing = client.post(other_send, json={
+        "repo": REPO, "commit": "e" * 40, "preview_id": other_preview_id,
+    }, headers=auth)
+    assert missing.status_code == 422, missing.text
+    assert "does not send work to a target" in missing.json()["detail"]
+
+
+def test_blank_target_branch_uses_the_previews_resolved_branch_through_send_and_open(
+        client, auth):
+    """Fault A: a blank setting sends against the branch the preview really used."""
+    request_id = _ready_request(
+        client, auth,
+        setting_body={**_fork_body(), "target_branch": None},
+        preview_target_branch="main",
+    )
+    preview = _preview_of(client, auth, request_id)
+    assert preview["target_branch"] == "main"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["target_branch"] == "main"
+    assert listed[0]["preview"]["target_branch"] == "main"
+    sent = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/send",
+        json={"repo": REPO, "commit": "e" * 40,
+              "preview_id": preview["preview_id"]},
+        headers=auth,
+    )
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["approved"] is True
+    assert sent.json()["approval"]["target_branch"] == "main"
+    opened = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/opened",
+        json={"repo": REPO, "pr_number": 31, "preview_id": preview["preview_id"],
+              "pr_url": "https://github.com/upstream/project/pull/31"},
+        headers=auth,
+    )
+    assert opened.status_code == 200, opened.text
+    assert opened.json()["status"] == "opened"
+
+
+def test_send_binds_to_the_whole_preview_id_not_only_the_commit(client, auth):
+    """Fault C: unseen title, description or files under the same commit are not sent."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_branch": "trunk",
+        "files": [
+            {"path": "work.py", "additions": 2, "deletions": 0},
+            {"path": "secret.env", "additions": 1, "deletions": 0},
+        ],
+        "size": 3, "title": "Unseen title",
+        "description": "Unseen description.",
+        "file_versions": {"work.py": "a" * 40, "secret.env": "s" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["commit"] == old_preview["commit"] == "e" * 40
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    assert reprepared.json()["approved"] is False
+
+    stale = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == "the preview changed; check it again"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+
+    good = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": new_preview["preview_id"],
+    }, headers=auth)
+    assert good.status_code == 200, good.text
+    assert good.json()["approved"] is True
+    assert good.json()["approval"]["title"] == "Unseen title"
+    assert good.json()["approval"]["description"] == "Unseen description."
+    assert good.json()["approval"]["preview_id"] == new_preview["preview_id"]
