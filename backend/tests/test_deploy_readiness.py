@@ -108,7 +108,7 @@ def test_the_proxy_outlives_a_full_length_park():
     would silently reintroduce it, and the number that matters is the gap between them."""
     from app.services.fleet import MAX_WAIT_SECONDS
 
-    m = re.search(r"response_header_timeout\s+(\d+)s", _CADDYFILE)
+    m = re.search(r"response_header_timeout\s+\{\$PROXY_TIMEOUT:(\d+)s\}", _CADDYFILE)
     assert m, "no response_header_timeout — the default would sever a full park"
     assert int(m.group(1)) > MAX_WAIT_SECONDS, (
         f"response_header_timeout {m.group(1)}s must exceed MAX_WAIT_SECONDS {MAX_WAIT_SECONDS}s; "
@@ -123,7 +123,7 @@ def test_the_proxy_outlives_an_llm_bound_call():
     Asserted as a relation so raising either side without the other reintroduces it."""
     from app.config import settings
 
-    m = re.search(r"response_header_timeout\s+(\d+)s", _CADDYFILE)
+    m = re.search(r"response_header_timeout\s+\{\$PROXY_TIMEOUT:(\d+)s\}", _CADDYFILE)
     assert m, "no response_header_timeout"
     assert int(m.group(1)) > settings.llm_timeout_seconds, (
         f"response_header_timeout {m.group(1)}s must exceed llm_timeout_seconds "

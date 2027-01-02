@@ -15,6 +15,16 @@ else
   export REDIRECT_SNIPPET="${CONF}/redirect.off.caddy"
 fi
 
+# proxy-timeout:begin
+# The API's wait for a model is LLM_TIMEOUT_SECONDS; the proxy must wait longer, or a slow answer
+# becomes the proxy's 504 while the call still runs (GRPH-3791). 30s past the AI limit, never
+# under the 120s a parked claim_cluster needs. A value that is not a number keeps the default.
+LLM_SECONDS=$(printf %s "${LLM_TIMEOUT_SECONDS:-90}" | awk '/^[0-9]+(\.[0-9]+)?$/ {print int($1 + 0.999); next} {print 90}')
+PROXY_SECONDS=$((LLM_SECONDS + 30))
+[ "${PROXY_SECONDS}" -lt 120 ] && PROXY_SECONDS=120
+export PROXY_TIMEOUT="${PROXY_SECONDS}s"
+# proxy-timeout:end
+
 TLS_DIR=/etc/graphban/tls
 mkdir -p "${TLS_DIR}"
 # Caddy refuses to start an https site whose certificate files are absent, and a fresh box has
