@@ -1181,6 +1181,16 @@ is `Cancelled a request for input this run cannot answer: <thing>`, the reported
 `<thing>` instead of "could not run"; any other exit 1 keeps that meaning and appends the last
 error event as before.
 
+**One data directory per child** (GRPH-3801). OpenCode keeps its session database in
+`$XDG_DATA_HOME/opencode/opencode.db`, shared by every process on the machine. Each child the
+fleet launches gets its own private `XDG_DATA_HOME` directory (marked on the `Launch` as
+`data_dir`), with the operator's `auth.json` linked into it and the operator's config directory
+and `OPENCODE_CONFIG_CONTENT` left alone, so sign-in and provider settings still work. The
+directory is removed when the child's worktree is reaped, never while the child is running. A
+child that exits 1 with the recorded SQLite lock error event (`Failed to execute statement`, or
+a message naming the lock) is reported as `OpenCode's database was locked`; it is not counted as
+a failed attempt, and the ticket is offered again with any salvaged branch named.
+
 ## `codex` — measured on 0.174.0, 2026-12-08 (GRPH-2324)
 
 Until GRPH-2324 this section was "one thing that is not solved". `codex` was declared and
