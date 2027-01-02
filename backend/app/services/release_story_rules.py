@@ -104,18 +104,56 @@ def _comparison_ok(n: float, over: bool, pool: set[float]) -> bool:
 
 
 def is_plain(card: dict) -> bool:
-    """A plain card sits under the hood. Moving a card there is one of the three ways to clear
-    a mark (edit it, remove the claim, move it), so its text and picture no longer make claims
-    the rules judge: the page shows it as a ticket title."""
-    return card.get("group") == story_svc.UNDER_THE_HOOD
+    """A plain card: ticket title, under the hood, no claims, no picture, no sources.
+
+    Sitting in the hood is not enough: leftover claims still show in the sheet, so they
+    are judged. Moving a card there (`edit_card`) strips those claims and restores the
+    ticket title, which is what makes the card plain."""
+    return (card.get("group") == story_svc.UNDER_THE_HOOD
+            and not (card.get("what_changed") or "").strip()
+            and not (card.get("how_it_helps") or "").strip()
+            and not (card.get("sources") or [])
+            and not card.get("picture"))
+
+
+def _ticket_title(card: dict, texts: dict) -> str:
+    """The ticket's own title: the first line of its source text, or the ticket key."""
+    body = ((texts.get(card.get("ticket")) or {}).get("ticket") or "").strip()
+    if body:
+        return body.split("\n", 1)[0].strip() or (card.get("ticket") or "")
+    return card.get("ticket") or ""
+
+
+def make_plain(card: dict, texts: dict) -> dict:
+    """Drop claims, picture and sources, and restore the ticket title. Under the hood
+    is a list of ticket titles; leftover text would still open in the sheet."""
+    card["group"] = story_svc.UNDER_THE_HOOD
+    card["title"] = _ticket_title(card, texts)
+    card["what_changed"] = ""
+    card["how_it_helps"] = ""
+    card["picture"] = None
+    card["sources"] = []
+    card["large"] = False
+    return card
+
+
+def _title_problems(card: dict, texts: dict, records: set[float] | frozenset) -> list[str]:
+    """Numbers in the title that the ticket (and records) do not hold. The page shows
+    the title even under the hood, so a plain card is still judged on it."""
+    t = card["ticket"]
+    own = numbers((texts.get(t) or {}).get("ticket") or "")
+    title = card.get("title") or ""
+    return [f"{t}: the number {n:g} is in no source"
+            for n in sorted(numbers(title) - own - set(records))]
 
 
 def check_card(card: dict, texts: dict, records: set[float] | frozenset = frozenset()) -> list[str]:
     """The reasons `card` fails; an empty list means it passes.
 
-    A plain card never fails a rule. A card's own ticket is always a source for its title."""
+    A plain card never fails a claim rule. Its title is still checked: the page shows it.
+    A card's own ticket is always a source for its title."""
     if is_plain(card):
-        return []
+        return _title_problems(card, texts, records)
     t = card["ticket"]
     problems: list[str] = []
     claims = {"what_changed": card.get("what_changed") or "",
@@ -307,6 +345,8 @@ def edit_card(card: dict, changes: dict, texts: dict,
               "try_it"):
         if k in changes:
             card[k] = changes[k]
+    if card.get("group") == story_svc.UNDER_THE_HOOD:
+        make_plain(card, texts)
     if card.get("security_confirmed") and card["security_confirmed"] != _read_digest(card):
         card.pop("security_confirmed", None)
     reasons = check_card(card, texts, records)

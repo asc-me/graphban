@@ -298,8 +298,40 @@ def test_marked_card_is_cleared_three_ways(how):
         rules.edit_card(card, {"title": "Faster", "what_changed": "", "sources": []}, TEXTS)
     else:
         rules.edit_card(card, {"group": rs.UNDER_THE_HOOD}, TEXTS)
+        assert card["what_changed"] == "" and card["how_it_helps"] == ""
+        assert card["sources"] == [] and card["picture"] is None
+        assert card["title"] == "Search now takes 100 ms instead of 600 ms"
+        assert rules.is_plain(card)
     assert "reasons" not in card
     assert rules.approval_check([card], TEXTS) == []
+
+
+def test_under_the_hood_invented_claim_still_blocks():
+    """A card filed under the hood with leftover claims is not plain: the rules still run."""
+    invented = _card(group=rs.UNDER_THE_HOOD, title="Search is 90 times faster",
+                     what_changed="Invented claim with 42 percent gain",
+                     how_it_helps="Unsourced", sources=[])
+    problems = rules.check_card(invented, TEXTS)
+    assert problems
+    assert rules.approval_check([invented], TEXTS)
+    with pytest.raises(rs.StoryInvalid):
+        rules.require_approvable([invented], TEXTS)
+    titled = _card(group=rs.UNDER_THE_HOOD, title="Search is 90 times faster")
+    assert any("90" in p for p in rules.check_card(titled, TEXTS))
+
+
+def test_model_cannot_skip_rules_by_filing_under_the_hood():
+    from app.services import release_story_draft as rsd
+
+    facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
+    batch = [{"ticket": "GRPH-1", "title": "Search now takes 100 ms instead of 600 ms"}]
+    raw = {"cards": [{"ticket": "GRPH-1", "group": rs.UNDER_THE_HOOD,
+                      "title": "Search is 90 times faster",
+                      "what_changed": "Invented claim with 42 percent gain",
+                      "how_it_helps": "", "sources": []}]}
+    cards = rsd._batch_cards(raw, batch, {"GRPH-1": 0}, facts, TEXTS)
+    assert cards[0].get("reasons")
+    assert rules.approval_check(cards, TEXTS)
 
 
 def test_edit_reruns_checks_and_new_problem_appears():

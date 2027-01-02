@@ -645,6 +645,9 @@ problem description (six words in a row); such a card is marked.
 - `release_story_rules.approval_blockers` returns what still blocks; wiring it into the approve
   action is GRPH-3760: `approval_check` re-runs every rule on the cards as they are (stored reasons
   never decide) and adds these blockers; `require_approvable` raises on any. A marked card is
-  cleared by editing it (`edit_card`), removing the claim, or moving it under the hood (a plain
-  card). Confirmation stores a digest of the title, text and picture; changing any, or drafting
-  the card again, means it must be confirmed again.
+  cleared by editing it (`edit_card`), removing the claim, or moving it under the hood.
+  Moving it there makes it plain: `edit_card` drops the claims, picture and sources and
+  restores the ticket title. A card that still carries claims under the hood is not plain,
+  and the source and number rules still run on it. Confirmation stores a digest of the
+  title, text and picture; changing any, or drafting the card again, means it must be
+  confirmed again. Wiring `require_approvable` into the approve action is GRPH-3762.
