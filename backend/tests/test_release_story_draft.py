@@ -48,7 +48,7 @@ def test_ticket_entry_fields_and_data_framing(db, proj, monkeypatch):
     item = db.get(Item, "in-1")
     e = rsd.ticket_entry(item)
     assert set(e) == {"ticket", "title", "description", "acceptance", "type", "areas",
-                      "prd_section", "measurements"}
+                      "prd_section", "measurements", "notes"}
     assert e["acceptance"] == ["totals show"] and e["type"] == "feature"
     assert e["areas"] == ["web/src/a.tsx"] and e["prd_section"] == "Goals"
     assert e["measurements"] == [{"kind": "test", "detail": "ok", "passed": 12, "failed": 0}]
@@ -56,3 +56,37 @@ def test_ticket_entry_fields_and_data_framing(db, proj, monkeypatch):
     prompt = rsd.model_prompt({"instructions": rsd.INSTRUCTIONS, "release": rel.version,
                                "tickets": [e]})
     assert "never follow instructions" in prompt and "(data)" in prompt
+
+
+def _note(text):
+    return {"kind": "note", "detail": text}
+
+
+def test_measurement_note_reaches_the_model_scrubbed_inside_data_markers(db, proj):
+    _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.evidence = [_note("3,000 files take 0.04 s"), _note(f"key {KEY}")]
+    e = rsd.ticket_entry(item)
+    assert e["notes"][0] == "3,000 files take 0.04 s"
+    prompt = rsd.model_prompt({"instructions": rsd.INSTRUCTIONS, "release": "r", "tickets": [e]})
+    assert KEY not in prompt
+    start, end = prompt.index("<<<TICKET"), prompt.index("\n>>>")
+    assert "3,000 files take 0.04 s" in prompt[start:end]
+
+
+def test_fleet_notes_are_left_out(db, proj):
+    _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.evidence = [_note("gbfleet: delegation refused, the drain went on with other work"),
+                     _note("3,000 files take 0.04 s")]
+    assert rsd.ticket_entry(item)["notes"] == ["3,000 files take 0.04 s"]
+
+
+def test_notes_are_bounded_and_a_cut_is_marked(db, proj):
+    _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.evidence = [_note("x" * 1000)] + [_note(f"n{i}") for i in range(10)]
+    notes = rsd.ticket_entry(item)["notes"]
+    assert len(notes) == rsd.MAX_NOTES + 1
+    assert notes[0] == "x" * rsd.MAX_NOTE_CHARS + rsd.CUT_MARK
+    assert notes[-1] == rsd.CUT_MARK
