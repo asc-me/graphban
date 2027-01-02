@@ -506,12 +506,9 @@ def test_a_stream_that_goes_quiet_after_its_last_token_ends_at_the_limit(
     """A stream that sends a token and then stops must be cut at the wall-clock deadline.
 
     httpx's read timeout is per-read, so without this the call waits the limit TWICE (the
-    deadline, then another full read timeout). The clock is driven by the test: as soon as
-    the first token is consumed, the test moves it to the limit plus the stated margin while
-    the fake provider is blocked, so no real waiting happens.
+    deadline, then another full read timeout). The clock is driven: the stalled read is
+    given what is left of the limit (`StreamDeadline.read`), so no real waiting happens.
     """
-    import threading
-
     from app.config import settings
     from app.errors import Unavailable
     from app.providers import base as pbase
@@ -520,23 +517,29 @@ def test_a_stream_that_goes_quiet_after_its_last_token_ends_at_the_limit(
     monkeypatch.setattr(settings, "llm_timeout_seconds", budget)
     clock = {"t": 0.0}
     monkeypatch.setattr(pbase, "_now", lambda: clock["t"])
+    monkeypatch.setattr(openai_compat, "_now", lambda: clock["t"])
+    monkeypatch.setattr(ollama, "_now", lambda: clock["t"])
 
-    class _QuietAfterOne(_FakeStreamResponse):
-        def __init__(self, first_line):
-            super().__init__([first_line])
-            self._release = threading.Event()
+    class _QuietAfterOne:
+        def __init__(self, timeout):
+            self.timeout = timeout
+
+        def __enter__(self):
+            return self
 
         def __exit__(self, *exc):
-            self._release.set()
             return False
+
+        def raise_for_status(self):
+            pass
 
         def iter_lines(self):
             yield line
-            # No more tokens arrive: in production this is a blocked read until httpx's
-            # per-read timeout. The event only keeps the old (unfixed) path from hanging.
-            self._release.wait(0.4)
+            # No more tokens: the stalled read waits what is left of the limit.
+            clock["t"] += self.timeout.read
+            raise httpx.ReadTimeout("The read operation timed out")
 
-    monkeypatch.setattr(httpx, "stream", lambda *a, **k: _QuietAfterOne(line))
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: _QuietAfterOne(k["timeout"]))
     chat = (openai_compat.OpenAICompatChat("https://gw.example/v1", "k", "m")
             if adapter == "openai_compat" else ollama.OllamaChat("https://gw.example", "m"))
 
@@ -544,10 +547,6 @@ def test_a_stream_that_goes_quiet_after_its_last_token_ends_at_the_limit(
     with pytest.raises(Unavailable) as ei:
         for piece in chat.stream(system="s", context="c", question="q"):
             seen.append(piece)
-            if len(seen) == 1:
-                # The token arrived, then the stream went quiet; the clock reaches the
-                # latest acceptable end (the limit plus the stated margin).
-                clock["t"] = budget + pbase.STREAM_DEADLINE_MARGIN_SECONDS
     assert seen == ["hello"], "the token before the silence still reached the caller"
     assert clock["t"] <= budget + pbase.STREAM_DEADLINE_MARGIN_SECONDS
     assert ei.value.retryable is True
@@ -584,10 +583,13 @@ def test_approval_judge_stops_inside_the_proxy_wait_at_180(client, auth, monkeyp
     from app.services.platform import Resolved
 
     budget = 180.0
-    proxy_wait = 2 * budget + 30.0  # GRPH-3791 sizes the web proxy's wait at this
+    from tests.test_grill_timeout import _proxy_wait_seconds
+
+    proxy_wait = _proxy_wait_seconds(budget)  # GRPH-3791 derives the proxy wait from the limit
     monkeypatch.setattr(settings, "llm_timeout_seconds", budget)
     clock = {"t": 0.0}
     monkeypatch.setattr(pbase, "_now", lambda: clock["t"])
+    monkeypatch.setattr(openai_compat, "_now", lambda: clock["t"])
 
     answer = json.dumps({"ready": True, "ambiguous": [], "untestable": [],
                          "reason": "specific enough"})

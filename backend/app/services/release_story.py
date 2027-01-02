@@ -144,10 +144,18 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         "try_it": _try_it(raw.get("try_it"), ticket, reading),
         "sources": sources,
     }
+    reasons = raw.get("reasons")
+    if reasons is not None:
+        if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):
+            raise StoryInvalid(f"{ticket}: reasons must be a list of text")
+        kept = [r.strip() for r in reasons if r.strip()]
+        if kept:
+            card["reasons"] = kept
     return card
 
 
-def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False) -> dict:
+def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False,
+               source_texts: dict | None = None) -> dict:
     """A valid story for release `version`, from `draft` and the records in `facts`.
 
     `facts` maps each ticket in the release to `{"model", "send_backs", "prd"}`. Raises
@@ -180,20 +188,34 @@ def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bo
     large = sum(1 for c in cards if c["large"])
     if large > MAX_LARGE:
         raise StoryInvalid(f"{large} large cards; at most {MAX_LARGE} can be large")
+    if source_texts is not None:
+        from app.services import release_story_rules as rules
+
+        rules.mark_cards(cards, source_texts, rules.record_numbers(facts))
     cards.sort(key=lambda c: (_band(c), c["order"]))
     by_group = {g: sum(1 for c in cards if c["group"] == g) for g in GROUPS}
     return {"format_version": FORMAT_VERSION, "release": version,
             "totals": {"tickets": len(cards), "by_group": by_group}, "cards": cards}
 
 
-def validate_story(story: dict, facts: dict[str, dict]) -> dict:
+def validate_story(story: dict, facts: dict[str, dict], *,
+                   source_texts: dict | None = None) -> dict:
     """Check a finished story file; returns it as the records say it should read.
 
-    A valid file round-trips: `validate_story(s, facts) == s`."""
+    A valid file round-trips: `validate_story(s, facts) == s`. Saving a draft passes
+    `source_texts` so a card that fails a source or number rule is marked with the reason."""
     if not isinstance(story, dict):
         raise StoryInvalid("a story is an object")
     version = _text(story.get("release"), "the release version", required=True)
-    return make_story(version, facts, story)
+    return make_story(version, facts, story, source_texts=source_texts)
+
+
+def save_story(story: dict, facts: dict[str, dict], source_texts: dict) -> dict:
+    """A draft stored for approval: shape is checked, and a card that fails a source or
+    number rule is kept with the reasons on it. Approving needs a clean result (GRPH-3760)."""
+    if source_texts is None:
+        raise StoryInvalid("source texts are required to save a story")
+    return validate_story(story, facts, source_texts=source_texts)
 
 
 def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
@@ -222,7 +244,9 @@ def read_story(raw, facts: dict[str, dict] | None = None) -> dict | None:
 
     Reading is kinder than making: a card whose picture template is unknown is kept without
     its picture. An unknown format version, or a file that fails validation for any other
-    reason, is no story; the caller shows today's grouped notes."""
+    reason, is no story; the caller shows today's grouped notes. Reading an approved page
+    checks the file's shape only: the approver decided, and a ticket edited later must not
+    hide a page that is out."""
     if not isinstance(raw, dict):
         return None
     if facts is None:
