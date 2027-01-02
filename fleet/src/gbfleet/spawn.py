@@ -589,27 +589,120 @@ def _git(args: list[str], cwd: Path) -> tuple[int, str]:
     return r.returncode, r.stdout
 
 
-def _unpushed_checkouts(root: Path) -> list[Path]:
-    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged).
+def _within(path: str | Path, root: Path) -> bool:
+    """Whether `path` resolves to `root` or to somewhere under it."""
+    top = os.path.normcase(os.path.realpath(root))
+    try:
+        return os.path.commonpath([os.path.normcase(os.path.realpath(path)), top]) == top
+    except ValueError:  # another drive
+        return False
 
-    `--branches` does not list a detached HEAD, so a clean checkout whose only unpublished
-    commit is that HEAD would be removed. HEAD is named beside `--branches` when it exists.
-    An unborn HEAD is not a commit, and a missing one is not a reason to keep the directory.
+
+def _path_of_remote(url: str) -> str | None:
+    """The path a remote URL names on this machine; None when it names another host.
+
+    Git's own rule: `file://` and a bare path are local, any other scheme is a host, and
+    `host:path` is ssh unless a slash comes before the colon (or it is a Windows drive).
     """
+    if url.startswith("file://"):
+        path = url[len("file://"):]
+        return path[1:] if WINDOWS and path[2:3] == ":" else path
+    if "://" in url:
+        return None
+    head, colon, _rest = url.partition(":")
+    if colon and "/" not in head and "\\" not in head and not (WINDOWS and len(head) == 1):
+        return None
+    return url
+
+
+def _remotes_elsewhere(here: Path, root: Path) -> list[str] | None:
+    """`rev-list` arguments naming the remotes whose refs show a commit is held elsewhere.
+
+    A remote kept under `root` is removed with it, so a push to it is not held anywhere else.
+    None when the remotes cannot be read.
+    """
+    rc, listed = _git(["remote", "-v"], here)
+    if rc:
+        return None
+    local: dict[str, bool] = {}
+    for line in listed.splitlines():
+        name, _tab, url = line.partition("\t")
+        url = url.rsplit(" (", 1)[0].strip()  # drop "(fetch)" or "(push)"
+        path = _path_of_remote(url)
+        inside = not url or (path is not None and _within(os.path.join(here, path), root))
+        local[name] = local.get(name, False) or inside
+    # A name `rev-list` would read as a pattern cannot be named to it, so it shows nothing.
+    return [f"--remotes={name}" for name, inside in local.items()
+            if not inside and not set(name) & set("*?[\\")]
+
+
+#: More reflog entries than this in a linked worktree are not judged: the checkout is kept.
+_REFLOG_TIPS = 400
+_UNREAD = "its state could not be read"
+_UNSAVED = "it has uncommitted or untracked files"
+_UNPUSHED = "it has a commit, a stash or a reflog entry that is on no remote outside this directory"
+
+
+def _why_kept(here: Path, root: Path, bare: bool = False) -> str:
+    """Why the repository at `here` must outlive `root`; "" when removing it loses nothing.
+
+    What is judged is what goes when `root` goes. A repository stored under `root` loses
+    every commit it can reach, so all of them are checked: each ref (branches, tags, the
+    stash, notes), each HEAD (a detached one is listed by no branch) and each reflog (older
+    stashes, a commit left behind by `reset --hard` or a checkout). A worktree whose
+    repository is stored outside `root` loses only its own files, its HEAD and its HEAD
+    reflog; the outer repository's branches and stash stay where they are. Anything that
+    cannot be read is a reason to keep.
+    """
+    rc, common = _git(["rev-parse", "--git-common-dir"], here)
+    elsewhere = _remotes_elsewhere(here, root)
+    if rc or not common.strip() or elsewhere is None:
+        return _UNREAD
+    if not bare:
+        rc, dirty = _git(["status", "--porcelain"], here)
+        if rc:
+            return _UNREAD
+        if dirty.strip():
+            return _UNSAVED
+    if _within(os.path.join(here, common.strip()), root):
+        tips = ["--all", "--reflog"]
+    else:
+        rc, walked = _git(["rev-list", "-g", "HEAD"], here)
+        tips = sorted(set(walked.split())) if rc == 0 else []
+        if len(tips) > _REFLOG_TIPS:
+            return _UNREAD
+        if _git(["rev-parse", "--verify", "--quiet", "HEAD"], here)[0] == 0:
+            tips.append("HEAD")  # an unborn HEAD is not a commit
+        if not tips:
+            return ""
+    rc, ahead = _git(["rev-list", "-n", "1", *tips, "--not", *elsewhere], here)
+    if rc:
+        return _UNREAD
+    return _UNPUSHED if ahead.strip() else ""
+
+
+def _kept_checkouts(root: Path) -> list[tuple[Path, str]]:
+    """Each git repository under `root` that must not be removed, with the reason."""
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
+        here = Path(dirpath)
         if ".git" in dirnames or ".git" in filenames:
-            here = Path(dirpath)
             if ".git" in dirnames:
                 dirnames.remove(".git")
-            rc, dirty = _git(["status", "--porcelain"], here)
-            revs = ["rev-list", "--branches", "--not", "--remotes", "-n", "1"]
-            if _git(["rev-parse", "--verify", "--quiet", "HEAD"], here)[0] == 0:
-                revs = ["rev-list", "HEAD", "--branches", "--not", "--remotes", "-n", "1"]
-            rc2, ahead = _git(revs, here)
-            if rc or rc2 or dirty.strip() or ahead.strip():
-                found.append(here)
+            why = _why_kept(here, root)
+        elif "HEAD" in filenames and "objects" in dirnames and "refs" in dirnames:
+            dirnames[:] = []  # a bare repository: it has no files of its own to judge
+            why = _why_kept(here, root, bare=True)
+        else:
+            continue
+        if why:
+            found.append((here, why))
     return found
+
+
+def _unpushed_checkouts(root: Path) -> list[Path]:
+    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged)."""
+    return [here for here, _why in _kept_checkouts(root)]
 
 
 def clear_child_tmp(child: Child) -> bool:
@@ -621,10 +714,11 @@ def clear_child_tmp(child: Child) -> bool:
     tmp = getattr(child, "tmpdir", None)
     if tmp is None or child.running or not tmp.is_dir() or tmp.is_symlink():
         return True
-    kept = _unpushed_checkouts(tmp)
+    kept = _kept_checkouts(tmp)
     if kept:
         observe.emit("child_tmp_kept", path=str(tmp), branch=child.branch,
-                     checkouts=[str(k) for k in kept],
+                     checkouts=[str(here) for here, _why in kept],
+                     reasons=[why for _here, why in kept],
                      detail="a checkout in the child's temp directory has work on no remote")
         return False
     def _writable(func, path, _exc):
