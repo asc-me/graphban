@@ -16,6 +16,8 @@ import { RulePackCard } from "@/features/settings/RulePackCard";
 import { Markdown } from "@/lib/markdown";
 import { useQuery } from "@tanstack/react-query";
 import { keys, useAutoUpdate, useConfig, useUpdateCheck } from "@/lib/queries";
+import { Link } from "react-router-dom";
+import { settingsPath } from "@/lib/routes";
 import type { ReleaseNotes, UpdateCheck, UpdateProgress } from "@/lib/types";
 
 function Label({ children }: { children: React.ReactNode }) {
@@ -259,7 +261,7 @@ function CallRow({ line, grouped }: { line: string; grouped: boolean }) {
 }
 
 /** Body of a release note: the "Since <prev>" list as pill rows under its headings, the rest as markdown. */
-function NotesBody({ body }: { body: string }) {
+export function NotesBody({ body }: { body: string }) {
   const since = parseSince(body);
   if (!since) return <Markdown source={body} />;
   return (
@@ -316,6 +318,13 @@ function NotesAccordion({ label, notes }: { label: string; notes: ReleaseNotes }
           <p>No notes on this release.</p>
         ) : null}
         {notes.state === "present" ? <NotesBody body={notes.body} /> : null}
+        {notes.tag ? (
+          <p className="mt-2">
+            <Link className="text-accent underline" to={settingsPath(`deployment/updates/${encodeURIComponent(notes.tag)}`)}>
+              Open {notes.tag} as a page
+            </Link>
+          </p>
+        ) : null}
       </div>
     </details>
   );

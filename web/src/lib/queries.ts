@@ -76,6 +76,7 @@ export const keys = {
    *  per-deployment choice: the same committed catalog resolves differently in two projects. */
   fleetTierMap: (projectId?: string) => ["fleet-tier-map", projectId] as const,
   updateCheck: ["update-check"] as const,
+  releaseStory: (tag: string) => ["release-story", tag] as const,
   https: ["https"] as const,
   autoUpdate: ["auto-update"] as const,
   rulePack: ["rule-pack"] as const,
@@ -1604,6 +1605,14 @@ export function useSyncUnlink() {
       qc.invalidateQueries({ queryKey: ["sync-status"] });
       qc.invalidateQueries({ queryKey: ["sync-org"] });
     },
+  });
+}
+
+export function useReleaseStory(tag: string) {
+  return useQuery({
+    queryKey: keys.releaseStory(tag),
+    queryFn: () => api.releaseStory(tag),
+    retry: false,
   });
 }
 
