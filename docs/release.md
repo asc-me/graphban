@@ -631,6 +631,9 @@ problem description (six words in a row); such a card is marked.
 - The rule applies to a card whose ticket is marked security, or that the AI or a person flags
   (`security` on the card). The AI can add the flag, never remove it. Only an owner or admin can
   remove it (`security_removed_by` records who), and removing it clears the confirmation.
+- Confirmation (`security_confirmed`) and the removal record are set only by a person
+  (`confirm_security` / `set_security`). A draft parsed from the model drops those fields even
+  if the answer includes them.
 - A page with an unconfirmed security card (`security_confirmed`) can't be approved.
 - If nothing is flagged, the approval screen lists each unflagged card whose ticket mentions
   access, keys or permissions, and the person confirms each before approving.

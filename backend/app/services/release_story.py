@@ -110,7 +110,7 @@ def _try_it(raw, ticket: str, reading: bool) -> str | None:
     return text
 
 
-def _card(raw, facts: dict, reading: bool = False) -> dict:
+def _card(raw, facts: dict, reading: bool = False, *, from_model: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise StoryInvalid("each card is an object")
     ticket = _text(raw.get("ticket"), "a card's ticket", required=True)
@@ -145,14 +145,16 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         "sources": sources,
     }
     # Security flag, its confirmation and who removed it (GRPH-3759). Kept only when set, so a
-    # card with none round-trips unchanged.
+    # card with none round-trips unchanged. The model may add the flag; confirmation and the
+    # removal record are a person's act, so a model-written card cannot carry them.
     if raw.get("security") is True:
         card["security"] = True
-    if raw.get("security_confirmed") is True:
-        card["security_confirmed"] = True
-    removed = raw.get("security_removed_by")
-    if isinstance(removed, str) and removed.strip():
-        card["security_removed_by"] = removed.strip()
+    if not from_model:
+        if raw.get("security_confirmed") is True:
+            card["security_confirmed"] = True
+        removed = raw.get("security_removed_by")
+        if isinstance(removed, str) and removed.strip():
+            card["security_removed_by"] = removed.strip()
     reasons = raw.get("reasons")
     if reasons is not None:
         if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):

@@ -199,3 +199,23 @@ def test_security_fields_round_trip_in_the_story_file():
     c = story["cards"][0]
     assert c["security"] and c["security_confirmed"] and c["security_removed_by"] == "amy"
     assert rs.validate_story(story, facts) == story
+
+
+def test_model_batch_cannot_confirm_or_record_security_removal():
+    """The model may add `security: true`; confirmation and removal stay a person's act."""
+    from app.services import release_story_draft as rsd
+
+    facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
+    batch = [{"ticket": "GRPH-1", "title": "Fix key check"}]
+    raw = {"cards": [{"ticket": "GRPH-1", "group": "Fixed", "title": "Projects are private",
+                      "what_changed": "Project data is now checked.",
+                      "how_it_helps": "Only members see a project.",
+                      "sources": [_src("what_changed"), _src("how_it_helps")],
+                      "security": True, "security_confirmed": True,
+                      "security_removed_by": "amy"}]}
+    cards = rsd._batch_cards(raw, batch, {"GRPH-1": 0}, facts, SEC)
+    card = cards[0]
+    assert card.get("security") is True
+    assert "security_confirmed" not in card
+    assert "security_removed_by" not in card
+    assert rules.approval_blockers(cards, SEC)

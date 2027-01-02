@@ -191,8 +191,14 @@ def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict,
     out, seen = [], set()
     for c in raw["cards"]:
         if isinstance(c, dict):
-            c = {**c, "order": orders.get(c.get("ticket"), 0)}
-        card = story_svc._card(c, facts)
+            # Drop person-only security fields before parse: the model cannot confirm a
+            # card or write a removal record (GRPH-3759).
+            c = {k: v for k, v in c.items()
+                 if k not in ("security_confirmed", "security_removed_by")}
+            c["order"] = orders.get(c.get("ticket"), 0)
+        card = story_svc._card(c, facts, from_model=True)
+        card.pop("security_confirmed", None)
+        card.pop("security_removed_by", None)
         if card["ticket"] not in wanted or card["ticket"] in seen:
             raise story_svc.StoryInvalid(f"unexpected card for {card['ticket']}")
         rules.flag_security([card], texts)
