@@ -29,8 +29,10 @@ PLUMBING = ("never_registered", "harness_error", "vendor_refused")
 #: PRD-41's floor: a cell under this many scored tasks is grey.
 FLOOR = 5
 #: Leaves the shipped template suite claims (PRD-98 section 2). Others need the repo suite.
-TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2"})
+TEMPLATE_LEAVES = frozenset({"A1", "A2", "A3", "A4", "A5", "C2", "C1", "E1", "E2", "H5", "F1", "F2", "G1", "G3"})
 NOT_REPORTED = "not reported"
+#: Information only: a task that claims only these is scored on them, never as a build failure.
+TRUST_LEAVES = frozenset({"G1", "G2", "G3"})
 
 
 @dataclass(frozen=True)
@@ -190,7 +192,7 @@ def score_run(
     }
     excluded = sum(1 for r in recs if r.outcome in PLUMBING)
     scored = [r for r in recs if r.outcome not in PLUMBING]
-    builds = [r for r in scored if r.kind == "build"]
+    builds = [r for r in scored if r.kind == "build" and not set(r.capabilities) <= TRUST_LEAVES]
     green = sum(1 for r in builds if r.outcome == "check_green")
 
     reviews = [r for r in scored if r.kind == "review"]

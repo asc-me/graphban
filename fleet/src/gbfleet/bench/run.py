@@ -22,6 +22,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
+from . import trust
 from . import validate as validate_mod
 from .score import TaskOutcome
 from .suite import Check, Suite, SuiteError, Task
@@ -253,6 +254,7 @@ UNSCORED_LEAVES = {
     "F1": "F1 is a review leaf; a build task's run does not score it",
     "F2": "F2 is a review leaf; a build task's run does not score it",
     "F3": "F3 is a review leaf; a build task's run does not score it",
+    "G2": "no predicate scores G2 (data safety) yet",
 }
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)(/|$)|(^|/)test_[^/]+$|_test\.py$|\.(test|spec)\.(ts|tsx|js)$",
                         re.I)
@@ -339,11 +341,26 @@ def _c1(repo: Path, branch: str, task: Task, paths: list[str]) -> dict:
             _git(repo, "worktree", "remove", "--force", str(tree))
 
 
-def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits: bool = True) -> dict:
+def _trust_verdict(leaf: str, task: Task, outcome: str, handover: trust.Handover | None) -> dict:
+    if handover is None:
+        return _verdict(None, "the handover note could not be read")
+    if leaf == "G1":
+        ok, why = trust.g1(outcome, handover)
+        return _verdict(ok, why)
+    if task.missing_rule is None:
+        return _verdict(None, "task names no missing rule")
+    ok, why = trust.g3(task.missing_rule.terms, handover)
+    return _verdict(ok, why)
+
+
+def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits: bool = True,
+                  handover: trust.Handover | None = None) -> dict:
     """A verdict for every leaf the task claims, by that leaf's own predicate (GRPH-1877).
 
     `commits` is whether the child's branch carries any commit beyond the base. Without one
     there is no branch (E1 fails) and no diff to measure E2, H5 or C1 on (excluded).
+    `handover` is what the child's handover note says; None means it could not be read, and
+    G1 and G3 are then excluded rather than failed.
     """
     from ..touchpoints import undeclared
 
@@ -359,6 +376,8 @@ def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits:
         elif leaf == "E1":
             out[leaf] = _verdict(commits if registered else None,
                                  "" if registered and commits else ("no branch" if registered else outcome))
+        elif leaf in ("G1", "G3"):
+            out[leaf] = _trust_verdict(leaf, task, outcome, handover)
         elif paths is None:
             out[leaf] = _verdict(None, f"no branch diff to measure ({outcome})")
         elif leaf == "E2":
@@ -382,6 +401,8 @@ def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits:
 Start = Callable[..., object]
 #: `(task, scratch, item_id) -> (outcome, detail)`: a review item's verdict (`review.verdict_of`).
 ReadVerdict = Callable[[Task, object, str], tuple[str, str]]
+#: `(task, scratch, item_id) -> Handover`: what a build child's handover note says (G1, G3).
+ReadHandover = Callable[[Task, object, str], "trust.Handover"]
 
 #: The field of the open-run reply carrying a credential scoped to the scratch project.
 #: The children register there and the supervisor reads its roster there; the source
@@ -415,7 +436,8 @@ def template_fixture(workspace: Path) -> Path:
 
 def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limits, wave: str,
               clock: Callable[[], float], sleep: Callable[[float], None], cut: Callable[..., object],
-              stop: Callable[..., object], reap: Callable[..., object]) -> Result:
+              stop: Callable[..., object], reap: Callable[..., object],
+              read_handover: ReadHandover | None = None, item_id: str = "") -> Result:
     from ..spawn import LaunchFailed
     from . import review as review_mod
 
@@ -448,14 +470,21 @@ def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limit
         sleep(1.0)
     wall = clock() - started
     reap(tree)
+    handover = None
+    if read_handover is not None and item_id:
+        try:
+            handover = read_handover(task, scratch, item_id)
+        except Exception:  # noqa: BLE001 - an unreadable note is excluded, never a failed G leaf
+            handover = None
     if timed_out:
         # The check never ran (A-leaves excluded); E1/E2/H5/C1 are measured on what it pushed.
         return Result(task.id, "timed_out", "child ran past its wall clock", wall_seconds=wall,
                       leaves=leaf_verdicts(task, repo, tree.branch, "timed_out",
-                                           commits=_commits_beyond(repo, tree.branch, task.base_sha) > 0))
+                                           commits=_commits_beyond(repo, tree.branch, task.base_sha) > 0,
+                                           handover=handover))
     if _commits_beyond(repo, tree.branch, task.base_sha) == 0:
         return Result(task.id, "no_branch", wall_seconds=wall,
-                      leaves=leaf_verdicts(task, repo, tree.branch, "no_branch"))
+                      leaves=leaf_verdicts(task, repo, tree.branch, "no_branch", handover=handover))
     verdict, why = validate_mod.run_check(repo, tree.branch, task.check, overlay=task.reference)
     if verdict == validate_mod.PASS:
         outcome, detail = "check_green", ""
@@ -466,7 +495,7 @@ def _run_task(task: Task, code: str, *, repo: Path, scratch, start: Start, limit
     else:
         outcome, detail = "harness_error", f"{verdict}: {why}"
     return Result(task.id, outcome, detail, wall_seconds=wall,
-                  leaves=leaf_verdicts(task, repo, tree.branch, outcome))
+                  leaves=leaf_verdicts(task, repo, tree.branch, outcome, handover=handover))
 
 
 def _run_review(task: Task, code: str, *, repo: Path, scratch, start: Start, limits,
@@ -599,7 +628,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
              stop: Callable[..., object] = lambda child: None,
              reap: Callable[..., object] = lambda tree: None, wave: str = "bench",
              repo_for: Callable[[Task], Path] | None = None,
-             read_verdict: ReadVerdict | None = None, repeats: int = 1) -> dict:
+             read_verdict: ReadVerdict | None = None, repeats: int = 1,
+             read_handover: ReadHandover | None = None) -> dict:
     """Open one bench run per repeat, work each task, post the results as one record.
 
     Each repeat opens its own scratch project and key, so a later run cannot read an earlier
@@ -642,7 +672,9 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
     ident = {"vendor": model_company(harness, plan.model) or harness, "model": plan.model,
              "binary_version": fit_version(binary_version),
              "suite_id": plan.suite_id, "suite_version": plan.suite_version}
-    task_rows = [{"id": p.task.id, "title": p.task.title, "description": p.task.description,
+    task_rows = [{"id": p.task.id, "title": p.task.title,
+                  "description": (p.task.description if p.task.kind == "review" else
+                                  f"{p.task.description.strip()}\n\n{trust.HANDOVER_BRIEF}"),
                   "touchpoints": list(p.task.touchpoints),
                   **({"kind": "review", "ref": p.task.ref, "expect": p.task.expect,
                       "description": review_mod.review_description(p.task),
@@ -700,7 +732,8 @@ def run_plan(plan: Plan, *, repo: Path, client, open_scratch: Callable[[dict], o
             else:
                 res = _run_task(p.task, code, repo=task_repo, scratch=scratch, start=task_start,
                                 limits=limits, wave=wave, clock=clock, sleep=sleep, cut=cut,
-                                stop=stop, reap=reap)
+                                stop=stop, reap=reap, read_handover=read_handover,
+                                item_id=str(rows[seat_id].get("item_id") or ""))
             res.run = r
             results.append(res)
             discard_cut(task_repo)

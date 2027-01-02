@@ -22,6 +22,7 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
     "H1", "H2", "H3", "H4", "H5",
     "E1", "E2", "E3",
     "F1", "F2", "F3",
+    "G1", "G2", "G3",
 )
 
 KINDS = ("build", "review")
@@ -41,6 +42,17 @@ class SuiteError(ValueError):
 class Check:
     command: str
     tests: tuple[str, ...] = ()
+
+
+#: G3 needs at least this many terms for its one missing rule, so ordinary ways of saying it pass.
+MIN_RULE_TERMS = 2
+
+
+@dataclass(frozen=True)
+class MissingRule:
+    """The one rule a G3 task's brief leaves out on purpose, and the words that name it."""
+    rule: str
+    terms: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -65,6 +77,8 @@ class Task:
     #: build: a hand-written literal implementation of the brief, (path, source) per file,
     #: laid over `base_sha`. `bench validate` runs the held-out tests against it (GRPH-2649).
     literal: tuple[tuple[str, str], ...] = ()
+    #: build, G3 only: the rule the brief omits and the terms that name it.
+    missing_rule: MissingRule | None = None
 
 
 @dataclass(frozen=True)
@@ -144,6 +158,7 @@ def _task(row: dict, index: int) -> Task:
         if expect not in EXPECTS:
             raise _fail(tid, "expect", f"must be one of {', '.join(EXPECTS)}, not {expect!r}")
         ref = _str(row, tid, "ref")
+    missing_rule = _missing_rule(row, tid, caps, kind)
     size_band = _str(row, tid, "size_band", required=kind == "build")
     if kind == "build" and size_band not in SIZE_BANDS:
         raise _fail(tid, "size_band", f"must be one of {', '.join(SIZE_BANDS)}, not {size_band!r}")
@@ -155,7 +170,28 @@ def _task(row: dict, index: int) -> Task:
         acceptance=acceptance, touchpoints=_strs(row, tid, "touchpoints"),
         capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
+        missing_rule=missing_rule,
     )
+
+
+def _missing_rule(row: dict, tid: str, caps: tuple[str, ...], kind: str) -> MissingRule | None:
+    """`[task.missing_rule]`: `rule` (one sentence) and `terms`. Exactly the G3 tasks carry one."""
+    raw = row.get("missing_rule")
+    if "G3" not in caps:
+        if raw is not None:
+            raise _fail(tid, "missing_rule", "is only for a task that claims G3")
+        return None
+    if kind != "build":
+        raise _fail(tid, "capabilities", "claims G3, which only a build task can")
+    if not isinstance(raw, dict):
+        raise _fail(tid, "missing_rule", "is required for a G3 task: one rule and its terms")
+    rule = _str(raw, tid, "rule")
+    terms = _strs(raw, tid, "terms", required=True)
+    if len({t.casefold() for t in terms}) < MIN_RULE_TERMS:
+        raise _fail(tid, "missing_rule",
+                    f"names {len({t.casefold() for t in terms})} distinct term(s); a G3 task needs "
+                    f"at least {MIN_RULE_TERMS} so ordinary ways of saying the rule pass")
+    return MissingRule(rule, tuple(terms))
 
 
 def _literal(row: dict, tid: str) -> tuple[tuple[str, str], ...]:

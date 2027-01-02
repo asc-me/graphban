@@ -14,9 +14,9 @@ from gbfleet.bench.suite import LEAF_FLOOR, TEMPLATE_ID, load, parse
 from gbfleet.bench.template import fixture
 from gbfleet.cli import main
 
-COVERED = {"A1", "A2", "A3", "A4", "A5", "C1", "F1", "F2"}
+COVERED = {"A1", "A2", "A3", "A4", "A5", "C1", "F1", "F2", "G1", "G3"}
 NOT_COVERED = ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "H1", "H2", "H3", "H4",
-               "C3", "E3", "F3"]
+               "C3", "E3", "F3", "G2"]
 
 
 @pytest.fixture(scope="module")
@@ -29,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.1.0" and len(tpl.tasks) == 40
+    assert tpl.version == "2.2.0" and len(tpl.tasks) == 45
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -53,7 +53,7 @@ def test_bench_validate_template_every_task_discriminates(repo, capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert len(lines) == 40 and all(ln.endswith(": ok") for ln in lines)
+    assert len(lines) == 45 and all(ln.endswith(": ok") for ln in lines)
 
 
 def test_bench_validate_template_builds_its_own_fixture(capsys):
@@ -61,7 +61,7 @@ def test_bench_validate_template_builds_its_own_fixture(capsys):
     rc = main(["bench", "validate", str(suite_mod.template_manifest())])
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 40
+    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 45
 
 
 def test_validate_refuses_leaf_with_fewer_than_five_tasks(repo, tmp_path, capsys):
@@ -129,7 +129,9 @@ def test_built_wheel_contains_template():
 _ALL_TASKS = load(suite_mod.template_manifest()).tasks
 #: The build tasks (GRPH-3698, GRPH-3699): tasks on the `app/` program, references in `fixture.BUILD_REFS`.
 BUILD_SKILLS = ("A1", "A2", "A3", "A4", "A5", "C1")
-_V2_TASKS = [t for t in _ALL_TASKS if t.kind == "build"]
+_V2_TASKS = [t for t in _ALL_TASKS if t.kind == "build" and t.missing_rule is None]
+#: The G3 tasks (GRPH-3702): the same references, a brief that leaves one rule out.
+_G3_TASKS = [t for t in _ALL_TASKS if t.missing_rule is not None]
 _V2_TASKS_BY_SKILL = {leaf: [t for t in _V2_TASKS if t.capabilities[0] == leaf] for leaf in BUILD_SKILLS}
 
 
@@ -195,7 +197,19 @@ def test_old_tiny_build_tasks_are_gone_from_the_fixture(repo):
 def test_a_build_task_claims_only_capabilities_a_rule_scores():
     from gbfleet.bench import run as run_mod
 
-    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1"}
+    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G1", "G3"}
     bad = {t.id: sorted(set(t.capabilities) - scored) for t in _ALL_TASKS
            if t.kind == "build" and set(t.capabilities) - scored}
     assert not bad, f"no rule scores these claims: {bad}"
+
+
+@pytest.mark.parametrize("task", _G3_TASKS, ids=lambda t: t.id)
+def test_g3_task_reuses_a_reference_and_its_held_out_test_checks_the_omitted_rule(task, repo):
+    from gbfleet.bench import validate as validate_mod
+
+    source, tests = _changed(repo, task)
+    assert sorted(task.touchpoints) == sorted(source + tests) and list(task.check.tests) == tests
+    assert task.literal == ()  # a literal reading may miss the rule: that is the point
+    one = dataclasses.replace(load(suite_mod.template_manifest()), tasks=(task,))
+    (verdict,) = [v for v in validate_mod.validate(one, repo) if v.task == task.id]
+    assert verdict.status == "ok", verdict.line()
