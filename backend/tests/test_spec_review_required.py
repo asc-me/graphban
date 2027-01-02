@@ -93,7 +93,8 @@ def test_waiting_lists_required_specs_with_no_review_on_their_newest_version(cli
     slugs = [r["slug"] for r in res.json()["wanted"]]
     assert "waiting-sign-in" in slugs and "waiting-layout" not in slugs
     rec = client.post("/api/specs/waiting-sign-in/security-review", headers=auth, json={
-        "project_id": pid, "commit": "abc123", "sound": ["hashing"], "not_checked": ["rate limits"]})
+        "project_id": pid, "commit": "abc123", "sound": ["hashing"], "not_checked": ["rate limits"],
+        "independent": True})
     assert rec.status_code == 200, rec.text
     res = client.get("/api/specs/reviews/waiting", headers=auth, params={"project_id": pid})
     assert "waiting-sign-in" not in [r["slug"] for r in res.json()["wanted"]]

@@ -350,3 +350,13 @@ still counts. A review that shares only the vendor and model is shown as not ind
 still counts. At advise nothing is refused. An accepted risk past its end date is open again,
 still names who accepted it and why, and holds the next approval; an approved spec or closed
 PRD is not reopened.
+
+One answer decides whether a version has a review that counts (`review_standing` in
+`spec_reviews.py`), and four places read it: the hold on approval, the list of specs waiting
+for a review (`GET /api/specs/reviews/waiting`, which the watcher starts a reviewer from), the
+`current` count sent to the console, and the Evidence tab. So a spec whose only reviews of its
+newest version do not count is held at enforce, is still waiting for a review, is not counted
+as current, and keeps its "Get the security review done" row, which says the review that
+exists is not independent. An independent review clears all four. The waiting list and the
+counts do not read the level: at advise nothing is refused and the review is still wanted. A
+review a person records through the API counts when the person marks it independent.

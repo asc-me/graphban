@@ -299,6 +299,78 @@ def test_a_same_key_review_holds_at_enforce(db, pid):  # noqa: F811
     assert holds and "not independent" in holds[0]
 
 
+def _waiting(db, pid):
+    return [r for r in reviews.waiting(db, project_id=pid)["wanted"] if r["slug"] == "auth-flow"]
+
+
+def test_a_held_spec_is_waiting_until_an_independent_review_clears_both(db, pid):  # noqa: F811
+    """GRPH-3796: the hold has a way out. A spec whose only review of its newest version is on
+    a shared key is held at enforce AND is in `waiting`, so a reviewer is started for it; an
+    independent review clears both."""
+    from sqlalchemy import select
+    from app.models import ApiKey, User
+
+    user = db.scalars(select(User)).first()
+    shared = ApiKey(id="k-shared-3796", user_id=user.id, project_id=pid,
+                    prefix="gb_sk_a", hashed_key="h1")
+    other = ApiKey(id="k-other-3796", user_id=user.id, project_id=pid,
+                   prefix="gb_sk_b", hashed_key="h2")
+    db.add_all([shared, other])
+    db.flush()
+    db.add(Agent(id="a-author", project_id=pid, number=1, api_key_id=shared.id,
+                 capabilities={"vendor": "anthropic", "model": "opus", "tier": "frontier"}))
+    db.add(Agent(id="a-same-key", project_id=pid, number=2, api_key_id=shared.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.add(Agent(id="a-apart", project_id=pid, number=3, api_key_id=other.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid)
+    before = _waiting(db, pid)
+    assert [r["slug"] for r in before] == ["auth-flow"]  # no review yet
+
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-same-key"))
+    assert out["independent"] is False
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+    # Still waiting, on the same row: the watcher's back-off for a reviewer that ended with
+    # its spec still waiting is keyed on this slug and version, so it is not started again
+    # at once (fleet `test_a_review_that_ended_without_a_result_waits_out_its_back_off`).
+    assert _waiting(db, pid) == before
+    version = before[0]["spec_version"]
+    assert reviews.review_standing(db, project_id=pid, slug="auth-flow",
+                                   version=version) == reviews.NOT_INDEPENDENT
+
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-apart"))
+    assert out["independent"] is True
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert _waiting(db, pid) == []
+    assert reviews.review_standing(db, project_id=pid, slug="auth-flow",
+                                   version=version) == reviews.COUNTS
+
+
+def test_waiting_and_the_hold_agree_when_a_newer_review_does_not_count(db, pid):  # noqa: F811
+    """An earlier independent review is not hidden from `waiting` by a newer one that does not
+    count, and a review sharing only the vendor and model takes the spec off the list."""
+    _idea(db, pid, SPEC)
+    _required(db, pid)
+    _row(db, pid, independent=True, age=10)
+    _row(db, pid, independent=False, age=0)
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert _waiting(db, pid) == []
+
+
+def test_waiting_lists_a_not_independent_review_at_advise_too(db, pid):  # noqa: F811
+    """`waiting` does not read the level: advise refuses nothing, and the review is still wanted."""
+    _idea(db, pid, SPEC)
+    _row(db, pid, independent=False)
+    _required(db, pid, "advise")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert [r["slug"] for r in _waiting(db, pid)] == ["auth-flow"]
+
+
 def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid):  # noqa: F811
     _idea(db, pid, SPEC)
     _review(db, pid, "critical")
