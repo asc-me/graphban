@@ -697,8 +697,10 @@ database, no network, no local socket, no key or other secret, writes only to it
 5 minutes. The test is shown the system's program and library folders, the project checkout, the Python
 and Node installs it runs on, and package caches. Nothing else on the machine exists for it: no home
 folder, no other folder under `/`. In the checkout `.env` files, the reviewer's seat file and MCP config
-are hidden. Everything but the temporary folder is read-only, so a write anywhere else fails. At the
-limit the test is stopped with every process it started. `--timeout S` gives a shorter limit; it cannot
+are hidden. Everything but the temporary folder is read-only, so a write anywhere else fails. On a
+Mac the test also reaches no system service by name, except the one that looks up users and groups, and
+cannot start a job through the system. The run ends when the test itself ends, or at the limit. Every
+process it started is stopped then, and what it had printed is shown either way. `--timeout S` gives a shorter limit; it cannot
 give a longer one. A test that hits a limit, or on a host that cannot apply one, is
 recorded as not verified and names the limit, never as a pass. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
 command is the `claude` adapter, and any other needs a command after `--` with `{prompt}`,

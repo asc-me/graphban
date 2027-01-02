@@ -19,8 +19,12 @@ does that already; on a Mac there is none, and the collection is the only thing 
 What it cannot find there: a process that left the test's session, cleared its environment, and
 whose parent exited within one poll (`_Started.INTERVAL`).
 
-Not run by this repo's tests: the macOS sandbox itself. Its profile and the process listing
-through `ps` are asserted as text on Linux.
+A run ends when the test process itself ends, or at the time limit. What it left running is
+stopped then, and what was printed until then is returned either way.
+
+On a Mac a test also reaches no system service by name (`MAC_SERVICES` is the whole list it may
+look up) and cannot start a job through the system. The Mac sandbox is run by the tests named
+`test_on_a_mac_...`, which are skipped on every other system.
 
 Sabotage: add `--share-net` after `--unshare-all` and `test_a_network_connection_is_stopped`
 fails; drop the `env` scrub in `run_limited` and `test_a_secret_in_the_environment_is_not_seen`
@@ -33,7 +37,11 @@ visible and `test_a_dotenv_in_the_project_is_not_readable` fails; drop `--remoun
 `test_a_child_whose_parent_exited_is_stopped_without_a_process_namespace` fails for
 `environment`, `parent-link` or `session`;
 leave `DATABASE_URL` unset and `test_the_run_gets_only_a_temporary_database` fails; drop the
-review-test `--timeout` argument and `test_the_cli_timeout_stops_a_test_at_that_limit` fails.
+review-test `--timeout` argument and `test_the_cli_timeout_stops_a_test_at_that_limit` fails;
+wait on `communicate()` again and `test_a_finished_test_does_not_wait_for_what_it_left_running`
+fails; drop `output=` from the time result and
+`test_a_test_stopped_for_time_returns_what_it_had_printed` fails; drop `(deny mach-lookup)` or
+`(deny job-creation)` and `test_macos_profile_denies_system_services_and_jobs` fails.
 """
 from __future__ import annotations
 
@@ -99,6 +107,12 @@ MAC_SYSTEM_FILES = (
     *(f"/private/etc/{name}" for name in (
         "passwd", "group", "hosts", "localtime", "protocols", "services", "shells")),
 )
+
+#: The only system services a test on a Mac may look up by name. This one answers questions
+#: about users and groups (Python's `pwd` and `getpass`, Node's `os.userInfo()`), as
+#: `/etc/passwd` does on Linux. It holds no stored password and starts no program. Every other
+#: name is refused: the keychain, the services that open or start programs, and the rest.
+MAC_SERVICES = ("com.apple.system.opendirectoryd.libinfo",)
 
 #: Folders a test may try to write to. Each is an empty read-only folder inside the sandbox, so
 #: the write fails with "read-only file system" and the result names the write area.
@@ -387,8 +401,9 @@ def _sb_path(path: Path | str) -> str:
 
 
 def _mac_profile(project: Path, tmp: Path, argv: list[str] | None = None) -> str:
-    """Reads are denied first and then allowed by name, so a folder nobody listed is not
-    readable. A later rule wins over an earlier one, which is why the hidden files come last.
+    """Service lookups and reads are denied first and then allowed by name, so a service or
+    a folder nobody listed is out of reach. A later rule wins over an earlier one, which is
+    why the hidden files come last.
     File names and sizes (`file-read-metadata`) stay visible everywhere: a program cannot
     walk to its own files without them. Contents and folder listings do not."""
     allow_bits = [f"(subpath {_sb_path(path)})" for path in MAC_SYSTEM_DIRS]
@@ -405,12 +420,18 @@ def _mac_profile(project: Path, tmp: Path, argv: list[str] | None = None) -> str
         hidden.append(f"({kind} {_sb_path(path)})")
     runtime = " ".join(f"(subpath {_sb_path(path)})" for path in dict.fromkeys(
         (*RUNTIME_DIRS, os.environ.get("XDG_RUNTIME_DIR") or "/run")))
+    services = " ".join(f"(global-name {_sb_path(name)})" for name in MAC_SERVICES)
     deny_hidden = f"(deny file-read* {' '.join(hidden)})" if hidden else ""
     return (
         "(version 1)(allow default)"
         "(deny network*)"
         "(deny network-outbound (remote unix-socket))"
         "(deny network-inbound (local unix-socket))"
+        # A Mac program reaches a system service by name, not by a socket.
+        "(deny mach-lookup)"
+        f"(allow mach-lookup {services})"
+        # Asking the system to start a job needs no lookup, so it is denied by itself.
+        "(deny job-creation)"
         "(deny file-write*)"
         f'(allow file-write* (subpath {_sb_path(tmp)}) (literal "/dev/null"))'
         "(deny file-read*)"
@@ -628,23 +649,56 @@ class _Started:
             time.sleep(0.05)
 
 
-def _stop_started(proc: subprocess.Popen, started: _Started) -> None:
-    """Kill the test and every process it started, including one in another session.
+class _Output:
+    """What the run printed, read while it runs so a full pipe never holds the test up.
 
-    `communicate()` after a group kill waits for whoever still holds the output pipe, so
-    the pipes are closed and the wait is bounded.
+    The run's verdict never waits for the end of this stream: a process the test left running
+    holds it open for as long as it lives.
     """
+
+    #: Bytes kept. A test that prints without end costs no more memory than this.
+    KEEP = 64 * 1024
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._data = bytearray()
+        self._lock = threading.Lock()
+        self._thread = threading.Thread(target=self._read, daemon=True)
+        self._thread.start()
+
+    def _read(self) -> None:
+        fd = self._stream.fileno()
+        while True:
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                return
+            if not chunk:
+                return
+            with self._lock:
+                self._data += chunk
+                del self._data[:-self.KEEP]
+
+    def text(self, wait: float = 2.0) -> str:
+        """What was printed so far. Once the run's processes are stopped the stream ends at
+        once; `wait` bounds it for a process that was not found and still holds it."""
+        self._thread.join(timeout=wait)
+        if not self._thread.is_alive():
+            with contextlib.suppress(OSError):
+                self._stream.close()
+        with self._lock:
+            return _text(bytes(self._data))
+
+
+def _stop_started(proc: subprocess.Popen, started: _Started) -> None:
+    """Kill the test, if it still runs, and every process it started, including one in
+    another session."""
     if proc.poll() is None:
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError, OSError):
             _kill_pid(proc.pid)
     started.stop()
-    if proc.stdout:
-        try:
-            proc.stdout.close()
-        except OSError:
-            pass
     try:
         proc.wait(timeout=2)
     except subprocess.TimeoutExpired:
@@ -679,15 +733,21 @@ def run_limited(argv: list[str], project: Path, *, timeout: float = TIME_LIMIT,
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                 stderr=subprocess.STDOUT, start_new_session=True)
         started = _Started(proc.pid, str(tmp))
+        output = _Output(proc.stdout)
+        # The time is the test process's own. What it left running may hold the output open
+        # for longer, and that is not the test running past its limit.
         try:
-            out, _ = proc.communicate(timeout=timeout)
+            proc.wait(timeout=timeout)
+            in_time = True
         except subprocess.TimeoutExpired:
-            _stop_started(proc, started)
-            return Result(NOT_VERIFIED, f"time ({timeout:g} seconds)",
-                          f"the test ran past {timeout:g} seconds and was stopped")
+            in_time = False
         # A test that ended in time may have left something running. It ends here too.
         _stop_started(proc, started)
-        return _classify(proc.returncode, _text(out))
+        out = output.text()
+        if not in_time:
+            return Result(NOT_VERIFIED, f"time ({timeout:g} seconds)",
+                          f"the test ran past {timeout:g} seconds and was stopped", output=out)
+        return _classify(proc.returncode, out)
 
 
 def _text(raw: bytes | None) -> str:

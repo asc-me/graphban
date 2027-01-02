@@ -16,13 +16,19 @@ from gbfleet import review_test as rt
 from gbfleet import watcher
 
 def _sandbox_ready() -> bool:
+    if not sys.platform.startswith("linux"):
+        return False
     argv, _ = rt.limited_argv(["true"], Path.cwd(), Path("/tmp"))
     return bool(argv) and not rt._probe(argv, None)
 
 
+#: The tests of the Linux sandbox. A Mac runs the `test_on_a_mac_...` tests instead.
 needs_sandbox = pytest.mark.skipif(
     not _sandbox_ready(),
-    reason="no working sandbox on this host")
+    reason="no working Linux sandbox on this host")
+#: The tests that run the Mac sandbox. They are not skipped on a Mac whose sandbox does not
+#: start: there they fail, since a profile that does not load is what they are for.
+mac_only = pytest.mark.skipif(sys.platform != "darwin", reason="runs the macOS sandbox")
 #: The sandbox and the collection of what a test started are for Linux and macOS. The fleet
 #: suite also runs on Windows, where `run_limited` refuses before either is reached.
 posix_only = pytest.mark.skipif(os.name != "posix", reason="Linux and macOS only")
@@ -305,22 +311,25 @@ def test_a_write_inside_the_temporary_folder_is_allowed(tmp_path):
                 tmp_path).verified
 
 
+#: Exits 0 only when `DATABASE_URL` is a SQLite file in the temporary folder that takes a table.
+_USES_THE_DATABASE = (
+    "import os,sqlite3,sys\n"
+    "url=os.environ.get('DATABASE_URL','')\n"
+    "print(url)\n"
+    "tmpdir=os.environ['TMPDIR']\n"
+    "path=url[len('sqlite:///'):] if url.startswith('sqlite:///') else ''\n"
+    "ok=(url.startswith('sqlite:///') and path.startswith(tmpdir) "
+    "and 'secret-host' not in url and os.path.isfile(path))\n"
+    "if ok:\n"
+    "    sqlite3.connect(path).execute('create table t(x)')\n"
+    "sys.exit(0 if ok else 3)"
+)
+
+
 @needs_sandbox
 def test_the_run_gets_only_a_temporary_database(tmp_path, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql://secret-host/prod")
-    code = (
-        "import os,sqlite3,sys\n"
-        "url=os.environ.get('DATABASE_URL','')\n"
-        "print(url)\n"
-        "tmpdir=os.environ['TMPDIR']\n"
-        "path=url[len('sqlite:///'):] if url.startswith('sqlite:///') else ''\n"
-        "ok=(url.startswith('sqlite:///') and path.startswith(tmpdir) "
-        "and 'secret-host' not in url and os.path.isfile(path))\n"
-        "if ok:\n"
-        "    sqlite3.connect(path).execute('create table t(x)')\n"
-        "sys.exit(0 if ok else 3)"
-    )
-    res = _run(code, tmp_path)
+    res = _run(_USES_THE_DATABASE, tmp_path)
     assert res.verified, res.output
     assert "postgresql://secret-host/prod" not in res.output
     assert "sqlite:///" in res.output
@@ -586,6 +595,54 @@ def test_what_a_finished_test_left_running_is_stopped(tmp_path, monkeypatch):
         _kill_named(marker)
 
 
+#: Prints, starts a sleeper in a session of its own that holds the test's output, and ends.
+def _leaves_a_process_holding_the_output(marker: str) -> str:
+    return ("import subprocess,sys\n"
+            "subprocess.Popen([sys.executable,'-c',"
+            f"'import time;time.sleep(30)  # {marker}'], start_new_session=True)\n"
+            "print('test-done', flush=True)\n")
+
+
+@posix_only
+def test_a_finished_test_does_not_wait_for_what_it_left_running(tmp_path, monkeypatch):
+    """The sleeper holds the output open for 30 seconds. The test itself ended at once, so the
+    run ends at once, is verified, and is not taken for one that ran past its 20 seconds."""
+    _without_a_sandbox(monkeypatch)
+    marker = f"gbfleet-review-test-holds-output-{os.getpid()}"
+    began = time.monotonic()
+    try:
+        res = _run(_leaves_a_process_holding_the_output(marker), tmp_path, timeout=20)
+        elapsed = time.monotonic() - began
+        assert res.verified and "test-done" in res.output, res.statement()
+        assert elapsed < 10, f"the run waited {elapsed:.1f}s for a process the test left"
+        assert _pids_named(marker) == [], "a process outlived the test that started it"
+    finally:
+        _kill_named(marker)
+
+
+@posix_only
+def test_a_test_stopped_for_time_returns_what_it_had_printed(tmp_path, monkeypatch, capsys):
+    _without_a_sandbox(monkeypatch)
+    code = "import time\nprint('printed-before-the-limit', flush=True)\ntime.sleep(30)"
+    res = _run(code, tmp_path, timeout=1.5)
+    assert not res.verified and res.limit.startswith("time")
+    assert "printed-before-the-limit" in res.output
+    # The command line prints it above the statement.
+    monkeypatch.chdir(tmp_path)
+    assert cli.main(["review-test", "--timeout", "1.5", "--", PY, "-c", code]) == 1
+    out = capsys.readouterr().out
+    assert out.index("printed-before-the-limit") < out.index("not verified: the test ran past")
+
+
+@posix_only
+def test_output_is_read_while_the_test_runs_and_only_its_end_is_kept(tmp_path, monkeypatch):
+    """More than a pipe holds: a test that prints this much is not held up, and is not kept whole."""
+    _without_a_sandbox(monkeypatch)
+    res = _run("import sys\nsys.stdout.write('x' * 1_000_000)\nprint('the-end')", tmp_path,
+               timeout=20)
+    assert res.verified and res.output.endswith("the-end\n") and len(res.output) <= 4000
+
+
 @posix_only
 def test_a_reused_pid_is_not_taken_for_one_the_run_started(monkeypatch):
     rows = {500: rt._Row(1, 500, 500, "t1", False, False)}
@@ -691,6 +748,219 @@ def test_macos_profile_hides_home_files_and_runtime_sockets(tmp_path):
     assert _q(rt.watcher_state()) in prof
     assert "/var/run" in prof and "/private/var/run" in prof
     assert "unix-socket" in prof
+
+
+def test_macos_profile_denies_system_services_and_jobs(tmp_path):
+    """Lookups of a service by name are denied whole, then allowed for the listed names only,
+    and starting a job through the system is denied."""
+    prof = rt._mac_profile(tmp_path, tmp_path / "t")
+    allowed = " ".join(f'(global-name "{name}")' for name in rt.MAC_SERVICES)
+    assert f"(deny mach-lookup)(allow mach-lookup {allowed})" in prof
+    assert prof.count("mach-lookup") == 2 and "(deny job-creation)" in prof
+    assert rt.MAC_SERVICES == ("com.apple.system.opendirectoryd.libinfo",)
+    # Nothing that holds stored passwords or starts programs is among the names.
+    for word in ("security", "keychain", "launch", "lsd", "smd", "appleevents"):
+        assert word not in " ".join(rt.MAC_SERVICES).lower()
+
+
+# --- The Mac sandbox itself. Run on a Mac; skipped everywhere else. ---
+
+
+@mac_only
+def test_on_a_mac_python_starts_and_uses_the_temporary_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret-host/prod")
+    res = _run(_USES_THE_DATABASE, tmp_path)
+    assert res.verified, res.statement() + "\n" + res.output
+    assert "sqlite:///" in res.output and "secret-host" not in res.output
+
+
+@mac_only
+def test_on_a_mac_node_starts(tmp_path):
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    res = rt.run_limited([node, "-e", "console.log('node-ok')"], tmp_path)
+    assert res.verified and "node-ok" in res.output, res.statement() + "\n" + res.output
+
+
+@mac_only
+def test_on_a_mac_a_network_connection_is_stopped(tmp_path):
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    try:
+        code = ("import socket\ns=socket.socket()\ns.settimeout(3)\n"
+                f"s.connect(('127.0.0.1',{srv.getsockname()[1]}))")
+        res = _run(code, tmp_path)
+        assert not res.verified and "network" in res.limit, res.statement() + "\n" + res.output
+    finally:
+        srv.close()
+
+
+@mac_only
+def test_on_a_mac_a_local_socket_cannot_be_reached(tmp_path):
+    sock = _home_probe("mac-socket")
+    srv = _unix_server(sock)
+    try:
+        res = _run(_cannot_connect(sock), tmp_path)
+        assert res.verified, res.statement() + "\n" + res.output
+    finally:
+        srv.close()
+        sock.unlink(missing_ok=True)
+
+
+@mac_only
+def test_on_a_mac_a_secret_in_the_environment_is_not_seen(tmp_path, monkeypatch):
+    monkeypatch.setenv("GRAPHBAN_API_KEY", "gbk_SECRET")
+    res = _run("import os,sys\nsys.exit(3 if 'GRAPHBAN_API_KEY' in os.environ else 0)", tmp_path)
+    assert res.verified, res.statement() + "\n" + res.output
+
+
+@mac_only
+@pytest.mark.parametrize("where", ["home", "project-dotenv", "watcher-state"])
+def test_on_a_mac_a_secret_file_is_not_readable(where, tmp_path):
+    if where == "home":
+        probe = _home_probe("mac-key")
+    elif where == "project-dotenv":
+        probe = tmp_path / ".env"
+    else:
+        probe = rt.watcher_state() / "watchers" / f"gbfleet-review-test-mac-{os.getpid()}"
+        probe.parent.mkdir(parents=True, exist_ok=True)
+    probe.write_text("MAC-SECRET")
+    try:
+        res = _run(_cannot_open(probe), tmp_path)
+        assert res.verified, res.statement() + "\n" + res.output
+        assert probe.read_text() == "MAC-SECRET"
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+@mac_only
+@pytest.mark.parametrize("where", ["home", "tmp", "checkout"])
+def test_on_a_mac_a_write_outside_the_temporary_folder_fails(where, tmp_path):
+    name = f"gbfleet-review-test-mac-write-{os.getpid()}"
+    target = {"home": Path.home(), "tmp": Path("/tmp"), "checkout": tmp_path}[where] / name
+    try:
+        res = _run(f"open({str(target)!r},'w').write('x')", tmp_path)
+        assert not res.verified and "write area" in res.limit, res.statement() + "\n" + res.output
+        assert not target.exists()
+    finally:
+        target.unlink(missing_ok=True)
+
+
+@mac_only
+def test_on_a_mac_a_write_inside_the_temporary_folder_is_allowed(tmp_path):
+    res = _run("import os\nopen(os.path.join(os.environ['TMPDIR'],'x'),'w').write('1')", tmp_path)
+    assert res.verified, res.statement() + "\n" + res.output
+
+
+@mac_only
+def test_on_a_mac_a_test_past_its_limit_is_stopped_with_what_it_started(tmp_path):
+    marker = f"gbfleet-review-test-mac-sleeper-{os.getpid()}"
+    code = ("import subprocess,sys,time\n"
+            "subprocess.Popen([sys.executable,'-c',"
+            f"'import time;time.sleep(30)  # {marker}'], start_new_session=True)\n"
+            "print('printed-before-the-limit', flush=True)\n"
+            "time.sleep(30)")
+    began = time.monotonic()
+    try:
+        res = _run(code, tmp_path, timeout=2)
+        elapsed = time.monotonic() - began
+        assert not res.verified and res.limit.startswith("time"), res.statement()
+        assert "printed-before-the-limit" in res.output
+        assert elapsed < 12, f"the run waited {elapsed:.1f}s after a 2s limit"
+        assert _pids_named(marker) == [], "a process outlived the time limit"
+    finally:
+        _kill_named(marker)
+
+
+@mac_only
+def test_on_a_mac_a_finished_test_does_not_wait_for_what_it_left_running(tmp_path):
+    marker = f"gbfleet-review-test-mac-holds-output-{os.getpid()}"
+    began = time.monotonic()
+    try:
+        res = _run(_leaves_a_process_holding_the_output(marker), tmp_path, timeout=20)
+        elapsed = time.monotonic() - began
+        assert res.verified and "test-done" in res.output, res.statement() + "\n" + res.output
+        assert elapsed < 10, f"the run waited {elapsed:.1f}s for a process the test left"
+        assert _pids_named(marker) == [], "a process outlived the test that started it"
+    finally:
+        _kill_named(marker)
+
+
+#: Asks the system for each named service, as any Mac program does, and prints the answer:
+#: 0 when the service was handed over.
+_LOOK_UP = (
+    "import ctypes,sys\n"
+    "lib=ctypes.CDLL(None)\n"
+    "lib.bootstrap_look_up.argtypes=[ctypes.c_uint,ctypes.c_char_p,ctypes.POINTER(ctypes.c_uint)]\n"
+    "lib.bootstrap_look_up.restype=ctypes.c_int\n"
+    "here=ctypes.c_uint.in_dll(lib,'bootstrap_port')\n"
+    "for name in sys.argv[1:]:\n"
+    "    port=ctypes.c_uint(0)\n"
+    "    print('LOOKUP',name,lib.bootstrap_look_up(here,name.encode(),ctypes.byref(port)))\n"
+)
+
+#: Services a test must not reach: stored passwords, starting and opening programs, and two
+#: that every Mac program can otherwise reach.
+_OTHER_SERVICES = (
+    "com.apple.securityd.xpc", "com.apple.SecurityServer",
+    "com.apple.coreservices.launchservicesd", "com.apple.xpc.smd",
+    "com.apple.system.notification_center", "com.apple.cfprefsd.daemon",
+)
+
+
+def _answers(out: str, word: str) -> dict[str, int]:
+    rows = (line.split() for line in out.splitlines())
+    return {row[1]: int(row[2]) for row in rows if len(row) >= 3 and row[0] == word}
+
+
+@mac_only
+def test_on_a_mac_a_system_service_cannot_be_looked_up(tmp_path):
+    names = [*rt.MAC_SERVICES, *_OTHER_SERVICES]
+    # Outside the sandbox first: a name this Mac does not have proves nothing when refused.
+    outside = _answers(subprocess.check_output([PY, "-c", _LOOK_UP, *names], text=True), "LOOKUP")
+    reachable = [name for name in _OTHER_SERVICES if outside.get(name) == 0]
+    assert reachable, f"none of the services to test with is on this Mac: {outside}"
+    res = rt.run_limited([PY, "-c", _LOOK_UP, *names], tmp_path)
+    assert res.verified, res.statement() + "\n" + res.output
+    inside = _answers(res.output, "LOOKUP")
+    assert [name for name in reachable if inside[name] == 0] == [], inside
+    assert [name for name in rt.MAC_SERVICES if inside[name] != 0] == [], inside
+
+
+@mac_only
+def test_on_a_mac_a_job_cannot_be_started_through_the_system(tmp_path):
+    """The test asks the system to start a job in two ways. Neither job exists afterwards,
+    and the file each would have made is not there."""
+    labels = [f"gbfleet-review-test-job-{kind}-{os.getpid()}" for kind in ("submit", "plist")]
+    ran = tmp_path / "job-ran"
+    plist = ('<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>'
+             f"<key>Label</key><string>{labels[1]}</string>"
+             "<key>ProgramArguments</key><array><string>/usr/bin/touch</string>"
+             f"<string>{ran}</string></array>"
+             "<key>RunAtLoad</key><true/></dict></plist>")
+    code = (
+        "import os,subprocess\n"
+        "path=os.path.join(os.environ['TMPDIR'],'job.plist')\n"
+        f"open(path,'w').write({plist!r})\n"
+        f"for argv in (['submit','-l',{labels[0]!r},'--','/usr/bin/touch',{str(ran)!r}],\n"
+        "             ['bootstrap','user/%d' % os.getuid(),path]):\n"
+        "    got=subprocess.run(['/bin/launchctl',*argv],capture_output=True,text=True)\n"
+        "    print('JOB',argv[0],got.returncode,(got.stdout+got.stderr).strip())\n"
+    )
+    try:
+        res = _run(code, tmp_path)
+        assert res.verified and set(_answers(res.output, "JOB")) == {"submit", "bootstrap"}, (
+            res.statement() + "\n" + res.output)
+        time.sleep(2)  # a job that was started has run by now
+        assert not ran.exists(), res.output
+        for label in labels:
+            listed = subprocess.run(["/bin/launchctl", "list", label], capture_output=True)
+            assert listed.returncode != 0, f"{label} was started: {res.output}"
+    finally:
+        for label in labels:
+            subprocess.run(["/bin/launchctl", "remove", label], capture_output=True)
 
 
 def test_the_time_limit_is_five_minutes():
