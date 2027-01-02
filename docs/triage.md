@@ -230,6 +230,11 @@ a `negotiation_question` row carrying the clause and both sides' texts. It is th
 linked project's people see the other side's text. Only someone who can read one of the two
 projects sees it.
 
+### The same component on the link page (GRPH-3679)
+
+Triage shows the clause question with the `LinkQuestion` component the link's page uses: two cards
+and a box to answer in words. Choosing a side and sending words work from either place.
+
 ### Answering it (GRPH-3672)
 
 Only a signed-in owner of one of the two projects answers, with `POST

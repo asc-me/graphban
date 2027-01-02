@@ -589,6 +589,8 @@ export interface ProjectLinkView extends ProjectLink {
   direction: "out" | "in";
   /** True only for a signed-in owner of this project when the link waits on this project's owner. */
   can_answer?: boolean;
+  /** What the signed-in person may turn on or off, per direction (GRPH-3666). */
+  actions?: LinkActionState;
 }
 
 /** One side of the link's page (GRPH-3678). */
@@ -624,6 +626,28 @@ export interface LinkPage {
   contract: { id: string; version: number | string; signed: boolean } | null;
   setup_machine: boolean;
 }
+
+/** GET /project-links/{id}/negotiation: the text to sign and what changed since a signer last saw it (GRPH-3679). */
+export interface LinkNegotiationRead {
+  id: string; link_id: string; state: string; send_back_note: string;
+  clauses: { id: number; position: number; text: string; state: string }[];
+  contract_hash: string;
+  signatures: { project_id: string; user_id: string; signed_at: string; contract_hash: string }[];
+  needs_signature_from: string[];
+  changed_since_signed: {
+    user_id: string; project_id: string; signed_at: string; cleared_reason: string | null;
+    changes: { added?: string[]; removed?: string[]; reworded?: { was: string; now: string }[] } | null;
+  }[];
+}
+export interface LinkAnswerBody {
+  clause_id?: number | null; option?: string; text?: string;
+  turn_on?: { direction: "forward" | "back"; action: string };
+}
+export interface LinkAnswerResult { settled: boolean; picks: { user_id: string; user: string; chosen_side: "from" | "to" }[] }
+export interface LinkActionRow {
+  action: string; words: string; on: boolean; can_turn_on: boolean; can_turn_off: boolean; held_off_by_rule: string | null;
+}
+export type LinkActionState = { forward: LinkActionRow[]; back: LinkActionRow[] };
 
 /** The three things an upstream report can be about (GRPH-P87). */
 export type UpstreamComponent = "grph" | "gbc" | "gbr";
@@ -2337,6 +2361,21 @@ export const api = {
       `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
       { method: "POST", ...(accept && actions ? { body: JSON.stringify(actions) } : {}) },
     ),
+  linkNegotiation: (linkId: string) =>
+    request<LinkNegotiationRead>(`/project-links/${encodeURIComponent(linkId)}/negotiation`),
+  /** Signs the text whose hash the person was shown; the server refuses when it has changed since (409). */
+  signLinkContract: (linkId: string, contractHash: string) =>
+    request<unknown>(`/project-links/${encodeURIComponent(linkId)}/negotiation/sign`, {
+      method: "POST", body: JSON.stringify({ contract_hash: contractHash }) }),
+  sendBackLinkContract: (linkId: string, note: string) =>
+    request<unknown>(`/project-links/${encodeURIComponent(linkId)}/negotiation/send-back`, {
+      method: "POST", body: JSON.stringify({ note }) }),
+  answerLinkClause: (linkId: string, body: LinkAnswerBody) =>
+    request<LinkAnswerResult>(`/project-links/${encodeURIComponent(linkId)}/negotiation/answer`, {
+      method: "POST", body: JSON.stringify(body) }),
+  putLinkActions: (linkId: string, direction: "forward" | "back", actions: string[]) =>
+    request<{ actions: LinkActionState }>(`/project-links/${encodeURIComponent(linkId)}/actions`, {
+      method: "PUT", body: JSON.stringify({ direction, actions }) }),
   projectLinkPage: (linkId: string) =>
     request<LinkPage>(`/project-links/${encodeURIComponent(linkId)}`),
   /** Either end may remove. Items already filed in the target stay. */

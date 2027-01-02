@@ -4,11 +4,15 @@ import { Link, useLocation } from "react-router-dom";
 
 
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
+import { Button } from "@/components/ui/button";
+import { errorDetail } from "@/lib/errors";
+import { useAnswerLinkClause, useMyMemberships } from "@/lib/queries";
+import { LinkQuestion, type QuestionCard } from "@/features/links/LinkQuestion";
 import { LinkActionsList, type LinkLists } from "@/features/links/LinkActionsList";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
-import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageRuling } from "@/lib/types";
+import type { TriageWork, ArbiterNotComing, TriageAnsweredRow, TriageBlockerRow, TriageFeedRow, TriagePrdLinkRow, TriageProjectLinkRow, TriageNegotiationQuestionRow, TriageRuling } from "@/lib/types";
 
 import { DrainNote } from "./DrainNote";
 import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
@@ -563,6 +567,9 @@ export function TriageDetail({
 
       {row.kind === "project_link" && <ProjectLinkCard row={row} />}
 
+      {/* Not in TriageFeedRow: widening the union would break narrowing elsewhere. */}
+      {(row.kind as string) === "negotiation_question" && <NegotiationQuestionCard row={row as unknown as TriageNegotiationQuestionRow} />}
+
       {isRequest && (
         <>
           {row.duplicate && (
@@ -1008,6 +1015,40 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
       >
         Decide in Link oversight
       </Link>
+    </div>
+  );
+}
+
+/** The agents' clause question, as the link page shows it (GRPH-3679): the same component. */
+function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow }) {
+  const mem = useMyMemberships();
+  const answer = useAnswerLinkClause(row.link_id ?? "");
+  const owner = (id: string) => !!mem.data?.some((m) => m.project_id === id && m.role === "owner");
+  const owned = { from: owner(row.from.id), to: owner(row.to.id) };
+  const strip = (o: string) => o.replace(/^[^:]*side's text: /, "");
+  const cards: QuestionCard[] = (["from", "to"] as const).map((side, i) => ({
+    side, tag: (side === "from" ? row.from.name : null) || (side === "from" ? row.from.id : row.to.id),
+    text: strip(row.options[i] ?? ""), why: "",
+  }));
+  const failed = row.clause_id === null;
+  return (
+    <div className="mt-5" data-testid="negotiation-question">
+      {failed ? (
+        <div className="space-y-2">
+          <p className="text-[14.5px] text-fg-2">{row.question}</p>
+          {(owned.from || owned.to) && (
+            <Button size="sm" disabled={answer.isPending} onClick={() => answer.mutate({ option: "Try again" })}>Try again</Button>
+          )}
+        </div>
+      ) : (
+        <LinkQuestion
+          heading={row.question ?? "The agents need an answer"} cards={cards} owned={owned}
+          canAnswer={owned.from || owned.to} pending={answer.isPending}
+          error={answer.isError ? errorDetail(answer.error, "Could not send the answer") : null}
+          onChoose={(side) => answer.mutate({ clause_id: row.clause_id, option: side })}
+          onText={(text) => answer.mutate({ clause_id: row.clause_id, text })}
+        />
+      )}
     </div>
   );
 }

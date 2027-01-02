@@ -105,6 +105,8 @@ const m = vi.hoisted(() => ({
   acceptPrdLink: vi.fn(async () => ({ status: "accepted" })),
   declinePrdLink: vi.fn(async () => ({ status: "declined" })),
   answerProjectLink: vi.fn(async () => ({ consent: "live" })),
+  answerLinkClause: vi.fn(async () => ({})),
+  myMemberships: vi.fn(async () => [] as { project_id: string; role: string }[]),
   requestComments: vi.fn(),
   createRequestComment: vi.fn(async () => ({ id: "rcom_new", body: "", visibility: "public", created_at: "" })),
   me: vi.fn(async () => ({ id: "u1", name: "Alex Smith", handle: "alex", email: "", avatar: "", initials: "AS" })),
@@ -2442,5 +2444,38 @@ describe("Triage list rows say each fact once (GRPH-3640)", () => {
     const asked = screen.getByTestId("context-fields");
     expect(within(asked).getByText("Asked by")).toBeInTheDocument();
     expect(asked).toHaveTextContent("dana");
+  });
+});
+
+describe("Triage negotiation question (GRPH-3679)", () => {
+  const q = {
+    id: "GRPH-9", kind: "negotiation_question", title: "Contract clause 2 needs a person",
+    age_seconds: 60, paths: [], by: "", reason: "", question: "Which text stands?",
+    options: ["Linking side's text: Report weekly", "Linked side's text: Report monthly"],
+    link_id: "l1", negotiation_id: "n1", clause_id: 2, cause: "rounds",
+    from: { id: "ledger", name: "Ledger" }, to: { id: "prj_core" },
+    can_decide: false, view: "needs_you", group: "other", rank_reason: "a contract clause to decide",
+    next_step: "", issue: "", work: "not_filed", prd: null, holds_up: [], outpost: null, agent: null,
+  } as unknown as TriageFeedRow;
+  const feed: TriageFeed = { rows: [q], counts: { needs_you: 1, waiting: 0, no_reason: 0, all: 1 }, failed_sources: [] };
+
+  it("an owner chooses a position or writes an answer from Triage", async () => {
+    m.myMemberships.mockResolvedValue([{ project_id: "ledger", role: "owner" }, { project_id: "prj_core", role: "owner" }]);
+    m.projectTriage.mockResolvedValue(feed);
+    const user = userEvent.setup();
+    renderTriage();
+    await user.click(await screen.findByRole("button", { name: "Choose prj_core's" }));
+    expect(m.answerLinkClause).toHaveBeenCalledWith("l1", { clause_id: 2, option: "to" });
+    await user.type(screen.getByLabelText("Or tell both agents what to do"), "Fortnightly");
+    await user.click(screen.getByRole("button", { name: "Send to both" }));
+    expect(m.answerLinkClause).toHaveBeenCalledWith("l1", { clause_id: 2, text: "Fortnightly" });
+  });
+
+  it("a person who owns neither project sees no buttons", async () => {
+    m.myMemberships.mockResolvedValue([]);
+    m.projectTriage.mockResolvedValue(feed);
+    renderTriage();
+    expect(await screen.findByTestId("question-owner-decides")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /Choose|Send to both/ })).toBeNull();
   });
 });

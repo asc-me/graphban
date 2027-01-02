@@ -1,13 +1,20 @@
+import { useState } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { ProjectTile } from "@/components/ProjectTile";
 import { Button } from "@/components/ui/button";
 import { LinkAgents } from "@/features/links/LinkAgents";
+import { LinkActionsList, type LinkLists } from "@/features/links/LinkActionsList";
 import { LinkClauses } from "@/features/links/LinkClauses";
+import { LinkQuestion, positionsFromClause, type QuestionCard } from "@/features/links/LinkQuestion";
+import { LinkSigning } from "@/features/links/LinkSigning";
 import { useProjectCtx } from "@/features/ProjectContext";
 import type { LinkPage, LinkPageEnd } from "@/lib/api";
 import { errorDetail } from "@/lib/errors";
-import { useLinkPage, useRemoveProjectLink } from "@/lib/queries";
+import {
+  useAnswerLinkClause, useLinkNegotiation, useLinkPage, useMyMemberships, usePutLinkActions, useAskLinkContractChange,
+  useProjectLinks, useRemoveProjectLink, useSendBackLinkContract, useSignLinkContract,
+} from "@/lib/queries";
 import { projectPath, settingsPath } from "@/lib/routes";
 
 import "./link-page.css";
@@ -94,9 +101,115 @@ function Detail({ page }: { page: LinkPage }) {
   }
 }
 
+/** The eight things agents may do, closed to "14 of 16 on"; opens to the table (GRPH-3679). */
+function ActionsSection({ page, canSee }: { page: LinkPage; canSee: boolean }) {
+  const { active } = useProjectCtx();
+  const links = useProjectLinks(active?.id ?? "");
+  const put = usePutLinkActions(page.link.id);
+  const state = links.data?.results.find((r) => r.id === page.link.id)?.actions;
+  const list = (rows?: { action: string; on: boolean }[]) => (rows ?? []).filter((r) => r.on).map((r) => r.action);
+  const [draft, setDraft] = useState<LinkLists | null>(null);
+  const saved: LinkLists = {
+    forward: page.link.forward_actions ?? list(state?.forward),
+    back: page.link.back_actions ?? list(state?.back),
+  };
+  const value = draft ?? saved;
+  const total = 16;
+  const on = value.forward.length + value.back.length;
+  const fwd = `${page.from_project.tag} in ${page.to_project.tag}`;
+  const bk = `${page.to_project.tag} in ${page.from_project.tag}`;
+  const lock = (dir: "forward" | "back") => {
+    const out: Record<string, string> = {};
+    for (const r of state?.[dir] ?? []) {
+      if (!(r.on ? r.can_turn_off : r.can_turn_on)) {
+        const owner = (dir === "forward" ? page.to_project : page.from_project).tag;
+        out[r.action] = `Only an owner of ${r.on ? "either project" : owner} can change this`;
+      }
+    }
+    return out;
+  };
+  const change = (next: LinkLists) => {
+    setDraft(next);
+    for (const dir of ["forward", "back"] as const) {
+      if (next[dir].join() !== value[dir].join()) {
+        put.mutate({ direction: dir, actions: next[dir] }, { onSettled: () => setDraft(null) });
+      }
+    }
+  };
+  return (
+    <details data-testid="link-actions-section" className="rounded-[11px] border border-line-2 bg-surface-2 p-3">
+      <summary className="cursor-pointer text-[14px] font-medium text-fg">
+        What agents can do <span className="text-muted" data-testid="link-actions-summary">{on} of {total} on</span>
+      </summary>
+      <div className="mt-3 space-y-2">
+        <LinkActionsList
+          value={value} onChange={change} forwardLabel={fwd} backLabel={bk} disabled={!canSee || put.isPending}
+          locked={{ forward: lock("forward"), back: lock("back") }}
+        />
+        <p className="text-[12px] text-faint">Changes apply to the next thing an agent tries. Work already opened stays.</p>
+        {put.isError && <p role="alert" className="text-[13px] text-red-500">{errorDetail(put.error, "Could not save")}</p>}
+      </div>
+    </details>
+  );
+}
+
+/** The question and the signing box: what a person acts on, above the clauses. */
+function Actions({ page }: { page: LinkPage }) {
+  const id = page.link.id;
+  const mem = useMyMemberships();
+  const mine = (mem.data ?? []).filter((m) => m.role === "owner").map((m) => m.project_id);
+  const owned = { from: mine.includes(page.from_project.id), to: mine.includes(page.to_project.id) };
+  const ownsAny = owned.from || owned.to;
+  const signingState = page.state === "ready_to_sign";
+  const read = useLinkNegotiation(id, signingState);
+  const answer = useAnswerLinkClause(id);
+  const sign = useSignLinkContract(id);
+  const back = useSendBackLinkContract(id);
+  const change = useAskLinkContractChange(id);
+  const [picks, setPicks] = useState<Record<number, "from" | "to">>({});
+  const clause = page.state === "needs_person" ? page.clauses.find((c) => c.state === "needs_person") : undefined;
+  let cards: QuestionCard[] = [];
+  if (clause) {
+    cards = positionsFromClause(page, clause).map((c) => {
+      const picked = clause.turns.some((t) => t.verb === "pick" && t.text === c.text) || picks[clause.id] === c.side;
+      return picked ? { ...c, chosenBy: "an owner" } : c;
+    });
+  }
+  const err = (e: unknown, fallback: string) => (e ? errorDetail(e, fallback) : null);
+  const refused = sign.isError ? errorDetail(sign.error, "The text changed, so nothing was signed.") : null;
+  return (
+    <>
+      {clause && (
+        <LinkQuestion
+          heading={`Which text stands for clause ${clause.position}?`}
+          rounds={page.negotiation?.rounds}
+          cards={cards} owned={owned} canAnswer={ownsAny} pending={answer.isPending}
+          error={err(answer.error, "Could not send the answer")}
+          onChoose={(side) => answer.mutate({ clause_id: clause.id, option: side }, {
+            onSuccess: () => setPicks((p) => ({ ...p, [clause.id]: side })) })}
+          onText={(text) => answer.mutate({ clause_id: clause.id, text })}
+        />
+      )}
+      <LinkSigning
+        page={page} read={read.data} ownsAny={ownsAny} ownsBoth={owned.from && owned.to}
+        mineProjectIds={mine}
+        pending={sign.isPending || back.isPending || change.isPending}
+        error={refused ?? err(back.error, "Could not send it back") ?? err(change.error, "Could not ask for the change")}
+        onSign={(hash) => sign.mutate(hash)}
+        onSendBack={(note) => back.mutate(note)}
+        onAskChange={(text) => change.mutate(text)}
+      />
+      {!ownsAny && mem.data && (
+        <p data-testid="link-read-only" className="text-[13px] text-muted">An owner of one of the two projects decides.</p>
+      )}
+      <ActionsSection page={page} canSee={ownsAny} />
+    </>
+  );
+}
+
 /**
  * `links/:linkId` (GRPH-3678): the link's steps, both agents at work and the clauses with the
- * turns behind them. Read only; answering, signing and changing the list come on the next ticket.
+ * turns behind them. A person who owns one of the projects answers, signs and changes the list here (GRPH-3679).
  */
 export function LinkView() {
   const { linkId = "" } = useParams();
@@ -123,6 +236,7 @@ export function LinkView() {
           </header>
           <Steps page={q.data} />
           <LinkAgents page={q.data} />
+          <Actions page={q.data} />
           <Detail page={q.data} />
           <LinkClauses page={q.data} />
           <p className="text-[12px] text-faint" data-testid="link-close-note">
