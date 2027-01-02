@@ -691,9 +691,11 @@ record that one review and do nothing else. A spec whose reviewer is still runni
 started again. A reviewer that ends without recording a review leaves its spec waiting, and the
 watcher does not start another for the same spec version for 30 minutes. A child is stopped
 after 30 minutes. A reviewer runs the project's code only with `gbfleet review-test -- COMMAND`: a temporary
-database, no network, no key or other secret, writes only to its own temporary folder, 5 minutes. A
-test that hits a limit, or on a host that cannot apply one, is recorded as not verified and names the
-limit, never as a pass. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
+database, no network, no local socket, no key or other secret, writes only to its own temporary folder,
+5 minutes. The test may read the project checkout, the Python and Node installs it runs on, and package
+caches; the rest of the home folder is hidden, and so are `.env` files, the reviewer's seat file and MCP
+config, and the watcher's state. A test that hits a limit, or on a host that cannot apply one, is
+recorded as not verified and names the limit, never as a pass. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
 command is the `claude` adapter, and any other needs a command after `--` with `{prompt}`,
 `{mcp_config}`, `{seat_file}` and `{slug}`.
 

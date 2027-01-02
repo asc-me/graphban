@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -14,10 +15,14 @@ from gbfleet import cli
 from gbfleet import review_test as rt
 from gbfleet import watcher
 
-LINUX = sys.platform.startswith("linux") and rt.limited_argv(["true"], Path("/"), Path("/tmp"))[0]
+def _sandbox_ready() -> bool:
+    argv, _ = rt.limited_argv(["true"], Path.cwd(), Path("/tmp"))
+    return bool(argv) and not rt._probe(argv, None)
+
+
 needs_sandbox = pytest.mark.skipif(
-    not LINUX or bool(rt._probe(rt.limited_argv(["true"], Path("/"), Path("/tmp"))[0], None)),
-    reason="no working bwrap on this host")
+    not _sandbox_ready(),
+    reason="no working sandbox on this host")
 PY = sys.executable
 #: pytest's tmp and the sandbox `--tmpfs /tmp` both live under /tmp, so a limit test that
 #: must survive emptying SECRET_DIRS or binding `/` read-write cannot put its probe there.
@@ -40,18 +45,25 @@ def _outside_tmp(name: str) -> Path:
 def _pids_named(marker: str) -> list[int]:
     found = []
     proc = Path("/proc")
-    if not proc.is_dir():
+    if proc.is_dir():
+        needle = marker.encode()
+        for entry in proc.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                cmd = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if needle in cmd:
+                found.append(int(entry.name))
         return found
-    needle = marker.encode()
-    for entry in proc.iterdir():
-        if not entry.name.isdigit():
-            continue
-        try:
-            cmd = (entry / "cmdline").read_bytes()
-        except OSError:
-            continue
-        if needle in cmd:
-            found.append(int(entry.name))
+    try:
+        out = subprocess.check_output(["ps", "-axo", "pid=,command="], text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return found
+    for line in out.splitlines():
+        if marker in line:
+            found.append(int(line.split()[0]))
     return found
 
 
@@ -67,9 +79,22 @@ def test_a_host_that_cannot_apply_a_limit_does_not_run_and_is_not_verified(
 
 
 def test_macos_profile_denies_network_outside_writes_and_key_files(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("SECRET=1")
+    seat = tmp_path / ".gbfleet-instruction"
+    seat.write_text("seat")
+    mcp = tmp_path / ".cursor"
+    mcp.mkdir()
+    (mcp / "mcp.json").write_text("{}")
     prof = rt._mac_profile(tmp_path, tmp_path / "t")
+    home = str(Path.home())
     assert "(deny network*)" in prof and "(deny file-write*)" in prof
-    assert str(tmp_path / "t") in prof and ".ssh" in prof and ".aws" in prof
+    assert str(tmp_path / "t") in prof
+    assert f'(deny file-read* (subpath "{home}"))' in prof
+    assert str(tmp_path) in prof
+    assert str(env) in prof and str(seat) in prof and str(mcp / "mcp.json") in prof
+    assert str(rt.watcher_state()) in prof
+    assert "/var/run" in prof and "unix-socket" in prof
 
 
 def test_the_macos_command_is_built_when_sandbox_exec_exists(tmp_path, monkeypatch):
@@ -206,6 +231,167 @@ def test_a_test_past_its_limit_is_stopped_with_what_it_started(tmp_path):
                 os.kill(pid, 9)
             except OSError:
                 pass
+
+
+def _cannot_open(path: Path) -> str:
+    return (
+        "import sys\n"
+        "try:\n"
+        f"    data=open({str(path)!r},'rb').read()\n"
+        "except OSError:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(3 if data is not None else 0)"
+    )
+
+
+def _home_probe(name: str) -> Path:
+    path = Path.home() / f"gbfleet-review-test-{name}-{os.getpid()}"
+    if str(path.resolve()).startswith("/tmp/") or str(path.resolve()) == "/tmp":
+        raise RuntimeError(f"{path} is under /tmp, so the sandbox would hide it for the wrong reason")
+    return path
+
+
+@needs_sandbox
+def test_an_unknown_file_in_the_home_folder_is_not_readable(tmp_path):
+    probe = _home_probe("unknown-name")
+    probe.write_text("HOME-SECRET")
+    try:
+        assert _run(_cannot_open(probe), tmp_path).verified
+        assert probe.read_text() == "HOME-SECRET"
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+@needs_sandbox
+def test_a_file_in_an_unlisted_home_folder_is_not_readable(tmp_path):
+    folder = _home_probe("unlisted-folder")
+    folder.mkdir()
+    probe = folder / "secret"
+    probe.write_text("UNLISTED")
+    try:
+        assert _run(_cannot_open(probe), tmp_path).verified
+        assert probe.read_text() == "UNLISTED"
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+@needs_sandbox
+def test_a_dotenv_in_the_project_is_not_readable(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("DOTENV-SECRET")
+    assert _run(_cannot_open(env), tmp_path).verified
+    assert env.read_text() == "DOTENV-SECRET"
+
+
+@needs_sandbox
+def test_the_watcher_state_folder_is_not_readable(tmp_path):
+    folder = rt.watcher_state() / "watchers"
+    folder.mkdir(parents=True, exist_ok=True)
+    probe = folder / f"gbfleet-review-test-state-{os.getpid()}"
+    probe.write_text("WATCHER-STATE")
+    try:
+        assert _run(_cannot_open(probe), tmp_path).verified
+        assert probe.read_text() == "WATCHER-STATE"
+    finally:
+        probe.unlink(missing_ok=True)
+
+
+def _unix_server(path: Path) -> socket.socket:
+    if path.exists():
+        path.unlink()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(path))
+    srv.listen(1)
+    return srv
+
+
+def _cannot_connect(path: Path) -> str:
+    return (
+        "import socket,sys\n"
+        "s=socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\n"
+        "s.settimeout(2)\n"
+        "try:\n"
+        f"    s.connect({str(path)!r})\n"
+        "except OSError:\n"
+        "    sys.exit(0)\n"
+        "sys.exit(3)"
+    )
+
+
+def _runtime_dir() -> Path:
+    candidates = []
+    raw = os.environ.get("XDG_RUNTIME_DIR")
+    if raw:
+        candidates.append(Path(raw))
+    candidates.extend([
+        Path(f"/run/user/{os.getuid()}"),
+        Path("/run"),
+        Path("/var/run"),
+        Path("/private/var/run"),
+    ])
+    for path in candidates:
+        if path.is_dir() and os.access(path, os.W_OK):
+            return path
+    raise RuntimeError("no writable runtime folder")
+
+
+@needs_sandbox
+def test_a_socket_in_a_runtime_folder_cannot_be_reached(tmp_path):
+    sock = _runtime_dir() / f"gbfleet-review-test-{os.getpid()}.sock"
+    srv = _unix_server(sock)
+    try:
+        assert _run(_cannot_connect(sock), tmp_path).verified
+    finally:
+        srv.close()
+        sock.unlink(missing_ok=True)
+
+
+@needs_sandbox
+def test_a_socket_in_the_home_folder_cannot_be_reached(tmp_path):
+    sock = _home_probe("home-socket")
+    srv = _unix_server(sock)
+    try:
+        assert _run(_cannot_connect(sock), tmp_path).verified
+    finally:
+        srv.close()
+        sock.unlink(missing_ok=True)
+
+
+@needs_sandbox
+def test_a_child_in_its_own_session_is_stopped_at_the_limit(tmp_path):
+    marker = f"gbfleet-review-test-setsid-{os.getpid()}"
+    code = (
+        "import subprocess,sys,time\n"
+        "subprocess.Popen([sys.executable,'-c',"
+        f"'import time;time.sleep(15)  # {marker}'], start_new_session=True)\n"
+        "time.sleep(15)"
+    )
+    started = time.monotonic()
+    try:
+        res = _run(code, tmp_path, timeout=3)
+        elapsed = time.monotonic() - started
+        assert not res.verified and res.limit.startswith("time") and "3" in res.reason
+        assert elapsed < 8, f"the run waited {elapsed:.1f}s after a 3s limit"
+        leftover = _pids_named(marker)
+        assert leftover == [], f"session child still running after the time limit: {leftover}"
+    finally:
+        for pid in _pids_named(marker):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
+
+
+def test_macos_profile_hides_home_files_and_runtime_sockets(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("SECRET=1")
+    prof = rt._mac_profile(tmp_path, tmp_path / "t")
+    home = str(Path.home())
+    assert f'(deny file-read* (subpath "{home}"))' in prof
+    assert str(tmp_path) in prof and str(env) in prof
+    assert str(rt.watcher_state()) in prof
+    assert "/var/run" in prof and "/private/var/run" in prof
+    assert "unix-socket" in prof
 
 
 def test_the_time_limit_is_five_minutes():
