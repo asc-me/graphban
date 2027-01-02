@@ -5,15 +5,15 @@ Adds `items.contribution_state`: `not_sent`, `proposed`, `changes_requested`, `a
 existed. Reversible.
 
 Revision ID: 0394
-Revises: 0393
+Revises: 0394
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0394"
-down_revision: Union[str, None] = "0393"
+revision: str = "0395"
+down_revision: Union[str, None] = "0394"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
