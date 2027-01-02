@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from contextlib import contextmanager
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 import httpx
 
 from app import errors
+from app.config import settings
 
 #: Key-shaped secrets a provider may echo in an error body. Anchored on known prefixes
 #: rather than entropy, so a model name or a status phrase is left intact (GRPH-3749).
@@ -57,6 +59,99 @@ def _tagged(exc, *, status: int | None, retryable: bool | None = None):
     exc.status = status
     exc.retryable = (status in RETRYABLE_STATUSES) if retryable is None else retryable
     return exc
+
+
+#: The shortest wait a read is ever given. A socket timeout of 0 means "do not block", which
+#: is a different thing from "time is up", so what is left never reaches it. Also the slack
+#: inside which a read timeout counts as the deadline itself.
+_SHORTEST_READ = 0.05
+
+
+class StreamDeadline(httpx.Timeout):
+    """`llm_timeout_seconds` as ONE wall-clock limit on a streamed call (GRPH-3791).
+
+    httpx gives its read timeout to every read separately. A stream that sent a token just
+    before the limit and then went quiet was given a whole new limit for the next read, so one
+    call ran to twice `LLM_TIMEOUT_SECONDS` and the proxy in front answered 504 first.
+
+    This is the timeout httpx is handed, so it still bounds the connect and the wait for the
+    first byte. Its `read` is what is LEFT of the limit at the moment it is asked, and
+    `deadline_lines` gives that to each network read of the body.
+    """
+
+    def __init__(self, limit: float | None = None, *,
+                 clock: Callable[[], float] = time.monotonic, connect: float = 5.0) -> None:
+        self.limit = float(settings.llm_timeout_seconds if limit is None else limit)
+        self._clock = clock
+        #: When the call must have ended, on `clock`.
+        self.at = clock() + self.limit
+        super().__init__(self.limit, connect=connect)
+
+    def left(self) -> float:
+        """Seconds until the deadline; negative once it has passed."""
+        return self.at - self._clock()
+
+    @property
+    def read(self) -> float:
+        return min(self.limit, max(self.left(), _SHORTEST_READ))
+
+    @read.setter
+    def read(self, _value) -> None:
+        """httpx assigns `read` in its constructor. Here it is derived, so that is dropped."""
+
+
+def deadline_exceeded(where: str, model: str) -> Exception:
+    """The error a streamed call ends with at its deadline. A partial answer is never ok."""
+    return _tagged(errors.Unavailable(
+        f"{where} exceeded the {settings.llm_timeout_seconds}s total "
+        f"deadline for model {model!r}",
+        hint="the model is generating too slowly (reasoning on?); this one IS worth "
+             "retrying, or raise LLM_TIMEOUT_SECONDS",
+    ), status=None, retryable=True)
+
+
+def deadline_lines(r, deadline: StreamDeadline, *, where: str, model: str):
+    """The response's lines, ending at the deadline whatever the stream does (GRPH-3791).
+
+    Two ways a stream outlives its limit, and both end in `deadline_exceeded`:
+
+    - it keeps sending. Each line is checked against the clock as it arrives.
+    - it goes quiet. httpcore takes the read timeout once, when the body starts, and hands
+      the same number to every read. So the response's own network stream is wrapped here:
+      each read waits only for what is left, and the stalled one times out AT the deadline.
+
+    `network_stream` is httpx's documented extension. A response without one (a test double)
+    gets the first check only, and a double that models a stalled read asks `deadline.read`.
+    """
+    stream = (getattr(r, "extensions", None) or {}).get("network_stream")
+    inner = getattr(stream, "read", None)
+    wrapped = False
+    if inner is not None:
+        def read(max_bytes, timeout=None):
+            left = deadline.read
+            return inner(max_bytes, left if timeout is None else min(timeout, left))
+        try:
+            stream.read = read
+            wrapped = True
+        except AttributeError:  # a stream that takes no attributes keeps httpx's timeout
+            pass
+    try:
+        for line in r.iter_lines():
+            if deadline.left() < 0:
+                raise deadline_exceeded(where, model)
+            yield line
+    except httpx.ReadTimeout as e:
+        # Reads are given what is left, so a read that timed out with nothing left IS the
+        # deadline. One that timed out earlier is the provider's silence and stays itself.
+        if deadline.left() <= _SHORTEST_READ:
+            raise deadline_exceeded(where, model) from e
+        raise
+    finally:
+        if wrapped:
+            try:
+                del stream.read
+            except AttributeError:
+                pass
 
 
 @contextmanager
