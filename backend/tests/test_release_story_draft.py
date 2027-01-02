@@ -48,7 +48,8 @@ def test_ticket_entry_fields_and_data_framing(db, proj, monkeypatch):
     item = db.get(Item, "in-1")
     e = rsd.ticket_entry(item)
     assert set(e) == {"ticket", "title", "description", "acceptance", "type", "areas",
-                      "prd_section", "measurements", "notes"}
+                      "prd_section", "measurements", "notes", "security"}
+    assert e["security"] is False
     assert e["acceptance"] == ["totals show"] and e["type"] == "feature"
     assert e["areas"] == ["web/src/a.tsx"] and e["prd_section"] == "Goals"
     assert e["measurements"] == [{"kind": "test", "detail": "ok", "passed": 12, "failed": 0}]
@@ -350,3 +351,55 @@ def test_a_number_only_in_the_prd_section_text_passes(db, proj):
             "how_it_helps": "", "sources": [{"claim": "what_changed", "kind": "prd_section",
                                              "ref": item.key}]}
     assert rules.check_card(card, texts) == []
+
+
+def test_marked_ticket_row_is_flagged_through_draft_cards_and_removal_survives_redraft(db, proj):
+    from app.models import SpecFinding, SpecReview
+    from app.services import release_story_rules as rules
+
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.tags = ["Security"]
+    item.description = "Show totals\nAnyone could read another project's data by guessing the key.\n\n## Acceptance\n- totals show\n"
+    db.commit()
+    entries = [rsd.ticket_entry(item, db)]
+    assert entries[0]["security"] is True
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+
+    def ask(prompt, timeout=None):
+        t = item.key
+        return {"cards": [{"ticket": t, "group": "Fixed", "title": "Projects are private",
+                           "what_changed": "Project data is now checked.",
+                           "how_it_helps": "Only members see a project.",
+                           "sources": [{"claim": "what_changed", "kind": "ticket", "ref": t},
+                                       {"claim": "how_it_helps", "kind": "ticket", "ref": t}]}]}
+
+    out = rsd.draft_cards(entries, facts, ask, clock=Clock())
+    card = out["cards"][0]
+    assert card.get("security") is True
+    texts = rsd.texts_from_entries(entries)
+    assert rules.approval_blockers([card], texts)
+    rules.set_security(card, False, by="user:1", role="owner")
+    assert rules.is_security(card, texts) is False
+    saved = rs.save_story({"release": rel.version, "cards": [card]}, facts, texts)
+    kept = saved["cards"][0]
+    assert "security" not in kept and kept["security_removed_by"] == "user:1"
+    redraft = rsd.draft_cards(entries, facts, ask, clock=Clock(),
+                              kept={item.key: kept})
+    again = redraft["cards"][0]
+    assert "security" not in again and again["security_removed_by"] == "user:1"
+    rules.flag_security([again], texts)
+    assert "security" not in again
+    rules.set_security(again, True, by="amy", role="owner")
+    assert again["security"] is True and "security_removed_by" not in again
+
+    item.tags = []
+    db.add(SpecReview(id="rv-sec", project_id=proj, slug="story", spec_version="1",
+                      commit="b" * 40, sound=["ok"], not_checked=["later"]))
+    db.flush()
+    db.add(SpecFinding(id="f-sec", project_id=proj, slug="story", review_id="rv-sec",
+                       severity="high", summary="keys leak", fingerprint="high:keys leak",
+                       item_id=item.key))
+    db.commit()
+    assert rsd.ticket_entry(item, db)["security"] is True
+    assert rsd.release_source_texts(db, rel, facts)[item.key]["security"] is True
