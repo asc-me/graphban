@@ -334,6 +334,10 @@ class Launch:
     #: silently got nothing from half the fleet has been misled about how much they can
     #: see (GRPH-579).
     debug_path: Path | None = None
+    #: A private directory one adapter keeps per-child state in (OpenCode's session
+    #: database and logs, GRPH-3801). Removed with the worktree, never while the child is
+    #: running. None for adapters whose state lives inside the worktree or their home.
+    data_dir: Path | None = None
 
 
 #: Variables no child inherits, whatever its launch says (GRPH-2334). A supervisor run by
@@ -424,6 +428,9 @@ class Child:
     #: GRPH-3781. This child's own TMPDIR, made by `spawn` and removed by the drain after
     #: the child has exited. None for a Child built without one (adopt, tests).
     tmpdir: Path | None = None
+    #: GRPH-3801. The child's private data directory from its Launch, removed once its
+    #: worktree is reaped and never while the child is running. None for most adapters.
+    data_dir: Path | None = None
     #: Last non-empty holdings the roster reported for this agent (P30 D9 bounce).
     #: `_roster` is overwritten after `release_item`, so reap must not read live
     #: holdings — those are empty and the salvage subject would have no item keys.
@@ -702,6 +709,15 @@ def _unpushed_checkouts(root: Path) -> list[Path]:
     return [here for here, _why in _kept_checkouts(root)]
 
 
+def _writable(func, path, _exc):
+    # Git marks object files read-only; Windows refuses to delete those.
+    try:
+        os.chmod(path, 0o700)
+        func(path)
+    except OSError:
+        pass
+
+
 def clear_child_tmp(child: Child) -> bool:
     """Remove the child's own temp directory once it has exited. True when it is gone.
 
@@ -718,16 +734,32 @@ def clear_child_tmp(child: Child) -> bool:
                      reasons=[why for _here, why in kept],
                      detail="a checkout in the child's temp directory has work on no remote")
         return False
-    def _writable(func, path, _exc):
-        # Git marks object files read-only; Windows refuses to delete those.
-        try:
-            os.chmod(path, 0o700)
-            func(path)
-        except OSError:
-            pass
-
     shutil.rmtree(tmp, onerror=_writable)
     return not tmp.exists()
+
+
+def clear_child_data(child: Child) -> bool:
+    """Remove the child's private data directory once its worktree is gone (GRPH-3801).
+
+    True when it is gone. A running child's directory is never touched. The directory is
+    the one the adapter made for this launch, so only that path is removed.
+    """
+    path = getattr(child, "data_dir", None)
+    if path is None:
+        return True
+    path = Path(path)
+    if getattr(child, "running", False):
+        return False
+    if path.is_symlink() or path.is_file():
+        try:
+            path.unlink()
+        except OSError:
+            return False
+        return not path.exists()
+    if not path.exists():
+        return True
+    shutil.rmtree(path, onerror=_writable)
+    return not path.exists()
 
 
 def spawn(
@@ -804,6 +836,8 @@ def spawn(
         if tmpdir is not None:
             with suppress(OSError):
                 tmpdir.rmdir()  # No child to reap. Only discard an empty directory.
+        if launch.data_dir is not None and Path(launch.data_dir).exists():
+            shutil.rmtree(launch.data_dir, onerror=_writable)
         raise LaunchFailed(
             f"adapter {launch.adapter!r}: could not start {launch.argv[0]!r}: {exc}"
         ) from exc
@@ -831,6 +865,7 @@ def spawn(
         binary_version=launch.binary_version,
         marker=marker,
         tmpdir=tmpdir,
+        data_dir=Path(launch.data_dir) if launch.data_dir is not None else None,
     )
 
 
