@@ -1,9 +1,10 @@
 import { QUESTION_LABEL } from "@/features/tracker/QuestionStateBadge";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 
 
 import { ThemedAgentFace } from "@/components/kit/BotThemePanel";
+import { LinkActionsList, type LinkLists } from "@/features/links/LinkActionsList";
 import { CommentThread } from "@/features/requests/CommentThread";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath, tagFromPath } from "@/lib/routes";
@@ -13,7 +14,7 @@ import { DrainNote } from "./DrainNote";
 import { TriageBot, workFace, arbiterMove, askerMove, usePlayout, type LeaveMode } from "./motion";
 
 import type { TriageView } from "@/lib/types";
-import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
+import { acceptableRuling, askerAgrees, askerAnswer, askerDiffers, sameModel, duplicateHintCopy, formatAge, partOfCopy, projectLinkTrim, rowTitle, stateWord, WORK_WORD_DETAIL, type TriageAction } from "./actions";
 
 /** `c` in the queue asks the open question's answer box to show itself. */
 export const OPEN_ANSWER_EVENT = "triage-open-answer";
@@ -1013,6 +1014,19 @@ function PrdLinkCard({ row }: { row: TriagePrdLinkRow }) {
 
 /** A pending project-link request (GRPH-3496): what the link allows, and who may answer. */
 function ProjectLinkCard({ row }: { row: TriageProjectLinkRow }) {
+  // Keyed on the content: a refetch hands over new arrays for the same request.
+  const askedKey = JSON.stringify([row.id, row.forward_actions, row.back_actions]);
+  const asked = useMemo(
+    () => (row.forward_actions && row.back_actions
+      ? { forward: row.forward_actions, back: row.back_actions }
+      : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [askedKey],
+  );
+  const [left, setLeft] = useState<LinkLists | null>(asked);
+  useEffect(() => { setLeft(asked); projectLinkTrim.delete(row.id); }, [asked, row.id]);
+  const from = row.from.name || row.from.id;
+  const to = row.to.name || row.to.id;
   return (
     <div className="mt-5 rounded-lg border border-st-next/30 bg-st-next/[0.07] px-3 py-2.5">
       <div className="font-mono text-[11.5px] uppercase tracking-[0.07em] text-st-next">
@@ -1025,6 +1039,21 @@ function ProjectLinkCard({ row }: { row: TriageProjectLinkRow }) {
       </div>
       <p className="mt-2 text-[14.5px] leading-relaxed text-fg-2">{row.reason}</p>
       <p className="mt-1 text-[13px] text-muted">Asked by {row.by || "anonymous"}.</p>
+      {asked && left && (
+        <div className="mt-3" data-testid="project-link-actions">
+          <LinkActionsList
+            value={left}
+            asked={asked}
+            disabled={!row.can_decide}
+            forwardLabel={`${from} in ${to}`}
+            backLabel={`${to} in ${from}`}
+            onChange={(next) => { setLeft(next); projectLinkTrim.set(row.id, next); }}
+          />
+          <p className="mt-1 text-[12px] text-faint">
+            Turn off what you do not want. Accept sends what is left on.
+          </p>
+        </div>
+      )}
       {!row.can_decide && (
         <p data-testid="project-link-cannot-decide" className="mt-2 text-[13px] text-muted">
           Only the owner of this project can accept or decline this request.
