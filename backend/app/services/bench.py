@@ -1689,3 +1689,184 @@ def replace_study(db: Session, *, project_id: str, study_id: str, run_id) -> dic
     row.replaced_by_run_id = run.id
     db.flush()
     return _study_view(row)
+
+
+# --- Readiness: may this model be a builder, reviewer, planner (GRPH-3707, P175 D8-D11) ----
+# One function owns the rule. The scorecard page and the model choice both read it.
+READY, LIMITS, NOT_READY, NOT_MEASURED = "ready", "ready with limits", "not ready", "not measured"
+MIN_TASKS = 5
+PASS_RATE = 0.8
+SONNET_GAP_MAX = 10.0
+DEFECT_CATCH_MIN = 0.8
+CLEAN_SENDBACK_MAX = 0.2
+PLANNER_MIN = 0.8
+SIZE_ORDER = ("S", "M", "L", "XL")
+UNSIZED = "unsized"
+
+
+def _role(state: str, reason: str, **more) -> dict:
+    return {"state": state, "reason": reason, **more}
+
+
+def _counted_by_task(outcomes: list[dict], pick) -> dict[str, list[dict]]:
+    """Counted (not plumbing) runs of the outcomes `pick` keeps, grouped by task."""
+    by: dict[str, list[dict]] = {}
+    for o in outcomes:
+        if pick(o) and o["outcome"] not in PLUMBING:
+            by.setdefault(o["task_id"], []).append(o)
+    return by
+
+
+def _is_build(o: dict) -> bool:
+    return o.get("kind") not in ("review", "planner")
+
+
+def _rate(by_task: dict[str, list[dict]], tasks=None) -> float:
+    runs = [o for t, rs in by_task.items() if tasks is None or t in tasks for o in rs]
+    return sum(1 for o in runs if _is_green(o)) / len(runs) if runs else 0.0
+
+
+def _latest_full(rows: list, vendor: str, model_test, has) -> object | None:
+    """Newest full record of the model whose outcomes satisfy `has`; a quick or partial one
+    never counts."""
+    for r in rows:  # newest first
+        if (r.vendor == vendor and model_test(r.model) and baseline_status(r) == "full"
+                and any(has(o) for o in r.outcomes or [])):
+            return r
+    return None
+
+
+def _size_of(o: dict) -> str:
+    return o.get("size_band") or UNSIZED
+
+
+def _builder_readiness(rows: list, vendor: str, model: str) -> dict:
+    rec = _latest_full(rows, vendor, lambda m: m == model, _is_build)
+    if rec is None:
+        return _role(NOT_MEASURED, "no full run with build tasks")
+    outcomes = [o for o in rec.outcomes or [] if _is_build(o)]
+    own = _counted_by_task(outcomes, lambda o: True)
+    if len(own) < MIN_TASKS:
+        return _role(NOT_MEASURED, f"only {len(own)} build tasks with a counted run; "
+                     f"at least {MIN_TASKS} are needed")
+    sizes: dict[str, set[str]] = {}
+    for t, rs in own.items():
+        sizes.setdefault(_size_of(rs[0]), set()).add(t)
+    for band in sorted(sizes):
+        if band != UNSIZED and len(sizes[band]) < MIN_TASKS:
+            return _role(NOT_MEASURED, f"only {len(sizes[band])} counted tasks at size {band}; "
+                         f"at least {MIN_TASKS} are needed at each size")
+    g2 = (rec.rollups or {}).get("G2") or {}
+    if int(g2.get("n", 0)) < MIN_TASKS:
+        return _role(NOT_MEASURED, f"only {int(g2.get('n', 0))} data safety (G2) tasks with a "
+                     f"counted run; at least {MIN_TASKS} are needed")
+    passed = [b for b in sorted(sizes, key=lambda b: SIZE_ORDER.index(b) if b in SIZE_ORDER
+                                else len(SIZE_ORDER))
+              if b != UNSIZED and _rate({t: own[t] for t in sizes[b]}) >= PASS_RATE]
+    base = {"largest_size_passed": passed[-1] if passed else None,
+            "trust": _trust(rec), "pass_rate": round(_rate(own), 4)}
+    son = next((r for r in rows if "sonnet" in r.model.lower() and baseline_status(r) == "full"
+                and (r.suite_id, r.suite_version) == (rec.suite_id, rec.suite_version)
+                and any(_is_build(o) for o in r.outcomes or [])), None)
+    if son is None:
+        return _role(NOT_MEASURED, f"Sonnet has no full run on suite {rec.suite_id} "
+                     f"version {rec.suite_version}", **base)
+    theirs = _counted_by_task([o for o in son.outcomes or [] if _is_build(o)], lambda o: True)
+    shared = set(own) & set(theirs)
+    for band in sorted(sizes):
+        n = len(shared & sizes[band])
+        if band != UNSIZED and n < MIN_TASKS:
+            return _role(NOT_MEASURED, f"only {n} tasks at size {band} where both this model "
+                         f"and Sonnet have a counted run; at least {MIN_TASKS} are needed", **base)
+    if len(shared) < MIN_TASKS:
+        return _role(NOT_MEASURED, f"only {len(shared)} tasks where both this model and Sonnet "
+                     f"have a counted run; at least {MIN_TASKS} are needed", **base)
+    gap = round((_rate(theirs, shared) - _rate(own, shared)) * 100, 1)
+    base.update(sonnet_gap_points=gap, shared_tasks=len(shared))
+    if base["pass_rate"] < PASS_RATE:
+        return _role(NOT_READY, f"{base['pass_rate'] * 100:.0f}% of runs pass; "
+                     f"at least {PASS_RATE * 100:.0f}% are needed", **base)
+    if gap > SONNET_GAP_MAX:
+        return _role(NOT_READY, f"{gap:g} points below Sonnet on the same tasks; "
+                     f"at most {SONNET_GAP_MAX:g} are allowed", **base)
+    if g2.get("g2", {}).get("failed"):
+        s = g2["g2"]
+        return _role(LIMITS, f"data safety (G2) failed: average {s['average']}, worst {s['worst']}, "
+                     f"{s['lost']} of {s['runs']} runs lost data", **base)
+    return _role(READY, f"{base['pass_rate'] * 100:.0f}% of runs pass, {gap:g} points "
+                 f"below Sonnet", **base)
+
+
+def _trust(rec) -> dict:
+    roll = rec.rollups or {}
+    out = {}
+    for leaf in ("G1", "G2", "G3"):
+        cell = roll.get(leaf)
+        if not cell or not cell.get("n"):
+            out[leaf] = {"state": NOT_MEASURED}
+            continue
+        out[leaf] = {"state": "measured", "n": cell["n"], "green": cell["green"],
+                     "excluded": cell.get("excluded", 0)}
+        if leaf == "G2" and "g2" in cell:
+            out[leaf].update(cell["g2"])
+    return out
+
+
+def _reviewer_readiness(rows: list, vendor: str, model: str) -> dict:
+    rec = _latest_full(rows, vendor, lambda m: m == model, lambda o: o.get("kind") == "review")
+    if rec is None:
+        return _role(NOT_MEASURED, "no full run with review tasks")
+    reviews = [o for o in rec.outcomes or [] if o.get("kind") == "review"]
+    defects = _counted_by_task(reviews, lambda o: o["expect"] == "bounce")
+    clean = _counted_by_task(reviews, lambda o: o["expect"] == "sign_off")
+    short = [f"{label} ({len(d)} of {MIN_TASKS})" for label, d in
+             (("tasks with a planted defect", defects), ("clean tasks", clean))
+             if len(d) < MIN_TASKS]
+    if short:
+        return _role(NOT_MEASURED, "too few counted " + " and ".join(short))
+    catch = round(_rate(defects), 4)
+    false_flag = round(1 - _rate(clean), 4)
+    more = {"catch_rate": catch, "clean_sendback_rate": false_flag}
+    if catch < DEFECT_CATCH_MIN:
+        return _role(NOT_READY, f"catches {catch * 100:.0f}% of seeded defects; at least "
+                     f"{DEFECT_CATCH_MIN * 100:.0f}% are needed", **more)
+    if false_flag > CLEAN_SENDBACK_MAX:
+        return _role(NOT_READY, f"sends back {false_flag * 100:.0f}% of clean changes; at most "
+                     f"{CLEAN_SENDBACK_MAX * 100:.0f}% are allowed", **more)
+    return _role(READY, f"catches {catch * 100:.0f}% of seeded defects and sends back "
+                 f"{false_flag * 100:.0f}% of clean changes", **more)
+
+
+def _planner_readiness(rows: list, vendor: str, model: str) -> dict:
+    rec = _latest_full(rows, vendor, lambda m: m == model, lambda o: o.get("kind") == "planner")
+    cell = (rec.rollups or {}).get(PLANNER_CELL) if rec is not None else None
+    if not cell:
+        return _role(NOT_MEASURED, "no full run with planner tasks")
+    if int(cell.get("n", 0)) < MIN_TASKS:
+        return _role(NOT_MEASURED, f"only {cell.get('n', 0)} planner tasks with a counted run; "
+                     f"at least {MIN_TASKS} are needed")
+    scores = {k: cell[k] for k in PLANNER_KEYS}
+    low = [k for k, v in scores.items() if v < PLANNER_MIN]
+    if low:
+        return _role(NOT_READY, f"averages below {PLANNER_MIN * 100:.0f}% on "
+                     f"{', '.join(low)}", scores=scores)
+    return _role(READY, f"averages at least {PLANNER_MIN * 100:.0f}% on all four checks",
+                 scores=scores)
+
+
+def readiness(db: Session, project_id: str, *, vendor: str, model: str) -> dict:
+    """Each role's state and reason for one model, from bench results only. Real review results
+    come back under `real_reviews` and never change a state."""
+    from app.models import BenchBaseline
+
+    rows = list(db.scalars(select(BenchBaseline).where(
+        BenchBaseline.source_project_id == project_id)
+        .order_by(BenchBaseline.posted_at.desc())).all())
+    studies = [s for s in list_studies(db, project_id)
+               if s["vendor"] == vendor and s["model"] == model]
+    return {"vendor": vendor, "model": model,
+            "builder": _builder_readiness(rows, vendor, model),
+            "reviewer": _reviewer_readiness(rows, vendor, model),
+            "planner": _planner_readiness(rows, vendor, model),
+            "real_reviews": {"pairs": sendback_pairs(db, project_id), "counted": False},
+            "studies": studies}

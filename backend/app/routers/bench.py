@@ -106,6 +106,14 @@ def get_suite(project_id: str | None = None, db: Session = Depends(get_db),
     return bench_svc.get_suite(db, pid)
 
 
+@router.get("/readiness")
+def readiness(vendor: str, model: str, project_id: str | None = None,
+              db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    """Whether a model is ready as builder, reviewer and planner, with its studies (GRPH-3707)."""
+    pid = _read_project(principal, project_id, db)
+    return bench_svc.readiness(db, pid, vendor=vendor, model=model)
+
+
 @router.get("/sendback-pairs")
 def sendback_pairs(project_id: str | None = None, limit: int = bench_svc.PAIRS_LIMIT_DEFAULT,
                    db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
