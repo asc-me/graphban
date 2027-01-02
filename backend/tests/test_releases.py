@@ -12,7 +12,7 @@ from app.services import releases as releases_svc
 
 from tests.test_arbiter_key import db, proj, other_proj  # noqa: F401 - fixtures
 
-A, B, C = "a" * 40, "b" * 40, "c" * 40
+A, B, C, D = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 
 
 def _task(client, auth, proj, db, title, commit=None, forge=False):
@@ -162,3 +162,77 @@ def test_a_task_in_two_ranges_is_credited_to_the_release_published_first(client,
     rows = {r["id"]: r for r in client.get(f"/api/projects/{proj}/release-tasks",
                                            headers=auth).json()["tasks"]}
     assert rows[t]["first_release"] == "2026.1.1"
+
+
+def test_indexed_replies_keep_release_order_for_every_commit_shape(client, auth, proj, db):
+    t_short = _task(client, auth, proj, db, "short", commit=A[:8])
+    t_many = _task(client, auth, proj, db, "several", commit=B)
+    t_full = _task(client, auth, proj, db, "full", commit=C)
+    t_none = _task(client, auth, proj, db, "none", commit=D)
+    assert _post(client, auth, proj, version="2026.1.1", tag="v1", commit=A,
+                 published_at="2026-01-02T00:00:00Z", commits=[A]).status_code == 201
+    assert _post(client, auth, proj, version="2026.1.2", tag="v2", commit=B,
+                 published_at="2026-01-03T00:00:00Z", commits=[A, B]).status_code == 201
+    assert _post(client, auth, proj, version="2026.1.3", tag="v3", commit=C,
+                 published_at="2026-01-04T00:00:00Z", commits=[B, C]).status_code == 201
+    rows = {r["id"]: r for r in client.get(f"/api/projects/{proj}/release-tasks",
+                                           headers=auth).json()["tasks"]}
+    assert rows[t_short]["releases"] == ["2026.1.1", "2026.1.2"]
+    assert rows[t_short]["first_release"] == "2026.1.1"
+    assert rows[t_many]["releases"] == ["2026.1.2", "2026.1.3"]
+    assert rows[t_many]["first_release"] == "2026.1.2"
+    assert rows[t_full]["releases"] == ["2026.1.3"]
+    assert rows[t_full]["first_release"] == "2026.1.3"
+    assert rows[t_none]["releases"] == [] and rows[t_none]["state"] == "unreleased"
+    assert rows[t_none]["first_release"] is None
+    one = client.get(f"/api/projects/{proj}/releases/2026.1.3", headers=auth).json()
+    assert {t["id"]: t["first_in_this_release"] for t in one["tasks"]} == {
+        t_many: False, t_full: True}
+    assert [t["id"] for t in one["tasks"]] == sorted([t_many, t_full])
+
+
+def test_lookups_count_commit_comparisons_not_tasks_times_releases(db, proj, monkeypatch):
+    from datetime import datetime, timezone
+
+    n_releases, per_release, n_tasks = 8, 5, 12
+    releases = []
+    for i in range(n_releases):
+        base = f"{i + 1:07x}" + "0" * 33
+        extra = [f"{100 + i * per_release + j:07x}" + "1" * 33
+                 for j in range(per_release)]
+        row = Release(project_id=proj, version=f"2026.{i + 1}.1", tag=f"v{i}",
+                      commit=base, commits=[base, *extra],
+                      published_at=datetime(2026, 1, i + 2, tzinfo=timezone.utc))
+        db.add(row)
+        releases.append(row)
+    for i in range(n_tasks):
+        if i < n_releases:
+            sha = f"{i + 1:07x}" + "0" * 33
+        elif i % 2:
+            sha = f"{500 + i:07x}" + "2" * 33
+        else:
+            sha = f"{100 + (i % n_releases) * per_release:07x}" + "1" * 33
+        db.add(Item(id=f"perf-{i}", project_id=proj, number=1000 + i,
+                    title=f"perf {i}", status="done",
+                    evidence=[{"kind": "url", "url": "https://github.com/o/r/pull/1",
+                               "commit": sha, "detail": "merged by gbfleet: squash of x"}]))
+    db.commit()
+
+    calls = {"n": 0}
+    real = releases_svc._matches
+
+    def counted(c, sha):
+        calls["n"] += 1
+        return real(c, sha)
+
+    monkeypatch.setattr(releases_svc, "_matches", counted)
+    rows = releases_svc.task_releases(db, proj)
+    assert len(rows) == n_tasks
+    assert calls["n"] <= n_tasks
+    assert calls["n"] < n_tasks * n_releases
+
+    calls["n"] = 0
+    one = releases_svc.release_tasks(db, db.get(Release, releases[0].id))
+    assert calls["n"] <= n_tasks
+    assert calls["n"] < n_tasks * n_releases
+    assert {t["id"] for t in one["tasks"]} == {rows[0]["id"], rows[8]["id"]}
