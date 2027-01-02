@@ -8,6 +8,7 @@ outside the release. Ticket text is data; the prompt says so and the text is scr
 from __future__ import annotations
 
 import json
+import threading
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -141,11 +142,34 @@ def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict) ->
     return out
 
 
+def _ask_bounded(ask, prompt: str, seconds: float):
+    """Call `ask(prompt, timeout=seconds)`; a call still running after `seconds` is ended.
+
+    The batch's own budget replaces the server's general AI limit (`llm_timeout_seconds`). The
+    call runs on a daemon thread so that an answer that never comes cannot hold the draft."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["raw"] = ask(prompt, timeout=seconds)
+        except BaseException as exc:  # noqa: BLE001 - handed back to the caller below
+            box["exc"] = exc
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(seconds)
+    if t.is_alive():
+        raise TimeoutError("batch ran out of time")
+    if "exc" in box:
+        raise box["exc"]
+    return box["raw"]
+
+
 def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | None = None,
                 should_stop=lambda: False, on_progress=lambda done, total: None) -> dict:
     """Draft cards for `entries` (ticket_entry dicts, in release order) 10 tickets at a time.
 
-    `ask(prompt)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that
+    `ask(prompt, timeout=seconds)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that
     raises, is invalid or takes over 3 minutes is retried once; then its tickets become plain
     cards. After 30 minutes, or when `should_stop()` is true, every unfinished ticket becomes
     a plain card and what is done is kept. `kept` holds cards a person edited: they are left
@@ -172,8 +196,9 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
         for _attempt in range(2):
             begun = clock()
             try:
-                raw = ask(model_prompt({"instructions": INSTRUCTIONS, "release": "",
-                                        "tickets": batch}))
+                raw = _ask_bounded(ask, model_prompt(
+                    {"instructions": INSTRUCTIONS, "release": "", "tickets": batch}),
+                    BATCH_SECONDS)
                 if clock() - begun > BATCH_SECONDS:
                     raise TimeoutError("batch ran out of time")
                 got = _batch_cards(raw, batch, orders, facts)
@@ -192,10 +217,13 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
         if e["ticket"] not in cards:
             cards[e["ticket"]] = plain_card(e, orders[e["ticket"]], facts)
     ordered = [cards[e["ticket"]] for e in entries]
-    large = 0
-    for c in ordered:  # at most six large cards, whoever picked them
-        if c["large"]:
-            large += 1
-            if large > story_svc.MAX_LARGE:
-                c["large"] = False
+    # At most six large cards. A card a person edited keeps its size: only the model's own
+    # cards are made smaller, latest first, until six are left.
+    over = sum(1 for c in ordered if c["large"]) - story_svc.MAX_LARGE
+    for c in reversed(ordered):
+        if over <= 0:
+            break
+        if c["large"] and c["ticket"] not in kept:
+            c["large"] = False
+            over -= 1
     return {"cards": ordered, "state": state}
