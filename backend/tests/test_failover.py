@@ -232,6 +232,87 @@ def test_both_failing_leads_with_the_primary_and_does_not_flatten():
     )
 
 
+def test_a_terminal_failure_after_a_retryable_one_keeps_both_in_order():
+    """A terminal failure still stops the chain, but it must not erase the earlier failure."""
+    first, second = _http_error(429), _http_error(401)
+    fallback = _Spy(answer="should not be reached")
+    chat = FailoverChat(primary=_raising(first), primary_id="cred_a",
+                        default=_raising(second), default_id="cred_d",
+                        fallback=fallback, fallback_id="cred_b",
+                        primary_provider="xai", default_provider="qwen",
+                        fallback_provider="deepseek")
+
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    err = caught.value
+    assert is_retryable(err) is False, "a terminal failure must stay terminal"
+    assert fallback.calls == 0, "a terminal failure must stop the chain"
+    assert err.failures_in_order() == [
+        ("xai", first), ("qwen", second),
+    ], "each provider must be named with its own error, in the order tried"
+
+
+# ---- the message the review shows ---------------------------------------------------------
+
+
+def test_the_message_names_each_provider_with_its_own_error_in_order():
+    from app.services import prds as prd_svc
+
+    first, second = _http_error(429), _http_error(401)
+    chat = FailoverChat(primary=_raising(first), primary_id="cred_a",
+                        fallback=_raising(second), fallback_id="cred_b",
+                        primary_provider="xai", fallback_provider="qwen")
+
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("xai", caught.value)
+
+    assert f"xai failed ({first})" in message
+    assert f"qwen failed ({second})" in message
+    assert message.index("xai") < message.index("qwen"), "providers must be in the order tried"
+
+
+def test_a_single_provider_message_names_it_with_its_own_error():
+    from app.services import prds as prd_svc
+
+    original = _http_error(429)
+    chat = FailoverChat(primary=_raising(original), primary_id="cred_a",
+                        primary_provider="xai")
+
+    with pytest.raises(Unavailable) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    assert prd_svc._describe_grader_failure("xai", caught.value) == (
+        f"xai failed ({original})"
+    )
+
+
+def test_no_failure_message_contains_an_api_key(db, project, monkeypatch):
+    from app.services import prds as prd_svc
+
+    own = _cred(db, "cred_own", model="m_own")
+    own.api_key = secrets.encrypt("sk-super-secret-own")
+    fallback = _cred(db, "cred_fb", model="m_fb")
+    fallback.api_key = secrets.encrypt("sk-super-secret-fallback")
+    db.add(DeploymentConfig(scope="", fallback_credential_id=fallback.id))
+    project.credential_id = own.id
+    db.commit()
+    _fake_build(monkeypatch, {
+        "m_own": _Spy(exc=_http_error(429)),
+        "m_fb": _Spy(exc=_http_error(401)),
+    })
+
+    chat = platform_svc.resolve_chat(db, "p1").chat
+    with pytest.raises(BothFailed) as caught:
+        chat.chat(system="s", context="c", question="q")
+
+    message = prd_svc._describe_grader_failure("openai", caught.value)
+    assert "sk-super-secret-own" not in message
+    assert "sk-super-secret-fallback" not in message
+
+
 # ---- resolution wires it up -----------------------------------------------------------------
 
 
@@ -445,19 +526,25 @@ def test_resolution_answers_a_project_failure_from_the_default(db, project, monk
     assert fakes["m_fb"].calls == 0, "the fallback was called while the default was healthy"
 
 
-def test_terminal_default_error_survives_a_retryable_project_failure(db, project, monkeypatch):
+def test_terminal_default_error_after_a_retryable_project_failure_is_still_terminal(
+        db, project, monkeypatch):
+    """A terminal failure stops the chain and stays terminal, but the first failure is kept
+    so the message can name both providers and their own errors."""
     _chain_fixture(db, project)
     original = _http_error(401)
-    fakes = {"m_own": _Spy(exc=_http_error(429)),
+    first = _http_error(429)
+    fakes = {"m_own": _Spy(exc=first),
              "m_default": _Spy(exc=original),
              "m_fb": _Spy(answer="fallback")}
     _fake_build(monkeypatch, fakes)
 
     chat = platform_svc.resolve_chat(db, "p1").chat
-    with pytest.raises(Unavailable) as caught:
+    with pytest.raises(BothFailed) as caught:
         chat.chat(system="s", context="c", question="q")
 
-    assert caught.value is original
+    assert is_retryable(caught.value) is False, "a terminal failure became retryable"
+    assert caught.value.primary is first
+    assert caught.value.others == [("cred_default", original)]
     assert (fakes["m_own"].calls, fakes["m_default"].calls, fakes["m_fb"].calls) == (1, 1, 0)
     assert chat.answered_by == "" and chat.failed_over is False
 
