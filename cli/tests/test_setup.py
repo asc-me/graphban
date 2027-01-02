@@ -2390,6 +2390,29 @@ def test_branching_measures_first_and_changes_nothing_without_a_yes(tmp_path):
     assert any(n.endswith("skills/graphban-branching/SKILL.md") for n in names), names[:20]
 
 
+def test_graphban_spec_review_names_the_four_design_review_duties():
+    """GRPH-3469: the spec reviewer is told the attackers, the project's rules, the as-built
+    check, and the after-edit read."""
+    body = " ".join(
+        setup_mod.skill_source("graphban-spec-review").read_text(encoding="utf-8").split())
+    for phrase in (
+        "no account",
+        "another organization",
+        "read-only member",
+        "stolen key or session",
+        "narrow key",
+        "linked project",
+        "leaves out",
+        "harness and custom rules",
+        "controls the project",
+        "accepted as built",
+        "each statement against the code",
+        "sections_read",
+        "finding still open",
+    ):
+        assert phrase in body, phrase
+
+
 def test_graphban_work_names_the_lease_the_graph_and_prove():
     """The work skill must warn that a silent long command drops the lease, send
     changed paths to describe_code, call a receipt a test line, and hand

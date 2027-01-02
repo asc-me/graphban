@@ -1366,6 +1366,9 @@ def create_item(
         # Reply-only. Not a column: a later read of the row must not say the line was
         # defaulted, and a refresh must not drop the flag before the caller serializes.
         db.info.setdefault("line_defaulted", set()).add(item.id)
+    if commit:
+        from app.services import negotiations
+        negotiations.recheck_project(db, item.project_id)
     return item
 
 
@@ -4919,6 +4922,10 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         from app.services import harness as harness_svc
         harness_svc.on_bug_updated(db, item)
         db.commit()
+    if any(k in fields for k in ("title", "description")):
+        # GRPH-3669: new text may name the other project of a link.
+        from app.services import negotiations
+        negotiations.recheck_project(db, item.project_id)
     return item
 
 

@@ -95,6 +95,10 @@ locks the negotiation row so two turns sent together store one. A clause is agre
 sides accepted the same text; when every clause is agreed the state is `ready_to_sign`.
 Removing the link stops the open negotiation and keeps its rows. No agent, key or page yet.
 
+### When it starts (GRPH-3669)
+
+A live link whose "agree a contract" choice is on gets a negotiation (`negotiations.begin_for_link`); a link with the choice off gets none. It is `waiting_for_work` until `services/shared_work.py:find` lists open work touching both projects: a ticket waiting on a ticket in the other project, a ticket or PRD opened through the link, a PRD joined across the link, or a ticket or PRD whose text names the other project by tag, name or one of its ids (whole words only). Closed work and archived projects do not count; each entry carries its reason, and the number of queries is fixed. Then the negotiation is `running` and the linking (`from`) side goes first. A contract already on the link becomes the first clauses, already agreed. `negotiations.recheck_project` is the one hook, called after a ticket or PRD is created or its text changes and after a dependency or PRD join is made; a project with no live link that agrees a contract pays one query.
+
 ## Signing a contract (GRPH-3673)
 
 When a negotiation is `ready_to_sign`, a signed-in owner of each project signs the hash of

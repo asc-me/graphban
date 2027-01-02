@@ -148,6 +148,8 @@ def create_prd(
                          body=content)  # GRPH-3007; never refuses the PRD
     db.commit()
     db.refresh(prd)
+    from app.services import negotiations
+    negotiations.recheck_project(db, project_id)
     return prd
 
 
@@ -372,6 +374,9 @@ def update_prd(db: Session, prd_id: str, *, row: Prd | None = None, **fields) ->
     db.refresh(prd)
     # A plain attribute, not a column: the reply to this save reads it (REST and MCP).
     prd.broken_citations = broken
+    if "title" in fields or "body" in fields or section is not None:
+        from app.services import negotiations
+        negotiations.recheck_project(db, prd.project_id)
     return prd
 
 

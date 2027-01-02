@@ -257,6 +257,7 @@ def _revive(db: Session, link: ProjectLink, *, agent_id, key_id, user_id,
     link.created_at = datetime.now(timezone.utc)
     db.commit()
     db.refresh(link)
+    negotiations.check_link(db, link)
     return link
 
 
@@ -300,6 +301,7 @@ def create(
             found.created_at = datetime.now(timezone.utc)
             db.commit()
             db.refresh(found)
+            negotiations.check_link(db, found)
             return found, True
         return found, False
     if found is not None:
@@ -332,6 +334,7 @@ def create(
                        forward=forward_actions, back=back_actions,
                        agree_contract=agree_contract), True
     db.refresh(link)
+    negotiations.check_link(db, link)
     return link, True
 
 
@@ -427,6 +430,8 @@ def decide(db: Session, link: ProjectLink, *, user_id: str, accept: bool,
         link.consent = "declined"
     db.commit()
     db.refresh(link)
+    if accept:
+        negotiations.check_link(db, link)
     return True
 
 
