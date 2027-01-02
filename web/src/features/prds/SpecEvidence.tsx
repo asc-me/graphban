@@ -3,7 +3,8 @@ import * as React from "react";
 import { Button } from "@/components/ui/button";
 import type { SpecDesignEvidence, SpecEvidenceSecurity, SpecRuleCheck, SpecTodo } from "@/lib/api";
 import { boxIds } from "@/lib/diagram-edit";
-import { useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
+import { useSpecCauseActions, type useSpecCauses, useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
+import { type CauseActions, SpecCauseTags } from "./SpecCause";
 import { api } from "@/lib/api";
 import { useQueryClient } from "@tanstack/react-query";
 
@@ -214,10 +215,10 @@ type Pending = { text: string; lines: string[]; box?: string }[];
 
 /** The whole tab. `onSave` saves the edited diagram text as a correction; `onReview` records
  *  "still correct" for a commit. Both are absent for a member who cannot edit. */
-export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "" }: {
+export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "", causeActions }: {
   ev: SpecDesignEvidence; canEdit: boolean; stackIds?: { id: string; label: string }[];
   onSave?: (lines: Pending) => Promise<string | void>; onReview?: (commit: string) => Promise<void>;
-  reviewing?: boolean; defaultCommit?: string;
+  reviewing?: boolean; defaultCommit?: string; causeActions?: CauseActions;
 }) {
   const [pending, setPending] = React.useState<Pending>([]);
   const [saved, setSaved] = React.useState("");
@@ -334,6 +335,9 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
                 <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] ${t.who === "agent" ? "border border-accent text-accent" : "border border-solid border-line-3 text-fg-2"}`} data-testid="who-tag" data-who={t.who}>
                   {t.who === "agent" ? "Agent can do this" : "Needs a person"}
                 </span>
+                {(ev.causes?.length ?? 0) > 0 && (t.key === "settle_match" || t.key === "fix_labels") && (
+                  <SpecCauseTags causes={ev.causes ?? []} need={t.key === "fix_labels" ? "label" : "spec"} actions={canEdit ? causeActions : undefined} />
+                )}
               </div>
               {button(t)}
             </li>
@@ -503,6 +507,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
   const q = useSpecDesignEvidence(projectId, slug);
   const ids = useSpecStackIds(canWrite ? projectId : undefined);
   const review = useSpecReview(projectId, slug);
+  const act = useSpecCauseActions(projectId);
   const qc = useQueryClient();
   if (q.isError) {
     return (
@@ -518,6 +523,11 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
     <SpecEvidenceView
       ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.project_head_sha ?? ""}
       reviewing={review.isPending}
+      causeActions={{
+        decide: (gap, decision) => act.decide.mutateAsync({ gap, decision }),
+        file: (gap, local) => act.file.mutateAsync({ gap, local }),
+        report: (gap, title, detail) => act.report.mutateAsync({ gap, title, detail }),
+      }}
       onReview={async (c) => { await review.mutateAsync(c); }}
       onSave={async (pending) => {
         let next = body;
@@ -567,6 +577,31 @@ export function DesignSummary({ query }: { query: ReturnType<typeof useSpecDesig
           );
         })}
       </dl>
+    </section>
+  );
+}
+
+/** The Specs page's possible causes that are still undecided, and the trails with a missing
+ *  step (GRPH-3736). A failed read says so and never shows zeros. */
+export function UndecidedCauses({ query }: { query: ReturnType<typeof useSpecCauses> }) {
+  if (query.isError) {
+    return <p role="alert" className="text-small text-muted" data-testid="causes-failed">The possible causes couldn't be loaded.</p>;
+  }
+  if (!query.data) return null;
+  const { undecided, counts } = query.data;
+  return (
+    <section className="rounded-[10px] border border-line-2 bg-surface-2 p-3" data-testid="undecided-causes">
+      <h2 className="text-[13px] font-medium">Possible causes</h2>
+      <p className="text-small text-muted" data-testid="causes-missing">
+        {counts.with_missing_step} of {counts.trails} trails have a step that was not recorded.
+      </p>
+      {undecided.length === 0 ? <p className="text-small" data-testid="causes-none">No possible cause is waiting for a person.</p> : (
+        <ul className="mt-2 space-y-1 text-small">
+          {undecided.map((u) => (
+            <li key={`${u.gap.kind}:${u.gap.key}`} data-testid="undecided-cause"><span className="font-medium">{u.tag}</span> · {u.gap.key}{u.tickets[0] ? ` · ${u.tickets[0].id}` : ""}</li>
+          ))}
+        </ul>
+      )}
     </section>
   );
 }

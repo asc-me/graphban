@@ -313,7 +313,60 @@ def spec_causes(project_id: str, db: Session = Depends(get_db),
     instructions its agent received. `counts.with_missing_step` is how many trails name a
     step the ledger could not prove. Calls no model and no network; reading writes nothing."""
     _require_access(db, who, project_id, write=False)
-    return causes_svc.summary(db, project_id)
+    got = causes_svc.summary(db, project_id)
+    return got | {"undecided": causes_svc.undecided(db, project_id, got)}
+
+
+class CauseIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_id: str
+    kind: str
+    key: str
+
+
+class CauseDecisionIn(CauseIn):
+    decision: str
+
+
+class CauseFileIn(CauseIn):
+    local: bool = False
+
+
+class CauseReportIn(CauseIn):
+    title: str
+    detail: str = ""
+
+
+# Confirming, rejecting, filing and reporting a cause are acts of a signed-in person
+# (GRPH-3736, GRPH-P176 D2): `get_current_user` refuses every access key, so an agent gets a
+# 401 however the request is made, not only a hidden button.
+@router.post("/causes/decide")
+def decide_cause(body: CauseDecisionIn, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    """Confirm a possible cause, or say "That's not the cause" (reject hides the tag until
+    the trail changes). Needs write on the project."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(causes_svc.decide_cause, db, body.project_id, body.kind, body.key,
+                 body.decision, f"user:{user.id}")
+
+
+@router.post("/causes/file")
+def file_cause(body: CauseFileIn, db: Session = Depends(get_db),
+               user: User = Depends(get_current_user)):
+    """File a confirmed prompt issue on the maintenance line with its trail, or get the report
+    to Graphban offered for the person to read first."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(causes_svc.file_prompt_issue, db, body.project_id, body.kind, body.key,
+                 f"user:{user.id}", local=body.local)
+
+
+@router.post("/causes/report")
+def report_cause(body: CauseReportIn, db: Session = Depends(get_db),
+                 user: User = Depends(get_current_user)):
+    """Send the report to Graphban with the exact text the person read."""
+    authz.require_writable(db, user.id, body.project_id)
+    return _call(causes_svc.send_report, db, body.project_id, body.kind, body.key,
+                 f"user:{user.id}", title=body.title, detail=body.detail)
 
 
 @router.get("/labels")

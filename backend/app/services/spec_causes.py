@@ -18,13 +18,15 @@ touchpoints the supervisor gates the branch against).
 # area: core
 from __future__ import annotations
 
+import hashlib
+import json
 from datetime import datetime, timezone
 from fnmatch import fnmatch
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Delegation, Item, StackFirstSeen
+from app.models import Delegation, Item, SpecCauseDecision, StackFirstSeen
 
 PART = "part"
 CONNECTION = "connection"
@@ -374,9 +376,11 @@ def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
     for k, key in sorted(needs):
         t = trail(db, project_id, k, key)
         terms = needed_terms(db, project_id, needs[(k, key)], specs=specs)
+        t["need"] = needs[(k, key)]
         t["possible_cause"] = cause_of(db, t, terms, rule_asks=rules_ask(rul, terms))
         trails.append(t)
     limit_prompt_issues(trails, needs)
+    annotate_decisions(db, project_id, trails)
     by: dict[str, int] = {}
     for t in trails:
         c = t["possible_cause"]["cause"]
@@ -389,5 +393,226 @@ def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
             "ambiguous": sum(t["status"] == AMBIGUOUS for t in trails),
             "no_ticket": sum(t["status"] == NO_TICKET for t in trails),
             "causes": by,
+            "undecided": sum(is_undecided(t) for t in trails),
+            "rejected": sum(bool(t["decision"]) and t["decision"]["decision"] == REJECTED
+                            for t in trails),
         },
     }
+
+
+# ── showing it, and a person's answer (GRPH-3736) ───────────────────────────
+
+CONFIRMED = "confirmed"
+REJECTED = "rejected"
+TAGS = {PRD_GAP_LEFT_OUT: "Possible PRD gap", PRD_GAP_LOST_IN_SPLIT: "Possible PRD gap",
+        PROMPT_ISSUE: "Possible prompt issue"}
+
+
+def trail_hash(t: dict) -> str:
+    """A hash of what the trail shows: the range, the tickets, the PRD section text and
+    version, the instructions' hash, the missing steps and the cause. A rejection lasts only
+    while this stays the same."""
+    prd = t.get("prd_section") or {}
+    ins = t.get("instructions") or {}
+    basis = {
+        "gap": t["gap"], "status": t["status"], "range": t.get("range"),
+        "tickets": [x["id"] for x in t.get("tickets") or []],
+        "prd": [prd.get("version"), hashlib.sha256((prd.get("text") or "").encode()).hexdigest()],
+        "instructions": ins.get("hash"), "missing": t.get("missing") or [],
+        "cause": (t.get("possible_cause") or {}).get("cause"),
+    }
+    return hashlib.sha256(json.dumps(basis, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def annotate_decisions(db: Session, project_id: str, trails: list[dict]) -> None:
+    """Give each trail its `trail_hash`, its `tag` (only a PRD gap or a prompt issue has one),
+    and the person's `decision`. A rejection for the same trail sets `possible_cause.hidden`;
+    for a changed trail the tag returns and `decision.current` is False. Edits in place."""
+    rows = {(r.kind, r.key): r for r in db.scalars(select(SpecCauseDecision).where(
+        SpecCauseDecision.project_id == project_id))}
+    for t in trails:
+        pc = t["possible_cause"]
+        t["trail_hash"] = trail_hash(t)
+        pc["tag"] = TAGS.get(pc["cause"])
+        pc["hidden"] = False
+        row = rows.get((t["gap"]["kind"], t["gap"]["key"]))
+        t["decision"] = None
+        if row is None:
+            continue
+        cur = row.trail_hash == t["trail_hash"]
+        t["decision"] = {"decision": row.decision, "by": row.decided_by, "current": cur,
+                         "at": _aware(row.decided_at).isoformat() if row.decided_at else None,
+                         "filed_item_id": row.filed_item_id,
+                         "reported_request_id": row.reported_request_id}
+        if row.decision == REJECTED and cur:
+            pc["hidden"] = True
+
+
+def is_undecided(t: dict) -> bool:
+    pc = t["possible_cause"]
+    if not pc.get("tag") or pc.get("hidden"):
+        return False
+    d = t.get("decision")
+    return not (d and d["decision"] == CONFIRMED and d["current"])
+
+
+def undecided(db: Session, project_id: str, summ: dict | None = None) -> list[dict]:
+    """The possible causes a person has not decided, for the Specs page."""
+    summ = summary(db, project_id) if summ is None else summ
+    return [{"gap": t["gap"], "need": t["need"], "cause": t["possible_cause"]["cause"],
+             "tag": t["possible_cause"]["tag"], "label": t["possible_cause"]["label"],
+             "tickets": t["tickets"]} for t in summ["trails"] if is_undecided(t)]
+
+
+def visible_causes(db: Session, project_id: str) -> list[dict]:
+    """Each tagged, not-hidden cause with its trail: what `get_document` gives an agent sent
+    to fix a gap. Reading only; an agent may not act on it until `decision` is confirmed (D2)."""
+    return [{"gap": t["gap"], "need": t["need"], "cause": t["possible_cause"]["cause"],
+             "tag": t["possible_cause"]["tag"], "possible": True,
+             "trail_hash": t["trail_hash"], "decision": t["decision"],
+             "report_offer": report_offer(project_id, t)
+             if t["possible_cause"]["cause"] == PROMPT_ISSUE else None,
+             "confirmed": bool(t["decision"] and t["decision"]["decision"] == CONFIRMED
+                               and t["decision"]["current"]),
+             "trail": {k: t[k] for k in ("status", "range", "tickets", "prd_section",
+                                         "instructions", "missing")}}
+            for t in summary(db, project_id)["trails"]
+            if t["possible_cause"].get("tag") and not t["possible_cause"].get("hidden")]
+
+
+def _find(db: Session, project_id: str, kind: str, key: str) -> dict:
+    from app import errors
+
+    for t in summary(db, project_id)["trails"]:
+        if t["gap"] == {"kind": kind, "key": key}:
+            return t
+    raise errors.NotFound("no such gap in the live specs")
+
+
+def decide_cause(db: Session, project_id: str, kind: str, key: str, decision: str,
+                 person: str) -> dict:
+    """Record a person's answer for a tagged cause. `person` is `user:<id>`: an access key
+    has none, and is refused. Only a tagged cause can be decided; the answer is kept with the
+    hash of the trail as shown. Commits."""
+    from app import errors
+
+    if decision not in (CONFIRMED, REJECTED):
+        raise errors.Validation("decision must be confirmed or rejected")
+    if not (person or "").startswith("user:"):
+        raise errors.Validation("only a signed-in person can confirm or reject a cause")
+    t = _find(db, project_id, kind, key)
+    pc = t["possible_cause"]
+    if not pc.get("tag"):
+        raise errors.Validation("this gap has no possible PRD gap or prompt issue to decide")
+    row = db.scalars(select(SpecCauseDecision).where(
+        SpecCauseDecision.project_id == project_id, SpecCauseDecision.kind == kind,
+        SpecCauseDecision.key == key)).first()
+    if row is None:
+        row = SpecCauseDecision(project_id=project_id, kind=kind, key=key)
+        db.add(row)
+    elif row.trail_hash != t["trail_hash"] or row.decision != decision:
+        row.filed_item_id = None
+        row.reported_request_id = None
+    row.cause, row.decision = pc["cause"], decision
+    row.trail_hash, row.decided_by = t["trail_hash"], person
+    row.decided_at = datetime.now(timezone.utc)
+    db.commit()
+    return _find(db, project_id, kind, key)
+
+
+def _confirmed(db: Session, project_id: str, kind: str, key: str, cause: str) -> tuple[dict, SpecCauseDecision]:
+    from app import errors
+
+    t = _find(db, project_id, kind, key)
+    d = t["decision"]
+    if t["possible_cause"]["cause"] != cause:
+        raise errors.Validation("this gap's possible cause is not a prompt issue")
+    if not d or d["decision"] != CONFIRMED or not d["current"]:
+        raise errors.Validation("no person has confirmed this cause for its current trail")
+    row = db.scalars(select(SpecCauseDecision).where(
+        SpecCauseDecision.project_id == project_id, SpecCauseDecision.kind == kind,
+        SpecCauseDecision.key == key)).one()
+    return t, row
+
+
+def _trail_text(t: dict) -> str:
+    lines = [f"Gap: {t['gap']['kind']} {t['gap']['key']}",
+             f"Possible cause (confirmed by a person): {t['possible_cause']['label']}"]
+    lines += [f"Ticket: {x['id']} {x['title']}" for x in t["tickets"]]
+    prd = t.get("prd_section") or {}
+    if prd.get("recorded"):
+        lines.append(f"PRD section: {prd['prd_id']} / {prd['section']} v{prd['version']}")
+    ins = t.get("instructions") or {}
+    if ins.get("recorded"):
+        lines.append(f"Instructions: delegation {ins['delegation_id']} ({ins['hash'][:12]})")
+        if ins.get("skills"):
+            lines.append("Skills: " + ", ".join(sorted(ins["skills"])))
+    return "\n".join(lines)
+
+
+def report_offer(project_id: str, t: dict) -> dict | None:
+    """The report to Graphban offered instead of a local fix: when the instructions named
+    a Graphban skill and this project is not Graphban's own. The text is shown to the person
+    and sent only when they send it."""
+    from app.config import settings
+
+    skills = sorted(((t.get("instructions") or {}).get("skills") or {}))
+    if not skills or project_id == settings.upstream_feedback_project:
+        return None
+    return {"component": "grph", "type": "feedback",
+            "title": f"Prompt issue: {', '.join(skills)} did not carry the spec update",
+            "detail": _trail_text(t)}
+
+
+def file_prompt_issue(db: Session, project_id: str, kind: str, key: str, person: str, *,
+                      local: bool = False) -> dict:
+    """File a confirmed prompt issue as a fix on the maintenance line, with the trail. When a
+    report to Graphban is offered, it is returned unfiled for the person to read, unless
+    `local` says file it here. Refused for a cause no person has confirmed. Commits."""
+    from app import errors
+    from app.services import items as items_svc
+
+    if not (person or "").startswith("user:"):
+        raise errors.Validation("only a signed-in person can file a cause")
+    t, row = _confirmed(db, project_id, kind, key, PROMPT_ISSUE)
+    if row.filed_item_id:
+        return {"filed": True, "item_id": row.filed_item_id}
+    offer = report_offer(project_id, t)
+    if offer and not local:
+        return {"filed": False, "report_offer": offer}
+    line_id, _ = items_svc.default_maintenance_line(
+        db, kind="fix", explicit_kind=True, agent_create=False, prd_id=None, line_id=None,
+        project_id=project_id)
+    if not line_id:
+        raise errors.Validation("the project has no maintenance line to file a fix on")
+    it = items_svc.create_item(
+        db, title=f"Prompt issue: {t['gap']['key']} was not carried to the agents",
+        description=_trail_text(t), tags=["prompt-issue"], project_id=project_id, kind="fix",
+        line_id=line_id, submitted_by=person, commit=False)
+    row.filed_item_id = it.id
+    db.commit()
+    return {"filed": True, "item_id": it.id}
+
+
+def send_report(db: Session, project_id: str, kind: str, key: str, person: str, *,
+                title: str, detail: str) -> dict:
+    """Send the report the person read, with the text they give, through the same path as
+    `report_graphban_issue`. Refused for a cause no person has confirmed, or when no report
+    is offered. Commits."""
+    from app import errors
+    from app.services import upstream as up_svc
+
+    if not (person or "").startswith("user:"):
+        raise errors.Validation("only a signed-in person can send a report")
+    t, row = _confirmed(db, project_id, kind, key, PROMPT_ISSUE)
+    offer = report_offer(project_id, t)
+    if offer is None:
+        raise errors.Validation("no report to Graphban is offered for this cause")
+    if not (title or "").strip():
+        raise errors.Validation("the report needs the title the person read")
+    result = up_svc.submit_upstream(component=offer["component"], type_=offer["type"],
+                                    title=title, detail=detail, source="in-app")
+    rid = (result.get("request") or {}).get("id")
+    row.reported_request_id = str(rid or "sent")
+    db.commit()
+    return {"sent": True, "request_id": rid}

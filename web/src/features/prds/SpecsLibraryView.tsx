@@ -18,7 +18,7 @@ import type {
 } from "@/lib/api";
 import { cn } from "@/lib/cn";
 import { api } from "@/lib/api";
-import { keys, useSpecDesignSummary, useSpecLibrary, useSyncStorage } from "@/lib/queries";
+import { keys, useSpecCauses, useSpecDesignSummary, useSpecLibrary, useSyncStorage } from "@/lib/queries";
 import { useQueryClient } from "@tanstack/react-query";
 
 import { HOW_IT_WORKS, THINKING, newDiagramBody, slugOf } from "./diagramTypes";
@@ -28,7 +28,7 @@ import { PRD_STATUS_ORDER, prdStatusMeta } from "./meta";
 import { HashChip, PREAMBLE_PURPOSE, PROMPT_WORD, useCanWriteProject } from "./SpecReaderView";
 import { PublicationPanel } from "./PublicationPanel";
 import { SpecSearch } from "./SpecSearch";
-import { DesignSummary } from "./SpecEvidence";
+import { DesignSummary, UndecidedCauses } from "./SpecEvidence";
 import { rowSyncMeta, SyncStoragePanel } from "./SyncStoragePanel";
 
 /**
@@ -469,6 +469,7 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
   const [type, setType] = React.useState("all");
   const { activeId } = useProjectCtx();
   const summary = useSpecDesignSummary(activeId);
+  const causes = useSpecCauses(activeId);
   const todo = new Map((summary.data?.specs ?? []).map((x) => [x.slug, x]));
   const allSpecs = data.specs ?? [];
   const allIdeas = data.ideas ?? [];
@@ -499,6 +500,7 @@ function DiagramsPanel({ data, q, canWrite }: { data: SpecLibrary; q: string; ca
     <div className="space-y-5 p-4" data-testid="diagrams-tab">
       {canWrite && <NewDiagram />}
       {(data.specs ?? []).some((d) => d.live) && <DesignSummary query={summary} />}
+      {(data.specs ?? []).some((d) => d.live) && <UndecidedCauses query={causes} />}
       <div className="space-y-1.5" role="group" aria-label="Filter diagrams by type">
         <div className="flex flex-wrap items-center gap-1.5">
           {chip("all")}
