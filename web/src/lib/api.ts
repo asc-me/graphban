@@ -3151,4 +3151,5 @@ export interface SpecFinalCheck {
 
 export interface PrdFinalCheck {
   checks: SpecFinalCheck[];
+  missing?: string[];
 }

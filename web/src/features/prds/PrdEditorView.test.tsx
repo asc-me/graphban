@@ -237,6 +237,13 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(screen.getByTestId("prd-final-differs")).toHaveTextContent("only an admin can delete");
     expect(screen.getByTestId("prd-final-not-verified")).toHaveTextContent("keys rotate");
   });
+
+  it("names a reviewed spec that has no final check yet (GRPH-3475)", async () => {
+    mocks.prdFinalCheck.mockResolvedValue({ checks: [], missing: ["auth-flow"] });
+    await show("approved");
+    expect(await screen.findByTestId("prd-final-check-missing")).toHaveTextContent(
+      "No final check for auth-flow");
+  });
 });
 
 describe("what cites this PRD (GRPH-3008)", () => {

@@ -19,7 +19,7 @@ SPEC = ("## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\n- " + RULE + "\n")
 COMMIT = ACCEPT_COMMIT
 CODE = "backend/app/auth/roles.py"
 TEST = "backend/tests/test_roles.py"
-LOCK = "backend/uv.lock"
+LOCK = "web/pnpm-lock.yaml"
 
 
 def _plan(prior=PRIOR, now=NOW, passes=True, rules=("can delete",)):
@@ -125,6 +125,20 @@ def test_an_earlier_match_is_reused_only_when_hashes_and_the_test_still_hold(db,
     assert again["checks"][0]["plan"][0]["action"] == "check again"
 
 
+def test_a_failing_rerun_is_not_reused_even_when_hashes_hold(db, pid):
+    prd = _changing_prd(db, pid)
+    for path, digest in ((CODE, "c1"), (TEST, "t1"), (LOCK, "d1")):
+        _node(db, pid, path, digest)
+    sc.store_change_verdicts(db, project_id=pid, slug="auth-flow", commit=COMMIT,
+                             verdicts=[_match()], spec_version="2.0")
+    with pytest.raises(Exception, match="every rule needs a verdict"):
+        sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[],
+                           tests_passed={TEST: False})
+    again = sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[_match()],
+                               tests_passed={TEST: False})
+    assert again["checks"][0]["plan"][0]["action"] == "check again"
+
+
 def test_closing_without_a_stored_final_check_is_refused(db, pid):
     prd = _changing_prd(db, pid)
     with pytest.raises(prd_svc.CloseRefused, match="no final check"):
@@ -170,6 +184,14 @@ def test_the_prd_and_the_spec_show_the_stored_counts(client, auth, db, pid):
     shown = client.get(f"/api/prds/{prd.id}/final-check", headers=auth).json()
     assert shown["checks"][0]["counts"]["not_verified"] == 1
     assert shown["checks"][0]["named"]["not_verified"] == [RULE]
+    assert shown["missing"] == []
     review = client.get("/api/specs/auth-flow/security-review", headers=auth,
                         params={"project_id": pid}).json()
     assert review["final_check"]["named"]["not_verified"] == [RULE]
+
+
+def test_the_prd_names_a_missing_final_check(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    shown = client.get(f"/api/prds/{prd.id}/final-check", headers=auth).json()
+    assert shown["checks"] == []
+    assert shown["missing"] == ["auth-flow"]

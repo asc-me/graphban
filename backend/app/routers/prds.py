@@ -416,8 +416,12 @@ def prd_final_check(prd_id: str, db: Session = Depends(get_db),
     prd = _require_readable_prd(db, user, prd_id)
     from app.services import spec_checks as checks_svc
 
-    return {"checks": checks_svc.final_checks_for_prd(
-        db, prd_id=prd.id, project_id=prd.project_id)}
+    checks = checks_svc.final_checks_for_prd(
+        db, prd_id=prd.id, project_id=prd.project_id)
+    needed = checks_svc.reviewed_specs_changed_by(db, prd)
+    have = {c["slug"] for c in checks}
+    return {"checks": checks,
+            "missing": [s["slug"] for s in needed if s["slug"] not in have]}
 
 
 @router.post("/{prd_id}/final-check")

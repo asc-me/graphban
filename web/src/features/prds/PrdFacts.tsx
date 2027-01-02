@@ -468,10 +468,16 @@ function SpecsBlock({ prd, body }: { prd: Prd; body: string }) {
 export function PrdFinalCheckPanel({ prdId }: { prdId: string }) {
   const { data } = usePrdFinalCheck(prdId);
   const checks = data?.checks ?? [];
-  if (!checks.length) return null;
+  const missing = data?.missing ?? [];
+  if (!checks.length && !missing.length) return null;
   return (
     <section data-testid="prd-final-check" className="rounded-[10px] border border-line-2 bg-surface-2 p-3">
       <h2 className="text-[13px] font-medium">Final check</h2>
+      {missing.map((slug) => (
+        <p key={slug} className="mt-2 text-small" data-testid="prd-final-check-missing">
+          No final check for {slug}
+        </p>
+      ))}
       {checks.map((c) => (
         <div key={c.id} className="mt-2 text-small" data-testid="prd-final-check-spec">
           <p>
