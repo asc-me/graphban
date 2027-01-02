@@ -149,6 +149,8 @@ def test_e2e_two_tasks_outcomes_match_the_fake_adapter(repo, tmp_path):
     assert got == {"good": "check_green", "idle": "no_branch"}
     assert server.posted["run_id"] == "bnr_1"
     assert seen["good"]["code"] == "C-good"
+    assert {o["task_id"]: o["size_band"] for o in server.posted["outcomes"]} == {
+        "good": "S", "idle": "S"}
 
 
 def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):
@@ -1367,3 +1369,71 @@ def test_bench_run_passes_read_handover_into_run_plan(tmp_path, monkeypatch):
     got = reader(SimpleNamespace(id="t"), SimpleNamespace(api_key="scratch-key",
                                                           project_id="scratch"), "I-1")
     assert got == trust.from_item(item)
+
+
+def test_opencode_stream_fixture_gives_tokens():
+    from pathlib import Path
+    text = (Path(__file__).parent / "fixtures" / "opencode_stream.jsonl").read_text()
+    child = SimpleNamespace(stdout_text=lambda: text)
+    assert R.child_tokens(child, "opencode") == (249 + 11264 + 300 + 11500 + 100) + (40 + 10 + 60)
+    assert R.child_tokens(child, "nonesuch") is None
+    assert R.child_tokens(SimpleNamespace(), "opencode") is None
+
+
+OPENCODE_STREAM = Path(__file__).parent / "fixtures" / "opencode_stream.jsonl"
+OPENCODE_STREAM_TOKENS = (249 + 11264 + 300 + 11500 + 100) + (40 + 10 + 60)
+
+
+def _opencode_run(repo, tmp_path, stream: str):
+    """One task through `run_plan` on the OpenCode adapter, with a real exited `Child`.
+
+    The child's stdout is `stream`, written where a spawned child's log is: the run reads it
+    back through `Child.stdout_text` after the tree is reaped, as a real bench run does."""
+    from gbfleet.spawn import Child
+
+    logs = tmp_path / "ws" / "logs" / "t1"
+    logs.mkdir(parents=True)
+    (logs / "stdout.log").write_text(stream, encoding="utf-8")
+    plan = R.build_plan([task(repo)], adapter="opencode:some/model", model="some/model",
+                        suite_id="s", suite_version="1")
+    server = FakeServer(["t1"])
+
+    def cut(t):
+        wt = tmp_path / f"wt-{t.id}"
+        git(repo, "worktree", "add", "-q", "-b", f"b-{t.id}", str(wt), t.base_sha)
+        return SimpleNamespace(path=wt, branch=f"b-{t.id}", repo=repo, base=t.base_sha)
+
+    def start(tree, code, t, scratch):
+        solve(tree, t)
+        return Child(adapter="opencode", worktree=tree.path, branch=tree.branch, base=tree.base,
+                     seat_path=tmp_path / "ws" / "seat.json",
+                     process=SimpleNamespace(pid=1, poll=lambda: 0), started_at=0.0, log_dir=logs)
+
+    def reap(tree):
+        subprocess.run(["git", "-C", str(tree.path), "add", "-A"], check=True)
+        subprocess.run(["git", "-C", str(tree.path), "-c", "user.name=t", "-c", "user.email=t@t",
+                        "commit", "-q", "--allow-empty-message", "-m", "salvage"], check=False)
+        git(repo, "worktree", "remove", "--force", str(tree.path))
+
+    posted = R.run_plan(plan, repo=repo, client=server, open_scratch=lambda run: None, start=start,
+                        cut=cut, limits=SimpleNamespace(child_wall_clock=60.0), reap=reap)
+    return server, posted
+
+
+def test_a_bench_run_on_opencode_posts_the_tokens_its_recorded_stream_reports(repo, tmp_path):
+    """GRPH-3701: the posted bench result carries the tokens, not only `child_tokens`."""
+    server, posted = _opencode_run(repo, tmp_path, OPENCODE_STREAM.read_text(encoding="utf-8"))
+    assert server.posted["adapter"] == "opencode"
+    assert [(o["task_id"], o["outcome"], o["tokens"]) for o in server.posted["outcomes"]] == [
+        ("t1", "check_green", OPENCODE_STREAM_TOKENS)]
+    assert [r.tokens for r in posted["results"]] == [OPENCODE_STREAM_TOKENS]
+    # What `bench run` prints and scores is built from the same results.
+    assert [o.tokens for o in R.to_outcomes(R.build_plan(
+        [task(repo)], adapter="opencode:some/model", model="some/model", suite_id="s",
+        suite_version="1"), posted["results"])] == [OPENCODE_STREAM_TOKENS]
+
+
+def test_an_opencode_stream_with_no_usage_posts_no_tokens_rather_than_zero(repo, tmp_path):
+    stream = '{"type":"step_start","part":{"type":"step-start"}}\n'
+    server, _ = _opencode_run(repo, tmp_path, stream)
+    assert [(o["outcome"], o["tokens"]) for o in server.posted["outcomes"]] == [("check_green", None)]
