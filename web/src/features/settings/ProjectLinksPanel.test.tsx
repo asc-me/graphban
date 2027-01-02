@@ -190,6 +190,41 @@ it("\"Link a project\" at the top of the panel opens the link setup page", async
   expect(await screen.findByText("link setup page")).toBeInTheDocument();
 });
 
+it("asks in a dialog before removing: Keep link sends nothing, Remove link deletes", async () => {
+  renderSettings();
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  const user = userEvent.setup();
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  const dialog = await screen.findByTestId("remove-project-link-dialog");
+  expect(within(dialog).getByText("Remove the link CORE → OTHR?")).toBeInTheDocument();
+  expect(within(dialog).getByText(/New filing through it stops right away/)).toBeInTheDocument();
+  await user.click(within(dialog).getByRole("button", { name: "Keep link" }));
+  expect(removeProjectLink).not.toHaveBeenCalled();
+  expect(screen.queryByTestId("remove-project-link-dialog")).toBeNull();
+
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  await user.click(within(await screen.findByTestId("remove-project-link-dialog")).getByRole("button", { name: "Remove link" }));
+  expect(removeProjectLink).toHaveBeenCalledWith("core", "pjl_out");
+});
+
+it("shows a failed removal's error in the dialog", async () => {
+  removeProjectLink.mockRejectedValue(new Error(JSON.stringify({ detail: "cannot remove this link" })));
+  renderSettings();
+  const out = await screen.findByRole("listitem", { name: "outgoing Other (OTHR)" });
+  const user = userEvent.setup();
+  await user.click(within(out).getByRole("button", { name: "Remove" }));
+  const dialog = await screen.findByTestId("remove-project-link-dialog");
+  await user.click(within(dialog).getByRole("button", { name: "Remove link" }));
+  expect(await within(dialog).findByText("cannot remove this link")).toBeInTheDocument();
+});
+
+it("does not read a failed links load as no links", async () => {
+  projectLinks.mockRejectedValue(new Error(JSON.stringify({ detail: "links unavailable" })));
+  renderSettings();
+  expect(await screen.findByText("links unavailable")).toBeInTheDocument();
+  expect(screen.queryByText("Not linked to any project")).toBeNull();
+});
+
 it("does not read a links reply with no results list as no links", async () => {
   projectLinks.mockResolvedValue({} as { results: ProjectLinkView[] });
   renderSettings();

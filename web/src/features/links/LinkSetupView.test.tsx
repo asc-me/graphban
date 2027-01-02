@@ -30,13 +30,14 @@ const memberships = [
 ];
 
 const createProjectLink = vi.fn(async (..._a: unknown[]) => ({}));
+const myMemberships = vi.fn(async () => memberships);
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
     projects: vi.fn(async () => projects),
     projectsIncludingArchived: vi.fn(async () => projects),
-    myMemberships: vi.fn(async () => memberships),
+    myMemberships: () => myMemberships(),
     createProjectLink: (...a: unknown[]) => createProjectLink(...a),
     config: vi.fn(async () => ({ hosted_mode: false })),
   },
@@ -59,7 +60,12 @@ function renderPage() {
   );
 }
 
-beforeEach(() => createProjectLink.mockClear());
+beforeEach(() => {
+  createProjectLink.mockReset();
+  createProjectLink.mockResolvedValue({});
+  myMemberships.mockReset();
+  myMemberships.mockResolvedValue(memberships);
+});
 afterEach(() => cleanup());
 
 describe("Link setup page (GRPH-3677)", () => {
@@ -116,5 +122,25 @@ describe("Link setup page (GRPH-3677)", () => {
       agree_contract: true,
     });
     expect(within(document.body).queryByRole("alert")).toBeNull();
+  });
+
+  it("a create refusal shows its server detail", async () => {
+    const user = userEvent.setup();
+    createProjectLink.mockRejectedValue(new Error(JSON.stringify({
+      detail: "missing membership: write on project secret",
+      rule_id: "project_links.write",
+    })));
+    renderPage();
+    await user.click(await screen.findByRole("radio", { name: "Mine" }));
+    await user.click(screen.getByRole("button", { name: "Link projects" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("missing membership: write on project secret");
+    expect(screen.queryByText("linked projects page")).toBeNull();
+  });
+
+  it("a memberships failure shows its error and not that there is nothing to link", async () => {
+    myMemberships.mockRejectedValue(new Error(JSON.stringify({ detail: "memberships unavailable" })));
+    renderPage();
+    expect(await screen.findByRole("alert")).toHaveTextContent("memberships unavailable");
+    expect(screen.queryByText("There is no other project to link.")).toBeNull();
   });
 });
