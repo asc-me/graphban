@@ -251,12 +251,15 @@ def build_parser() -> argparse.ArgumentParser:
         "argv", nargs=argparse.REMAINDER, help="-- followed by the command to run per child"
     )
 
-    sub.add_parser(
+    review_test = sub.add_parser(
         "review-test",
         help="run one local test for the spec reviewer under its limits (no network, no "
              "secrets, temporary folder only, 5 minutes); arguments after `--` are the command",
         add_help=False,
     )
+    # parse_args runs before review_test.main; without REMAINDER the documented
+    # `gbfleet review-test -- COMMAND` is refused as unrecognized arguments.
+    review_test.add_argument("argv", nargs=argparse.REMAINDER)
 
     doc = sub.add_parser(
         "doctor",

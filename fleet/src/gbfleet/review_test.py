@@ -6,10 +6,13 @@ other secret, a write area that is its own temporary folder, and 5 minutes. A li
 cannot apply means the test does not run; a limit the test hit means it was stopped. Either way
 the result is `not verified` and names the limit, never a pass.
 
-Sabotage: drop `--unshare-net` from `_linux_argv` and `test_a_network_connection_is_stopped`
+Sabotage: add `--share-net` after `--unshare-all` and `test_a_network_connection_is_stopped`
 fails; drop the `env` scrub in `run_limited` and `test_a_secret_in_the_environment_is_not_seen`
-fails; bind the whole of `/` read-write and `test_a_write_outside_the_temporary_folder_is_stopped`
+fails; empty `SECRET_DIRS` and `test_a_key_file_in_a_home_directory_is_not_readable` fails;
+bind the whole of `/` read-write and `test_a_write_outside_the_temporary_folder_is_stopped`
 fails; drop the `os.killpg` and `test_a_test_past_its_limit_is_stopped_with_what_it_started`
+fails; leave `DATABASE_URL` unset and `test_the_run_gets_only_a_temporary_database` fails;
+drop the review-test `REMAINDER` argument and `test_the_cli_runs_the_command_after_dashdash`
 fails.
 """
 from __future__ import annotations
@@ -17,6 +20,7 @@ from __future__ import annotations
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -124,10 +128,23 @@ def _probe(command: list[str], platform: str | None) -> str:
     return "" if got.returncode == 0 else "the sandbox refused to start on this host"
 
 
+def _database_url(tmp: Path) -> str:
+    """A SQLite URL for a file inside the run's temporary folder."""
+    return "sqlite:///" + str(tmp / "review.db")
+
+
+def _prepare_database(tmp: Path) -> str:
+    """Create the temporary database the test is allowed to use, and return its URL."""
+    path = tmp / "review.db"
+    sqlite3.connect(path).close()
+    return _database_url(tmp)
+
+
 def _scrubbed_env(tmp: Path) -> dict[str, str]:
     env = {k: os.environ[k] for k in SAFE_ENV if k in os.environ}
     env["TMPDIR"] = str(tmp)
     env["HOME"] = str(tmp)
+    env["DATABASE_URL"] = _prepare_database(tmp)
     return env
 
 

@@ -2,12 +2,15 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import sys
+import time
 from pathlib import Path
 
 import pytest
 
+from gbfleet import cli
 from gbfleet import review_test as rt
 from gbfleet import watcher
 
@@ -16,10 +19,40 @@ needs_sandbox = pytest.mark.skipif(
     not LINUX or bool(rt._probe(rt.limited_argv(["true"], Path("/"), Path("/tmp"))[0], None)),
     reason="no working bwrap on this host")
 PY = sys.executable
+#: pytest's tmp and the sandbox `--tmpfs /tmp` both live under /tmp, so a limit test that
+#: must survive emptying SECRET_DIRS or binding `/` read-write cannot put its probe there.
+OUTSIDE_TMP = Path("/var/tmp")
 
 
 def _run(code, tmp_path, **kw):
     return rt.run_limited([PY, "-c", code], tmp_path, **kw)
+
+
+def _outside_tmp(name: str) -> Path:
+    """A writable directory that `--tmpfs /tmp` does not hide and the project rebind does not cover."""
+    root = OUTSIDE_TMP if OUTSIDE_TMP.is_dir() and os.access(OUTSIDE_TMP, os.W_OK) else Path.home()
+    path = root / f"gbfleet-review-test-{name}-{os.getpid()}"
+    if str(path.resolve()).startswith("/tmp/") or str(path.resolve()) == "/tmp":
+        raise RuntimeError(f"{path} is under /tmp, so the sandbox would hide it for the wrong reason")
+    return path
+
+
+def _pids_named(marker: str) -> list[int]:
+    found = []
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return found
+    needle = marker.encode()
+    for entry in proc.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            cmd = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if needle in cmd:
+            found.append(int(entry.name))
+    return found
 
 
 @pytest.mark.parametrize("platform,tool", [("linux", "bwrap"), ("darwin", "sandbox-exec")])
@@ -53,10 +86,27 @@ def test_a_passing_test_is_verified(tmp_path):
 
 @needs_sandbox
 def test_a_network_connection_is_stopped(tmp_path):
-    code = ("import socket\ns=socket.socket()\ns.settimeout(3)\n"
-            "s.connect(('93.184.216.34',80))")
-    res = _run(code, tmp_path)
-    assert not res.verified and res.limit == "network"
+    # A host with no route would fail an off-box connect even with the sandbox off, so the
+    # probe is a listener this process owns: sharing the net namespace must make it succeed.
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+    try:
+        code = (f"import socket\ns=socket.socket()\ns.settimeout(3)\n"
+                f"s.connect(('127.0.0.1',{port}))")
+        res = _run(code, tmp_path)
+        assert not res.verified and res.limit == "network"
+    finally:
+        srv.close()
+
+
+@needs_sandbox
+def test_the_cli_runs_the_command_after_dashdash(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    rc = cli.main(["review-test", "--", PY, "-c", "print('cli-ok')"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "cli-ok" in out and "verified:" in out
 
 
 @needs_sandbox
@@ -68,22 +118,36 @@ def test_a_secret_in_the_environment_is_not_seen(tmp_path, monkeypatch):
 
 @needs_sandbox
 def test_a_key_file_in_a_home_directory_is_not_readable(tmp_path, monkeypatch):
-    home = tmp_path / "home"
+    home = _outside_tmp("home")
     (home / ".ssh").mkdir(parents=True)
-    (home / ".ssh" / "id_key").write_text("PRIVATE")
+    key = home / ".ssh" / "id_key"
+    key.write_text("PRIVATE")
     project = tmp_path / "project"
     project.mkdir()
     monkeypatch.setenv("HOME", str(home))
-    code = (f"import os,sys\nsys.exit(3 if os.path.exists({str(home / '.ssh' / 'id_key')!r}) "
-            "else 0)")
-    assert _run(code, project).verified
+    try:
+        code = (f"import sys\n"
+                f"try:\n"
+                f"    data=open({str(key)!r}).read()\n"
+                f"except OSError:\n"
+                f"    sys.exit(0)\n"
+                f"sys.exit(3 if data else 0)")
+        assert _run(code, project).verified
+        assert key.read_text() == "PRIVATE"
+    finally:
+        shutil.rmtree(home, ignore_errors=True)
 
 
 @needs_sandbox
 def test_a_write_outside_the_temporary_folder_is_stopped(tmp_path):
-    res = _run(f"open({str(tmp_path / 'x')!r},'w')", tmp_path)
-    assert not res.verified and res.limit == "write area"
-    assert not (tmp_path / "x").exists()
+    target = _outside_tmp("write")
+    try:
+        res = _run(f"open({str(target)!r},'w').write('x')", tmp_path)
+        assert not res.verified and res.limit == "write area"
+        assert not target.exists()
+    finally:
+        if target.exists():
+            target.unlink()
 
 
 @needs_sandbox
@@ -93,14 +157,55 @@ def test_a_write_inside_the_temporary_folder_is_allowed(tmp_path):
 
 
 @needs_sandbox
+def test_the_run_gets_only_a_temporary_database(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret-host/prod")
+    code = (
+        "import os,sqlite3,sys\n"
+        "url=os.environ.get('DATABASE_URL','')\n"
+        "print(url)\n"
+        "tmpdir=os.environ['TMPDIR']\n"
+        "path=url[len('sqlite:///'):] if url.startswith('sqlite:///') else ''\n"
+        "ok=(url.startswith('sqlite:///') and path.startswith(tmpdir) "
+        "and 'secret-host' not in url and os.path.isfile(path))\n"
+        "if ok:\n"
+        "    sqlite3.connect(path).execute('create table t(x)')\n"
+        "sys.exit(0 if ok else 3)"
+    )
+    res = _run(code, tmp_path)
+    assert res.verified, res.output
+    assert "postgresql://secret-host/prod" not in res.output
+    assert "sqlite:///" in res.output
+
+
+def test_scrubbed_env_creates_a_temporary_database_and_drops_the_host_url(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgresql://secret-host/prod")
+    env = rt._scrubbed_env(tmp_path)
+    assert env["DATABASE_URL"] == rt._database_url(tmp_path)
+    assert (tmp_path / "review.db").is_file()
+    assert "postgresql://secret-host/prod" not in env.values()
+    assert "GRAPHBAN_API_KEY" not in env
+
+
+@needs_sandbox
 def test_a_test_past_its_limit_is_stopped_with_what_it_started(tmp_path):
-    marker = tmp_path.parent / (tmp_path.name + "-child-pid")
+    marker = f"gbfleet-review-test-sleeper-{os.getpid()}"
     code = ("import subprocess,sys,time\n"
-            "p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)'])\n"
+            f"p=subprocess.Popen([sys.executable,'-c','import time;time.sleep(60)  # {marker}'])\n"
             "time.sleep(60)")
-    res = _run(code, tmp_path, timeout=1.5)
-    assert not res.verified and res.limit.startswith("time") and "1.5" in res.reason
-    assert not marker.exists()
+    started = time.monotonic()
+    try:
+        res = _run(code, tmp_path, timeout=1.5)
+        elapsed = time.monotonic() - started
+        assert not res.verified and res.limit.startswith("time") and "1.5" in res.reason
+        assert elapsed < 15, f"the run waited {elapsed:.1f}s instead of stopping the sleeper"
+        leftover = _pids_named(marker)
+        assert leftover == [], f"children still running after the time limit: {leftover}"
+    finally:
+        for pid in _pids_named(marker):
+            try:
+                os.kill(pid, 9)
+            except OSError:
+                pass
 
 
 def test_the_time_limit_is_five_minutes():
