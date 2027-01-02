@@ -29,7 +29,8 @@ def test_a_request_puts_a_row_on_the_linked_projects_triage(client, auth):
         assert row["view"] == "needs_you"
         assert feed["failed_sources"] == []
         assert feed["counts"]["needs_you"] >= 1
-        assert all(r["id"] != link["id"] for r in triage_svc.feed(s, source)["rows"])
+        # the asking project's owner has to agree too (GRPH-3740), so its Triage carries it
+        assert any(r["id"] == link["id"] for r in triage_svc.feed(s, source)["rows"])
         writer_headers, writer_id = _person(target, "member", "write")
         writer = s.get(User, writer_id)
         writer_row = next(r for r in triage_svc.feed(s, target, writer)["rows"] if r["id"] == link["id"])

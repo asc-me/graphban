@@ -565,6 +565,9 @@ export interface ProjectLink {
   /** `live`, `requested` (waiting for the linked project's owner) or `declined` (GRPH-3496). */
   consent?: "live" | "requested" | "declined";
   agreed_by_user_id?: string | null;
+  from_agreed_by_user_id?: string | null;
+  /** Projects whose owner has yet to agree; a link is live once an owner of each has (GRPH-3740). */
+  waiting_for_project_ids?: string[];
   /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
   made_before_owners_asked?: boolean;
 }
@@ -573,7 +576,7 @@ export interface ProjectLink {
 export interface ProjectLinkView extends ProjectLink {
   /** `out` when this project is the source; `in` when it is the target. */
   direction: "out" | "in";
-  /** True only for the signed-in owner of this project when the link waits on them. */
+  /** True only for a signed-in owner of this project when the link waits on this project's owner. */
   can_answer?: boolean;
 }
 

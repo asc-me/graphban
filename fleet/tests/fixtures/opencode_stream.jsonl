@@ -1,0 +1,5 @@
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"text","part":{"type":"text","text":"done"}}
+{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":249,"output":40,"reasoning":10,"cache":{"read":11264,"write":0}}}}
+{"type":"step_start","part":{"type":"step-start"}}
+{"type":"step_finish","part":{"type":"step-finish","tokens":{"input":300,"output":60,"reasoning":0,"cache":{"read":11500,"write":100}}}}

@@ -6032,6 +6032,11 @@ class ProjectLink(Base):
     #: so the asker can be told (GRPH-3667). Empty when nothing was trimmed.
     turned_off_forward: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
     turned_off_back: Mapped[list] = mapped_column(JSON, default=list, server_default="[]")
+    #: The from (asking) project's owner agreeing (GRPH-3740). `agreed_*` above is the to
+    #: project's owner. A link is live once an owner of each project has agreed; a link that
+    #: was live before this column stays live with this null.
+    from_agreed_by_user_id: Mapped[str | None] = mapped_column(String, nullable=True)
+    from_agreed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     @property
     def is_live(self) -> bool:
