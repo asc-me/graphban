@@ -163,3 +163,30 @@ def test_turning_an_action_on_in_the_answer_follows_the_actions_rule(world):
     with SessionLocal() as s:
         assert "read_tickets" in s.get(ProjectLink, "pjl_an").forward_actions
     assert _clause(c).state == "open"
+
+
+@pytest.mark.link_consent
+def test_from_owner_cannot_turn_on_a_forward_action_in_the_answer(world):
+    """Acceptance 5: an owner who may answer may still be refused the turn-on.
+
+    `oa` owns the from project, so they can answer; turning a forward action on is
+    for an owner of the to project. The autouse `_project_links_agreed` patch makes
+    `_owns` true for every owner, so this case needs the real rule (`link_consent`).
+    """
+    nid, c = _stopped(refuse={"needs_action": "read_tickets"})
+    body = {"text": "ok, with read access",
+            "turn_on": {"direction": "forward", "action": "read_tickets"}}
+    r = _post(world, world["oa"], c, **body)
+    assert r.status_code == 403, r.text
+    assert r.json().get("rule_id") == "project_links.actions_owner_only"
+    assert "only an owner of" in r.json()["detail"]
+    assert _clause(c).state == "needs_person"
+    with SessionLocal() as s:
+        assert s.get(ProjectLink, "pjl_an").forward_actions == []
+        assert len(nq.for_project(s, world["a"])) == 1
+    r = _post(world, world["ob"], c, **body)
+    assert r.status_code == 200, r.text
+    with SessionLocal() as s:
+        assert "read_tickets" in s.get(ProjectLink, "pjl_an").forward_actions
+        assert nq.for_project(s, world["a"]) == []
+    assert _clause(c).state == "open"

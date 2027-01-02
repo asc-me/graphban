@@ -1295,6 +1295,8 @@ def answer_link_clause(
             defer=background.add_task)
     except nq.NotOwner as e:
         raise Refused(403, str(e), rule_id="project_links.clause_answer_owner_only") from e
+    except PermissionError as e:
+        raise Refused(403, str(e), rule_id="project_links.actions_owner_only") from e
     except NotFound as e:
         raise HTTPException(404, str(e)) from e
     except (Validation, rulings_svc.RulingRefused) as e:

@@ -223,7 +223,8 @@ def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None
     `option` is one of the question's options (or `from` / `to`), `text` is their own words;
     `accept_ruling` is the arbiter's recommendation, taken as its option or text.
     `turn_on` is `{direction, action}`: the clause's action, turned on as `PUT .../actions`
-    does it. Raises NotOwner (403), Validation (422) or NotFound.
+    does it. Raises NotOwner (403) when the caller cannot answer, PermissionError (403)
+    when they cannot turn that action on, Validation (422) or NotFound.
     """
     from app.errors import NotFound
     from app.services import contract_signing, events as events_svc
@@ -274,8 +275,6 @@ def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None
                 added, removed = pl.change_actions(
                     db, link, user_id=user_id, direction=direction,
                     actions=current if action in current else [*current, action])
-            except PermissionError as e:
-                raise NotOwner(str(e)) from e
             except ValueError as e:
                 raise Validation(str(e)) from e
             if added or removed:
