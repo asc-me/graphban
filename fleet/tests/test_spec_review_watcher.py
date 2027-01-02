@@ -285,3 +285,25 @@ def test_the_spec_review_command_starts_its_child_through_the_real_watch(tmp_pat
     text = prompt.read_text(encoding="utf-8")
     assert "auth-flow" in text and "v1.0" in text
     assert launches == [{"enrolment_code": "SEAT-1", "host": "spec-host"}]
+
+
+def test_the_spec_review_prompt_names_the_four_design_review_duties():
+    """GRPH-3469: the reviewer child is told the attackers, the project's rules, the as-built
+    check, and the after-edit read."""
+    text = " ".join(watcher.SPEC_REVIEW_PROMPT.split())
+    for phrase in (
+        "no account",
+        "another organization",
+        "read-only member",
+        "stolen key or session",
+        "narrow key",
+        "linked project",
+        "leaves out",
+        "harness and custom rules",
+        "controls the project",
+        "accepted as built",
+        "each statement against the code",
+        "sections_read",
+        "finding still open",
+    ):
+        assert phrase in text, phrase

@@ -2821,6 +2821,9 @@ class SpecReview(Base):
     not_true: Mapped[list | None] = mapped_column(JSON, nullable=True)
     decisions: Mapped[list | None] = mapped_column(JSON, nullable=True)
     section_hashes: Mapped[dict | None] = mapped_column(JSON, nullable=True)
+    # GRPH-3469: fingerprints this review submitted, including ones already stored, so a
+    # finding recorded again is not shown as carried forward.
+    submitted_fingerprints: Mapped[list | None] = mapped_column(JSON, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
