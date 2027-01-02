@@ -40,6 +40,7 @@ RACED = {
     "services/items.py": "test_sign_off_and_receipt_delivery_lock_the_same_review",
     "services/rulings.py": "test_recording_an_arbiter_try_locks_the_wait_it_writes",
     "services/registration.py": "test_two_first_registration_ids_agree_on_the_locked_row",
+    "services/project_links.py": "test_an_answer_locks_the_link_it_decides",
     "services/negotiations.py": "test_a_turn_locks_the_negotiation_it_passes",
     "services/contract_signing.py": "test_a_signature_locks_the_negotiation_it_signs",
     "services/rules_org.py": "test_two_rule_pulls_that_add_the_same_rule_queue_on_the_pull_row",
@@ -653,3 +654,26 @@ def test_a_signature_locks_the_negotiation_it_signs(org):
         f"SELECT id FROM contract_negotiations WHERE id = '{neg_id}' FOR KEY SHARE",
         lambda v: contract_signing.send_back(
             v, negotiation_id=neg_id, user_id="lk_signer", note="n"))
+
+
+@postgres_only
+def test_an_answer_locks_the_link_it_decides(org):
+    """GRPH-3744: `decide` reads the link FOR UPDATE, so two owners answering together queue on
+    the row and the second sees the first's agreement."""
+    from app.models import Project, ProjectLink
+    from app.services import project_links
+
+    s = SessionLocal()
+    try:
+        s.add(Project(id="lk_pl2", name="Other", tag="LP", org_id=org["org"]))
+        s.add(ProjectLink(id="pjl_dec", from_project_id=org["project"], to_project_id="lk_pl2",
+                          consent="requested"))
+        s.commit()
+    finally:
+        s.close()
+
+    assert _blocks_while_row_is_locked(
+        "SELECT id FROM project_links WHERE id = 'pjl_dec' FOR KEY SHARE",
+        lambda v: project_links.decide(
+            v, v.get(ProjectLink, "pjl_dec"), user_id="lk_nobody", accept=True, sides=("to",)),
+    ), "the answer never contended for the link row — the lock is absent"
