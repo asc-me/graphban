@@ -4207,6 +4207,8 @@ export interface HarnessReviewCell {
     miss: number;
     miss_unconfirmed: number;
     confirmed: number;
+    /** Sign-offs a later bug shares only a file with: shown apart, left out of rate and n. */
+    not_known?: number;
     label: string;
   };
   f3: { unclassified: number | null; n: number; other: number };

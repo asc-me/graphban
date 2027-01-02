@@ -150,8 +150,9 @@ def _card(raw, facts: dict, reading: bool = False, *, from_model: bool = False) 
     if raw.get("security") is True:
         card["security"] = True
     if not from_model:
-        if raw.get("security_confirmed") is True:
-            card["security_confirmed"] = True
+        confirmed = raw.get("security_confirmed")
+        if isinstance(confirmed, str) and confirmed.strip():
+            card["security_confirmed"] = confirmed.strip()
         removed = raw.get("security_removed_by")
         if isinstance(removed, str) and removed.strip():
             card["security_removed_by"] = removed.strip()

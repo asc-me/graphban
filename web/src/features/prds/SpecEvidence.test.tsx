@@ -512,6 +512,29 @@ describe("Cause tags (GRPH-3736)", () => {
     expect(panel.className).toMatch(/basis-full/);
   });
 
+  it("on a phone the todo row and its open trail take the full row width (GRPH-3735)", () => {
+    const confirmed = {
+      ...cause,
+      decision: { decision: "confirmed" as const, by: "user:1", current: true, at: null, filed_item_id: null, reported_request_id: null },
+    };
+    const ev = { ...withTodo(clear(), ["settle_match", "agent"]), causes: [confirmed] };
+    const actions = {
+      decide: vi.fn(), file: vi.fn(), report: vi.fn(), filePrd: vi.fn(),
+    };
+    render(<SpecEvidenceView ev={ev} canEdit causeActions={actions} />);
+    const row = screen.getByTestId("todo-row");
+    expect(row.querySelector(".max-sm\\:hidden")).toBeTruthy();
+    expect(row.querySelector(".max-sm\\:basis-full")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    const panel = screen.getByTestId("cause-panel");
+    expect(panel.className).toMatch(/w-full/);
+    expect(panel.className).toMatch(/basis-full/);
+    const buttons = screen.getByTestId("cause-actions");
+    expect(buttons.className).toMatch(/max-sm:\[&>button\]:w-full/);
+    expect(screen.getByTestId("cause-file-prd").textContent).toBe("File as a PRD gap");
+    expect(screen.getByTestId("cause-reject").textContent).toBe("That's not the cause");
+  });
+
   it("the Specs page lists undecided causes and counts trails with a missing step", async () => {
     const { UndecidedCauses } = await import("@/features/prds/SpecEvidence");
     const query = { isError: false, data: { counts: { trails: 3, with_missing_step: 1, undecided: 1, rejected: 0 },
