@@ -5890,3 +5890,34 @@ export interface ContributionWrite {
   auto_merge?: boolean;
   never_sent_paths?: string[];
 }
+
+/** Release story (GRPH-3767): one card per ticket, from `release-story.json`. */
+export type StoryGroup = "New" | "Better" | "Fixed" | "Under the hood";
+export type PictureTemplate =
+  | "before_after_bars" | "before_after_screens" | "steps"
+  | "allowed_refused" | "list_with_states" | "page_outline";
+export interface StoryCard {
+  ticket: string;
+  group: StoryGroup;
+  title: string;
+  what_changed: string;
+  how_it_helps: string;
+  prd: string | null;
+  model: string | null;
+  send_backs: number;
+  large: boolean;
+  order: number;
+  picture: { template: PictureTemplate; values: Record<string, unknown> } | null;
+  try_it: string | null;
+  sources: { claim: string; kind: string; ref: string }[];
+}
+export interface ReleaseStory {
+  format_version: number;
+  release: string;
+  totals: { tickets: number; by_group: Record<StoryGroup, number> };
+  cards: StoryCard[];
+}
+/** `none`: no usable story, show the grouped notes. `linked`: this server holds the tickets. */
+export type ReleaseStoryResponse =
+  | { state: "none"; tag: string }
+  | { state: "present"; tag: string; story: ReleaseStory; linked: boolean };

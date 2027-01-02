@@ -18,6 +18,8 @@ from app.models import Delegation, Item, Release
 from app.services import releases as releases_svc
 
 FORMAT_VERSION = 1
+#: The page gives large cards room for six; a seventh would crowd the page, so it is refused.
+MAX_LARGE = 6
 GROUPS = ("New", "Better", "Fixed", "Under the hood")
 UNDER_THE_HOOD = "Under the hood"
 TEMPLATES = ("before_after_bars", "before_after_screens", "steps", "allowed_refused",
@@ -159,6 +161,9 @@ def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bo
         if c["order"] in orders:
             raise StoryInvalid(f"{orders[c['order']]} and {c['ticket']} share place {c['order']}")
         orders[c["order"]] = c["ticket"]
+    large = sum(1 for c in cards if c["large"])
+    if large > MAX_LARGE:
+        raise StoryInvalid(f"{large} large cards; at most {MAX_LARGE} can be large")
     cards.sort(key=lambda c: (_band(c), c["order"]))
     by_group = {g: sum(1 for c in cards if c["group"] == g) for g in GROUPS}
     return {"format_version": FORMAT_VERSION, "release": version,
@@ -196,7 +201,7 @@ def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
     return facts
 
 
-def read_story(raw, facts: dict[str, dict]) -> dict | None:
+def read_story(raw, facts: dict[str, dict] | None = None) -> dict | None:
     """A story file as the server shows it, or None when there is no usable story.
 
     Reading is kinder than making: a card whose picture template is unknown is kept without
@@ -204,8 +209,31 @@ def read_story(raw, facts: dict[str, dict]) -> dict | None:
     reason, is no story; the caller shows today's grouped notes."""
     if not isinstance(raw, dict):
         return None
+    if facts is None:
+        # A server without this release's tickets: the file's own card facts stand.
+        facts = {}
+        for c in raw.get("cards") if isinstance(raw.get("cards"), list) else []:
+            if isinstance(c, dict) and isinstance(c.get("ticket"), str):
+                facts[c["ticket"].strip()] = {k: c.get(k) for k in RECORD_FIELDS}
     try:
         version = _text(raw.get("release"), "the release version", required=True)
         return make_story(version, facts, raw, reading=True)
     except StoryInvalid:
         return None
+
+
+def tickets_linked(db: Session, story: dict) -> bool:
+    """True when this server holds the story's tickets (Graphban's own), so cards can link."""
+    from app import tagging
+    from app.models import Project
+
+    for c in story.get("cards", [])[:5]:
+        parsed = tagging.parse(c["ticket"])
+        if not parsed or parsed[1] != "item":
+            continue
+        tag, _kind, number = parsed
+        found = db.scalar(select(Item.id).join(Project, Project.id == Item.project_id)
+                          .where(Project.tag == tag, Item.number == number).limit(1))
+        if found is not None:
+            return True
+    return False

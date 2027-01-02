@@ -228,9 +228,14 @@ def _parse_release(body: dict) -> dict | None:
         if str(item.get("name") or "") == want:
             asset = str(item.get("browser_download_url") or "").strip()
             break
+    story_asset = ""
+    for item in body.get("assets") or []:
+        if str(item.get("name") or "") == STORY_ASSET:
+            story_asset = str(item.get("browser_download_url") or "").strip()
+            break
     raw = body.get("body")
     notes_body = "" if raw is None else str(raw)
-    return {
+    out = {
         "tag": tag,
         "url": url,
         "asset": asset,
@@ -238,6 +243,9 @@ def _parse_release(body: dict) -> dict | None:
         "channel": release_channel(body),
         "digest": tarball_digest(body, tag),
     }
+    if story_asset:  # only a release that ships a story carries the key
+        out["story_asset"] = story_asset
+    return out
 
 
 #: Where a release's rule-primitive contract ships: docs/rule-primitive-contract.json in the
@@ -509,6 +517,28 @@ def fetch_tag(tag: str) -> dict | None:
     if hit is not None:  # a published release's record is already in hand
         return hit
     return _get_release(TAG_URL.format(tag=tag), f"update tag feed tag={tag}")
+
+
+STORY_ASSET = "release-story.json"
+
+
+def fetch_story(tag: str) -> dict | None:
+    """The `release-story.json` asset of release `tag`, parsed, or None when there is none or it
+    cannot be read. Never raises."""
+    rel = fetch_tag(tag)
+    if not rel:
+        return None
+    url = str(rel.get("story_asset") or "")
+    if not url:
+        return None
+    try:
+        resp = httpx.get(url, headers={"User-Agent": "graphban-api"}, timeout=_FETCH_TIMEOUT,
+                         follow_redirects=True)
+        body = resp.json() if resp.status_code == 200 else None
+    except (httpx.HTTPError, OSError, ValueError, TypeError) as e:
+        logger.info("release story fetch failed tag=%s: %s", tag, e)
+        return None
+    return body if isinstance(body, dict) else None
 
 
 def cached_release(tag: str) -> dict | None:

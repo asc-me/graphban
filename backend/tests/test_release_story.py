@@ -123,3 +123,45 @@ def test_reading_unknown_format_version_or_invalid_file_is_no_story():
     d["cards"].pop()
     assert rs.read_story(d, FACTS) is None
     assert rs.read_story("nope", FACTS) is None
+
+
+def _many(n_large):
+    cards = [{"ticket": f"T-{i}", "group": "New", "title": "t", "large": True, "order": i}
+             for i in range(n_large)]
+    facts = {c["ticket"]: {} for c in cards}
+    return facts, {"cards": cards}
+
+
+def test_a_seventh_large_card_is_refused():
+    facts, d = _many(6)
+    rs.make_story("v", facts, d)
+    facts, d = _many(7)
+    with pytest.raises(rs.StoryInvalid, match="large"):
+        rs.make_story("v", facts, d)
+
+
+def test_no_large_cards_and_only_plain_cards_read():
+    facts, d = _many(0)
+    assert rs.make_story("v", facts, d)["cards"] == []
+    facts = {"A": {}}
+    d = {"cards": [{"ticket": "A", "group": "Fixed", "title": "t", "order": 1}]}
+    assert rs.make_story("v", facts, d)["cards"][0]["large"] is False
+
+
+def test_read_story_without_records_trusts_the_file_and_bad_file_is_none():
+    story = rs.make_story("v", FACTS, _draft())
+    got = rs.read_story(copy.deepcopy(story))
+    assert got == story
+    assert rs.read_story({"release": "v", "format_version": 9, "cards": []}) is None
+    assert rs.read_story(None) is None
+
+
+def test_release_story_endpoint(client, auth, monkeypatch):
+    from app.services import instance_update
+    story = rs.make_story("v", FACTS, _draft())
+    monkeypatch.setattr(instance_update, "fetch_story", lambda tag: story)
+    r = client.get("/api/platform/release-story/v", headers=auth)
+    assert r.status_code == 200, r.text
+    assert r.json()["state"] == "present" and r.json()["linked"] is False
+    monkeypatch.setattr(instance_update, "fetch_story", lambda tag: None)
+    assert client.get("/api/platform/release-story/v", headers=auth).json()["state"] == "none"

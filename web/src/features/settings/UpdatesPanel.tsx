@@ -16,6 +16,7 @@ import { RulePackCard } from "@/features/settings/RulePackCard";
 import { Markdown } from "@/lib/markdown";
 import { useQuery } from "@tanstack/react-query";
 import { keys, useAutoUpdate, useConfig, useUpdateCheck } from "@/lib/queries";
+import { ReleaseStoryPage } from "@/features/settings/ReleaseStoryPage";
 import type { ReleaseNotes, UpdateCheck, UpdateProgress } from "@/lib/types";
 
 function Label({ children }: { children: React.ReactNode }) {
@@ -315,7 +316,9 @@ function NotesAccordion({ label, notes }: { label: string; notes: ReleaseNotes }
         {notes.state === "empty" ? (
           <p>No notes on this release.</p>
         ) : null}
-        {notes.state === "present" ? <NotesBody body={notes.body} /> : null}
+        {notes.state === "present" ? (
+          <ReleaseStoryPage tag={notes.tag} notesView={<NotesBody body={notes.body} />} />
+        ) : null}
       </div>
     </details>
   );
