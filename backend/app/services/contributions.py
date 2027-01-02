@@ -18,11 +18,11 @@ import fnmatch
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
-from app.models import ContributionSentFile, Item, RepoContribution, utcnow
+from app.models import Contribution, ContributionSentFile, Item, RepoContribution, utcnow
 from app.services.projects import normalize_repo_url
 
 METHODS = ("own", "fork", "follow", "shared")
@@ -1148,3 +1148,351 @@ def file_update_problem(
         "item": item.key, "id": item.id, "title": item.title,
         "created": True, "updated": False,
     }
+
+
+# ---- Preparing a contribution (GRPH-3566, P170) ----------------------------------------------
+
+#: A contribution request waits for the watcher (`requested`) and then carries its built
+#: branch and preview (`prepared`).
+CONTRIBUTION_REQUEST_STATES = ("requested", "prepared")
+
+
+def _request_keys(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("items must be a list of ticket keys")
+    out: list[str] = []
+    for entry in raw:
+        key = str(entry or "").strip()
+        if not key:
+            raise Validation("items entries must be ticket keys")
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def _unpicked_dependencies(db: Session, project_id: str, selected_ids: list[str]) -> list[dict]:
+    """Tickets the picked ones depend on that were not picked, named for the preview."""
+    from app.models import Link
+    from app.services import items as items_svc
+
+    if not selected_ids:
+        return []
+    rows = db.scalars(
+        select(Link).where(
+            Link.type == "dependency",
+            Link.a.in_(selected_ids),
+            Link.b.notin_(selected_ids),
+        )
+    ).all()
+    far_ids = sorted({link.b for link in rows if link.b} - set(selected_ids))
+    if not far_ids:
+        return []
+    items = {item.id: item for item in db.scalars(
+        select(Item).where(Item.id.in_(far_ids))
+    ).all()}
+    keys = items_svc.rendered_keys(db, far_ids)
+    named: dict[str, dict] = {}
+    for item_id in far_ids:
+        item = items.get(item_id)
+        key = keys.get(item_id) or (item.key if item is not None else item_id)
+        named[key] = {"id": key, "title": item.title if item is not None else ""}
+    return [named[key] for key in sorted(named)]
+
+
+def _contribution_versions(db: Session, row: Contribution) -> dict[str, str]:
+    rows = db.scalars(
+        select(ContributionSentFile)
+        .where(
+            ContributionSentFile.project_id == row.project_id,
+            ContributionSentFile.repo == row.repo,
+            ContributionSentFile.contribution_id == row.id,
+        )
+        .order_by(ContributionSentFile.created_at, ContributionSentFile.id)
+    ).all()
+    return {entry.path: entry.file_version for entry in rows if entry.path and entry.file_version}
+
+
+def contribution_view(db: Session, row: Contribution) -> dict:
+    """The public shape of a contribution request and its prepared preview."""
+    preview = None
+    if row.status == "prepared":
+        preview = {
+            "title": row.title or "",
+            "description": row.description or "",
+            "files": list(row.files or []),
+            "size": int(row.size or 0),
+            "branch": row.branch or "",
+            "target_commit": row.target_commit or "",
+        }
+    return {
+        "id": row.id,
+        "repo": row.repo,
+        "status": row.status,
+        "target_repo": row.target_repo,
+        "target_branch": row.target_branch,
+        "items": [
+            {
+                "id": entry.get("id"),
+                "title": entry.get("title") or "",
+                "description": entry.get("description") or "",
+            }
+            for entry in (row.items or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ],
+        "dependencies": [
+            {"id": entry.get("id"), "title": entry.get("title") or ""}
+            for entry in (row.dependencies or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ],
+        "preview": preview,
+        "file_versions": _contribution_versions(db, row),
+        "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
+        "prepared_at": _aware(row.prepared_at).isoformat() if row.prepared_at else None,
+    }
+
+
+def request_contribution(
+    db: Session,
+    project_id: str,
+    repo: str,
+    items: list[str],
+    *,
+    requested_by: str | None = None,
+) -> dict:
+    """Store a person's pick of finished tickets to prepare for the target (GRPH-3566).
+
+    Only a ticket `ready_groups` would list in this sending repository may be picked, so
+    the page and the server never keep two different ideas of what is ready. Dependencies
+    of a picked ticket that were not picked are named now and carried into the preview.
+    """
+    from app.services import items as items_svc
+
+    normalized = _key(repo)
+    setting = row_for(db, project_id, normalized)
+    if setting is None or setting.method not in SENDING_METHODS:
+        raise Validation(
+            f"{normalized} does not send work to a target; set its method to fork or shared"
+        )
+    wanted = _request_keys(items)
+    if not wanted:
+        raise Validation("pick at least one ticket to prepare")
+
+    listed = {
+        entry["id"]
+        for group in ready_groups(db, project_id)
+        for entry in group["items"]
+        if entry.get("repo") == normalized
+    }
+    refused = [key for key in wanted if key not in listed]
+    if refused:
+        raise Validation(
+            f"not ready to send in {normalized}: {', '.join(refused)}"
+        )
+
+    candidates = db.scalars(
+        select(Item).where(
+            Item.project_id == project_id,
+            Item.status == "done",
+            Item.contribution_state == DEFAULT_CONTRIBUTION_STATE,
+        )
+    ).all()
+    keys = items_svc.rendered_keys(db, [item.id for item in candidates])
+    by_key = {keys.get(item.id): item for item in candidates if keys.get(item.id)}
+    picked = [by_key[key] for key in wanted]
+
+    row = Contribution(
+        id=uuid.uuid4().hex,
+        project_id=project_id,
+        repo=normalized,
+        target_repo=setting.target_repo,
+        target_branch=setting.target_branch,
+        status="requested",
+        requested_by=requested_by,
+        items=[
+            {
+                "id": key,
+                "item_id": item.id,
+                "title": item.title,
+                "description": item.description or "",
+            }
+            for key, item in zip(wanted, picked)
+        ],
+        dependencies=_unpicked_dependencies(db, project_id, [item.id for item in picked]),
+    )
+    db.add(row)
+    db.flush()
+    return contribution_view(db, row)
+
+
+def list_contributions(
+    db: Session,
+    project_id: str,
+    *,
+    repo: str | None = None,
+    status: str | None = None,
+) -> list[dict]:
+    """Contribution requests for a project, optionally narrowed to one repo or status."""
+    query = select(Contribution).where(Contribution.project_id == project_id)
+    if repo is not None and str(repo).strip():
+        query = query.where(Contribution.repo == _key(repo))
+    if status is not None and str(status).strip():
+        wanted = str(status).strip()
+        if wanted not in CONTRIBUTION_REQUEST_STATES:
+            raise Validation(
+                f"unknown contribution request status {wanted!r}; states are "
+                f"{', '.join(CONTRIBUTION_REQUEST_STATES)}"
+            )
+        query = query.where(Contribution.status == wanted)
+    rows = db.scalars(query.order_by(Contribution.created_at, Contribution.id)).all()
+    return [contribution_view(db, row) for row in rows]
+
+
+def _preview_files(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("files must be a list of {path, additions, deletions}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            entry = {"path": entry, "additions": 0, "deletions": 0}
+        if not isinstance(entry, dict):
+            raise Validation("files must be a list of {path, additions, deletions}")
+        path = str(entry.get("path") or "")
+        if not path or "\x00" in path:
+            raise Validation("a preview file needs a path")
+        if path in seen:
+            continue
+        seen.add(path)
+        additions = entry.get("additions", 0)
+        deletions = entry.get("deletions", 0)
+        for name, value in (("additions", additions), ("deletions", deletions)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise Validation(f"{name} for {path!r} must be a non-negative integer")
+        out.append({
+            "path": _visible_surrogates(path),
+            "additions": additions,
+            "deletions": deletions,
+        })
+    return out
+
+
+def _preview_versions(raw) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise Validation("file_versions must map path to file version")
+    out: dict[str, str] = {}
+    for path, version in raw.items():
+        name = str(path or "")
+        value = str(version or "")
+        if not name or not value:
+            raise Validation("file_versions entries must name a path and a version")
+        out[_visible_surrogates(name)] = value
+    return out
+
+
+def _preview_dependencies(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("dependencies must be a list of {id, title}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise Validation("dependencies must be a list of {id, title}")
+        key = str(entry.get("id") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": key, "title": str(entry.get("title") or "")})
+    return out
+
+
+def record_contribution_preview(
+    db: Session,
+    project_id: str,
+    contribution_id: str,
+    *,
+    repo: str,
+    branch: str,
+    target_commit: str,
+    files: list[dict] | None,
+    size: int,
+    title: str,
+    description: str,
+    dependencies: list[dict] | None = None,
+    file_versions: dict[str, str] | None = None,
+    prepared_at: datetime | None = None,
+) -> dict:
+    """Store the branch and preview the watcher built, and the exact file versions sent.
+
+    The versions are written to `contribution_sent_files` keyed by this contribution, so a
+    later update can compare the target's version with the one we sent and the contribution
+    can read back every file version it carries. Re-reporting a contribution replaces its
+    versions instead of duplicating them.
+    """
+    row = db.get(Contribution, contribution_id)
+    if row is None or row.project_id != project_id:
+        raise Validation(f"no contribution {contribution_id!r} in this project")
+    normalized = _key(repo)
+    if normalized != row.repo:
+        raise Validation(
+            f"this preview was for {normalized}, and the contribution is for {row.repo}"
+        )
+    branch_name = str(branch or "").strip()
+    if not branch_name or any(ch.isspace() for ch in branch_name):
+        raise Validation("branch must be one branch name")
+    commit = str(target_commit or "").strip()
+    if not commit or len(commit) > 100 or any(ch.isspace() for ch in commit):
+        raise Validation("target_commit must be one commit id")
+    clean_files = _preview_files(files)
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise Validation("size must be a non-negative integer")
+    plain_title = str(title or "").strip()
+    if not plain_title:
+        raise Validation("a contribution preview needs a title")
+    plain_description = str(description or "").strip()
+    versions = _preview_versions(file_versions)
+
+    merged = list(row.dependencies or [])
+    known = {entry.get("id") for entry in merged if isinstance(entry, dict)}
+    for entry in _preview_dependencies(dependencies):
+        if entry["id"] not in known:
+            merged.append(entry)
+            known.add(entry["id"])
+
+    row.status = "prepared"
+    row.branch = branch_name
+    row.target_commit = commit
+    row.title = plain_title
+    row.description = plain_description
+    row.files = clean_files
+    row.size = size
+    row.dependencies = merged
+    row.prepared_at = _aware(prepared_at or utcnow()).astimezone(timezone.utc)
+
+    db.execute(
+        delete(ContributionSentFile).where(
+            ContributionSentFile.project_id == row.project_id,
+            ContributionSentFile.repo == row.repo,
+            ContributionSentFile.contribution_id == row.id,
+        )
+    )
+    for path in sorted(versions):
+        db.add(ContributionSentFile(
+            id=uuid.uuid4().hex,
+            project_id=row.project_id,
+            repo=row.repo,
+            contribution_id=row.id,
+            path=path,
+            file_version=versions[path],
+        ))
+    db.flush()
+    return contribution_view(db, row)

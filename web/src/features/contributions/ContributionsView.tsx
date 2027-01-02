@@ -1,11 +1,24 @@
+import { useState } from "react";
+import { Link } from "react-router-dom";
+
 import { useProjectCtx } from "@/features/ProjectContext";
-import { hasSendingRepository, useContributionReady, useContributions } from "@/lib/queries";
-import type { ContributionReadyGroup } from "@/lib/types";
+import {
+  hasSendingRepository,
+  useContributionReady,
+  useContributionRequests,
+  useContributions,
+  useCreateContributionRequest,
+} from "@/lib/queries";
+import type {
+  ContributionReadyGroup,
+  ContributionReadyItem,
+  ContributionRequest,
+} from "@/lib/types";
 
 /** What is ready to send to a target: finished tickets still `not_sent`, grouped by PRD or
- * line (GRPH-3565, P170). A ticket that is not done, already sent, or building in an `own`
- * or `follow` repository is not here — the server decides, so the page never shows an empty
- * list where the truth is "nothing finished yet" versus "not a contributing repository". */
+ * line (GRPH-3565, P170). A person picks some and the watcher prepares the branch and
+ * preview (GRPH-3566); a ticket that is not done, already sent, or building in an `own` or
+ * `follow` repository is not here — the server decides. */
 function GroupHeading({ group }: { group: ContributionReadyGroup }) {
   if (!group.id) return <>{group.title}</>;
   return (
@@ -17,13 +30,115 @@ function GroupHeading({ group }: { group: ContributionReadyGroup }) {
   );
 }
 
+function RequestCard({ request }: { request: ContributionRequest }) {
+  const preview = request.preview;
+  return (
+    <section
+      data-testid={`contribution-request-${request.id}`}
+      className="rounded border p-4"
+    >
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="text-base font-medium">
+          {preview ? preview.title : "Contribution requested"}
+        </h2>
+        <span className="font-mono text-xs text-muted">{request.repo}</span>
+      </div>
+      {!preview ? (
+        <p data-testid={`contribution-request-${request.id}-waiting`} className="text-sm text-muted">
+          Waiting for the watcher to prepare this branch.
+        </p>
+      ) : (
+        <>
+          {preview.description && (
+            <p className="whitespace-pre-wrap break-words text-sm">{preview.description}</p>
+          )}
+          <div className="mt-3">
+            <h3 className="text-sm font-medium">Files changed</h3>
+            <ul
+              data-testid={`contribution-preview-files-${request.id}`}
+              className="mt-1 space-y-1"
+            >
+              {preview.files.map((file) => (
+                <li key={file.path} className="break-words font-mono text-xs">
+                  {file.path}{" "}
+                  <span className="text-muted">
+                    +{file.additions} -{file.deletions}
+                  </span>
+                </li>
+              ))}
+            </ul>
+            <p data-testid={`contribution-preview-size-${request.id}`} className="mt-2 text-sm">
+              {preview.size} changed {preview.size === 1 ? "line" : "lines"}
+            </p>
+          </div>
+          <p className="mt-2 font-mono text-xs text-muted">{preview.branch}</p>
+        </>
+      )}
+      {request.dependencies.length > 0 && (
+        <div
+          data-testid={`contribution-preview-dependencies-${request.id}`}
+          className="mt-3 text-sm"
+        >
+          <span className="font-medium">Needs unpicked tickets: </span>
+          {request.dependencies.map((dep, index) => (
+            <span key={dep.id} className="break-words">
+              {index > 0 ? ", " : ""}
+              <span className="font-mono">{dep.id}</span> {dep.title}
+            </span>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ContributionsView() {
   const { activeId } = useProjectCtx();
   const { data, isLoading, error } = useContributionReady(activeId);
   const contributionsQ = useContributions(activeId);
+  const requestsQ = useContributionRequests(activeId);
+  const createRequest = useCreateContributionRequest(activeId);
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [actionError, setActionError] = useState<string | null>(null);
+
   const sendsAnywhere = contributionsQ.isSuccess
     && hasSendingRepository(contributionsQ.data?.contributions);
   const groups = data?.groups ?? [];
+  const requests = requestsQ.data?.requests ?? [];
+  const itemsById = new Map<string, ContributionReadyItem>();
+  for (const group of groups) {
+    for (const item of group.items) itemsById.set(item.id, item);
+  }
+
+  const toggle = (id: string) => {
+    setSelected((current) => {
+      const next = new Set(current);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const prepare = async () => {
+    setActionError(null);
+    const byRepo = new Map<string, string[]>();
+    for (const id of selected) {
+      const item = itemsById.get(id);
+      if (!item) continue;
+      const list = byRepo.get(item.repo) ?? [];
+      list.push(id);
+      byRepo.set(item.repo, list);
+    }
+    try {
+      for (const [repo, items] of byRepo) {
+        await createRequest.mutateAsync({ repo, items });
+      }
+      setSelected(new Set());
+    } catch (exc) {
+      setActionError((exc as Error).message);
+    }
+  };
+
   return (
     <div className="p-6 max-w-4xl">
       <div className="mb-4">
@@ -55,13 +170,54 @@ export function ContributionsView() {
               </h2>
               <ul className="mt-2 space-y-1">
                 {group.items.map((item) => (
-                  <li key={item.id} data-testid={`contribution-item-${item.id}`}>
-                    <span className="font-mono text-sm">{item.id}</span>{" "}
+                  <li
+                    key={item.id}
+                    data-testid={`contribution-item-${item.id}`}
+                    className="break-words"
+                  >
+                    <input
+                      type="checkbox"
+                      className="mr-2"
+                      aria-label={`Select ${item.id}`}
+                      data-testid={`contribution-select-${item.id}`}
+                      checked={selected.has(item.id)}
+                      onChange={() => toggle(item.id)}
+                    />
+                    <Link
+                      to={`/tracker?select=${encodeURIComponent(item.id)}`}
+                      className="font-mono text-sm text-accent underline"
+                    >
+                      {item.id}
+                    </Link>{" "}
                     <span>{item.title}</span>
                   </li>
                 ))}
               </ul>
             </section>
+          ))}
+          <div className="flex flex-wrap items-center gap-3">
+            <button
+              type="button"
+              data-testid="prepare-contribution"
+              className="rounded border px-3 py-1 text-sm disabled:opacity-50"
+              disabled={selected.size === 0 || createRequest.isPending}
+              onClick={() => void prepare()}
+            >
+              {createRequest.isPending ? "Preparing…" : "Prepare contribution"}
+            </button>
+            {actionError && (
+              <p role="alert" className="text-sm text-red-600">
+                {actionError}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+      {requests.length > 0 && (
+        <div className="mt-8 space-y-4">
+          <h2 className="text-base font-medium">Prepared contributions</h2>
+          {requests.map((request) => (
+            <RequestCard key={request.id} request={request} />
           ))}
         </div>
       )}

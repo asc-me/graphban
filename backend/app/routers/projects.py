@@ -956,6 +956,113 @@ def get_ready_contributions(
     return {"groups": contributions_svc.ready_groups(db, project_id)}
 
 
+class ContributionRequestCreate(BaseModel):
+    """A person picks finished tickets to prepare for the target (GRPH-3566, P170)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    items: list[str]
+
+
+@router.get("/{project_id}/contributions/requests")
+def get_contribution_requests(
+    project_id: str,
+    repo: str | None = None,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """Contribution requests and their prepared previews (GRPH-3566, P170).
+
+    A signed-in project reader or an agent API key may read. The watcher asks for
+    `?status=requested` and only prepares those; the page reads every request for its
+    repository. A project the caller cannot read is 404.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        rows = contributions_svc.list_contributions(
+            db, project_id, repo=repo, status=status)
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    return {"requests": rows}
+
+
+@router.post("/{project_id}/contributions/requests")
+def create_contribution_request(
+    project_id: str,
+    body: ContributionRequestCreate,
+    db: Session = Depends(get_db),
+    user: User = Depends(_contribution_person),
+):
+    """Pick finished tickets to prepare for the target (GRPH-3566, P170).
+
+    A signed-in project writer picks them; an API key is refused as not a person. Only
+    tickets `ready_groups` lists in this sending repository may be picked. The watcher
+    builds the branch and reports its preview to the preview route below.
+    """
+    authz.require_writable(db, user.id, project_id)
+    try:
+        saved = contributions_svc.request_contribution(
+            db, project_id, body.repo, body.items, requested_by=user.id,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
+class ContributionPreviewReport(BaseModel):
+    """The branch and preview the watcher built for a contribution request (GRPH-3566)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    branch: str
+    target_commit: str
+    files: list[dict] = Field(default_factory=list)
+    size: int = Field(default=0, ge=0)
+    title: str
+    description: str = ""
+    dependencies: list[dict] | None = None
+    file_versions: dict[str, str] | None = None
+    prepared_at: datetime | None = None
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/preview")
+def report_contribution_preview(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionPreviewReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher reports the branch and preview it prepared (GRPH-3566, P170).
+
+    The preview carries the file list, its size, and the plain-language title and
+    description, never ticket ids or links to this box. Each file's exact version is
+    stored with the contribution. An API key with write reach or a signed-in writer may
+    report.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_contribution_preview(
+            db, project_id, contribution_id, repo=body.repo, branch=body.branch,
+            target_commit=body.target_commit, files=body.files, size=body.size,
+            title=body.title, description=body.description,
+            dependencies=body.dependencies, file_versions=body.file_versions,
+            prepared_at=body.prepared_at,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 @router.put("/{project_id}/contributions")
 def set_contribution(
     project_id: str,

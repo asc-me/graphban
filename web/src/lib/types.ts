@@ -5918,3 +5918,50 @@ export interface ContributionWrite {
   auto_merge?: boolean;
   never_sent_paths?: string[];
 }
+
+/** A contribution request's state (GRPH-3566, P170): picked and waiting for the watcher,
+ * or built with a preview ready for a person to check. */
+export type ContributionRequestStatus = "requested" | "prepared";
+
+/** One file changed in a prepared contribution preview. */
+export interface ContributionPreviewFile {
+  path: string;
+  additions: number;
+  deletions: number;
+}
+
+/** The branch and preview the watcher built for a contribution request. */
+export interface ContributionPreview {
+  /** Plain-language title, without ticket ids or links to this box. */
+  title: string;
+  /** Plain-language description, without ticket ids or links to this box. */
+  description: string;
+  files: ContributionPreviewFile[];
+  /** Total changed lines (additions + deletions). */
+  size: number;
+  branch: string;
+  target_commit: string;
+}
+
+/** A ticket named in a contribution request or preview. */
+export interface ContributionTicketRef {
+  id: string;
+  title: string;
+}
+
+/** One contribution request and, once the watcher has run, its preview (GRPH-3566). */
+export interface ContributionRequest {
+  id: string;
+  repo: string;
+  status: ContributionRequestStatus;
+  target_repo: string | null;
+  target_branch: string | null;
+  items: (ContributionTicketRef & { description?: string })[];
+  /** Picked tickets that depend on tickets not picked; named in the preview. */
+  dependencies: ContributionTicketRef[];
+  preview: ContributionPreview | null;
+  /** The exact blob version of every file sent with this contribution. */
+  file_versions: Record<string, string>;
+  created_at: string | null;
+  prepared_at: string | null;
+}

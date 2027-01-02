@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionRequest, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1212,6 +1212,17 @@ export const api = {
   contributionReady: (projectId: string) =>
     request<{ groups: ContributionReadyGroup[] }>(
       `/projects/${encodeURIComponent(projectId)}/contributions/ready`,
+    ),
+  /** GRPH-3566, P170: contribution requests and their prepared previews. */
+  contributionRequests: (projectId: string) =>
+    request<{ requests: ContributionRequest[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+    ),
+  /** GRPH-3566, P170: pick finished tickets to prepare for the target. A signed-in person. */
+  createContributionRequest: (projectId: string, body: { repo: string; items: string[] }) =>
+    request<ContributionRequest>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+      { method: "POST", body: JSON.stringify(body) },
     ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>

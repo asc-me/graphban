@@ -208,12 +208,16 @@ CONTRIBUTION_TARGET_REPORT_PATH = CONTRIBUTIONS_PATH + "/target-report"
 CONTRIBUTION_LOOK_REPORT_PATH = CONTRIBUTIONS_PATH + "/look-report"
 CONTRIBUTION_SENT_FILES_PATH = CONTRIBUTIONS_PATH + "/sent-files"
 CONTRIBUTION_UPDATE_PROBLEM_PATH = CONTRIBUTIONS_PATH + "/update-problem"
+#: Contribution requests and the preview the watcher prepares for one (GRPH-3566, P170).
+CONTRIBUTION_REQUESTS_PATH = CONTRIBUTIONS_PATH + "/requests"
 _CONTRIBUTION_TARGET_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/target-report$")
 _CONTRIBUTION_LOOK_REPORT_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/look-report$")
 _CONTRIBUTION_UPDATE_PROBLEM_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/update-problem$")
+_CONTRIBUTION_PREVIEW_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/requests/[^/]+/preview$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
@@ -226,6 +230,10 @@ def _is_contribution_look_report(path: str) -> bool:
 
 def _is_contribution_update_problem(path: str) -> bool:
     return bool(_CONTRIBUTION_UPDATE_PROBLEM_RE.match(path))
+
+
+def _is_contribution_preview(path: str) -> bool:
+    return bool(_CONTRIBUTION_PREVIEW_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1881,6 +1889,59 @@ class Graphban:
             raise ObservationRefused(f"{path}: reply was not an object")
         return parsed
 
+    def get_contribution_requests(self, project_id: str = "", *, repo: str | None = None,
+                                  status: str | None = None, timeout: float = 20.0) -> dict:
+        """Contribution requests, optionally narrowed by repository and status (GRPH-3566,
+        P170). The watcher asks for `status=requested`; raises ObservationRefused on failure."""
+        project = project_id or self.project_id
+        path = CONTRIBUTION_REQUESTS_PATH.format(project=project)
+        params: dict[str, str] = {}
+        if repo:
+            params["repo"] = repo
+        if status:
+            params["status"] = status
+        try:
+            reply = self._client().get(self.base_url.rstrip("/") + path,
+                                       params=params or None, timeout=timeout)
+        except httpx.HTTPError as exc:
+            raise ObservationRefused(f"{path}: {exc}") from exc
+        if reply.status_code >= 400:
+            raise ObservationRefused(f"{path}: HTTP {reply.status_code}: {reply.text[:300]}",
+                                     status=reply.status_code, body=reply.text)
+        try:
+            parsed = reply.json()
+        except ValueError:
+            raise ObservationRefused(f"{path}: reply was not JSON")
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("requests"), list):
+            raise ObservationRefused(f"{path}: reply has no requests list")
+        return parsed
+
+    def post_contribution_preview(
+        self, *, request_id: str, repo: str, branch: str, target_commit: str,
+        files: list[dict], size: int, title: str, description: str,
+        dependencies: list[dict] | None = None,
+        file_versions: dict[str, str] | None = None,
+        project_id: str = "", timeout: float = 10.0,
+    ) -> dict:
+        """Report the branch and preview the watcher prepared for a request (GRPH-3566,
+        P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
+                + f"/{request_id}/preview")
+        payload: dict[str, Any] = {
+            "repo": repo, "branch": branch, "target_commit": target_commit,
+            "files": list(files), "size": int(size),
+            "title": title, "description": description,
+        }
+        if dependencies is not None:
+            payload["dependencies"] = list(dependencies)
+        if file_versions is not None:
+            payload["file_versions"] = dict(file_versions)
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
                            checked_at: str, can_open_pr: bool | None = None,
                            branches: list[dict] | None = None,
@@ -2005,6 +2066,7 @@ class Graphban:
                 and not _is_contribution_target_report(path)
                 and not _is_contribution_look_report(path)
                 and not _is_contribution_update_problem(path)
+                and not _is_contribution_preview(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "
