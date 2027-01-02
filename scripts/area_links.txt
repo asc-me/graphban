@@ -12,6 +12,7 @@ spam | existing
 [links]
 agent_chat -> items | existing
 agent_instructions -> playbooks | skill versions come from the playbook pack, read-only (GRPH-3731)
+spec_causes -> upstream | a confirmed prompt issue is reported to Graphban only as the person read it (GRPH-3736)
 agent_chat -> memory | existing
 agent_chat -> platform | existing
 alerts -> delegation | existing
