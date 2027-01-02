@@ -147,7 +147,7 @@ def explain_failure(exc: BaseException, provider_id: str, base_url: str, api_key
     return _scrub(msg, api_key)
 
 
-def missing_model_message(provider_id: str, model: str, known) -> str:
+def missing_model_message(provider_id: str, model: str, known, api_key: str = "") -> str:
     """The model is not in the provider's list; name up to three close names."""
     msg = f"{provider_id} does not have model {model!r}."
     by_lower = {k.lower(): k for k in known}
@@ -159,7 +159,9 @@ def missing_model_message(provider_id: str, model: str, known) -> str:
     close = [by_lower[h] for h in hits[:3]]
     if close:
         msg += " Did you mean: " + ", ".join(close) + "?"
-    return msg
+    # A listed name can carry the key (the bounce on eec353859: DeepSeek-v4.1-flash
+    # against DeepSeek-v4.1-flash-<KEY>). Scrub the whole sentence, not only the model.
+    return _scrub(msg, api_key)
 
 
 def probe(provider_id: str, base_url: str, api_key: str = "") -> tuple[frozenset[str] | None, str]:
@@ -180,7 +182,8 @@ def probe(provider_id: str, base_url: str, api_key: str = "") -> tuple[frozenset
             names = _openai_compat(base_url, api_key)
     except Exception as exc:  # noqa: BLE001 — unreachable is "unchecked", never "invalid"
         reason = explain_failure(exc, provider_id, base_url, api_key)
-        logger.info("model probe: %s at %s could not be asked: %s", provider_id, base_url, reason)
+        logger.info("model probe: %s at %s could not be asked: %s",
+                    provider_id, _scrub(base_url, api_key), reason)
         return None, reason
     if names is None:
         return None, ""

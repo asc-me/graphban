@@ -166,7 +166,7 @@ def _attempt_systemone(db: Session, cred: Credential, api_key: str) -> str:
     try:
         known = probe.known_models(cred.kind, base, api_key)
     except Exception as exc:  # noqa: BLE001
-        known, exc_text = None, str(exc)
+        known, exc_text = None, probe._scrub(str(exc), api_key)
         _remember_miss(cred, exc_text)
     else:
         exc_text = ""
@@ -175,16 +175,17 @@ def _attempt_systemone(db: Session, cred: Credential, api_key: str) -> str:
         systemone.ping_decide(base, api_key, cred.model or "english")
     except errors.Unavailable as exc:
         status = getattr(exc, "status", None)
-        msg = str(exc)
+        msg = probe._scrub(str(exc), api_key)
         if status in _AUTH_FAILURE or _SHAPE_REFUSAL in msg:
             return _settled_unreachable(db, cred, msg)
         _remember_miss(cred, msg)
     except Exception as exc:  # noqa: BLE001
-        _remember_miss(cred, str(exc))
+        _remember_miss(cred, probe._scrub(str(exc), api_key))
     else:
         if known and cred.model and cred.model not in known:
             return _settled_unreachable(
-                db, cred, f"{cred.kind} does not have model {cred.model!r}")
+                db, cred, probe._scrub(
+                    f"{cred.kind} does not have model {cred.model!r}", api_key))
         cred.state = VALID
         cred.last_error = ""
         cred.next_attempt_at = None
@@ -193,7 +194,9 @@ def _attempt_systemone(db: Session, cred: Credential, api_key: str) -> str:
 
     if not cred.last_error:
         _remember_miss(
-            cred, exc_text or f"{cred.kind} at {base or '(no endpoint)'} could not be asked")
+            cred, probe._scrub(
+                exc_text or f"{cred.kind} at {base or '(no endpoint)'} could not be asked",
+                api_key))
     if cred.validation_attempts >= MAX_ATTEMPTS:
         cred.state = UNREACHABLE
         cred.next_attempt_at = None
@@ -222,7 +225,7 @@ def attempt(db: Session, credential_id: str, now: datetime | None = None) -> str
     except Exception as exc:  # noqa: BLE001 — a probe must never propagate into the loop
         known, exc_text = None, probe._scrub(str(exc), api_key)
     if exc_text:
-        _remember_miss(cred, exc_text)
+        _remember_miss(cred, probe._scrub(exc_text, api_key))
 
     if known is not None and (not cred.model or cred.model in known):
         cred.state = VALID
@@ -235,14 +238,17 @@ def attempt(db: Session, credential_id: str, now: datetime | None = None) -> str
         # It answered and does not have the model. Retrying cannot change that, so the budget
         # is spent immediately rather than five times over a settled answer.
         cred.state = UNREACHABLE
-        cred.last_error = probe.missing_model_message(cred.kind, cred.model, known)[:500]
+        cred.last_error = probe.missing_model_message(
+            cred.kind, cred.model, known, api_key)[:500]
         cred.next_attempt_at = None
         db.commit()
         return UNREACHABLE
 
     if not exc_text:
         _remember_miss(
-            cred, f"{cred.kind} at {cred.base_url or '(no endpoint)'} could not be asked")
+            cred, probe._scrub(
+                f"{cred.kind} at {cred.base_url or '(no endpoint)'} could not be asked",
+                api_key))
     if cred.validation_attempts >= MAX_ATTEMPTS:
         # Budget spent. `next_attempt_at` is cleared so nothing reads this row as scheduled —
         # a row that says it will try again and will not is the thing this state prevents.
