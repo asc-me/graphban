@@ -65,9 +65,64 @@ def test_a_new_project_starts_at_enforce_and_shows_it(client, auth, monkeypatch)
     assert got["level"] == "enforce"
 
 
+def _existing_project_from_column_default(client, auth, db):
+    """A project stored the way 0367 left every existing row: `review_key_rule` omitted
+    so the column/server default applies. POST /api/projects goes through create_project,
+    which the suite monkeypatches to advise, so that path cannot prove this."""
+    from sqlalchemy import inspect, text
+
+    from app.models import Membership, Project
+
+    pid, tag = "existing-advise", "EXAD"
+    # Python-side defaults that create_all does not emit as server defaults.
+    supplied = {
+        "id": pid,
+        "name": "Existing",
+        "tag": tag,
+        "accent": "#c6f24e",
+        "provides": "[]",
+        "visibility": "private",
+        "description": "",
+        "share_global_memory": True,
+        "auto_extract": True,
+        "mcp_enabled": True,
+        "chat_roles": "{}",
+        "decider_roles": "{}",
+        "embed_model": "stub-384",
+    }
+    cols, params = [], {}
+    for col in inspect(db.get_bind()).get_columns("projects"):
+        name = col["name"]
+        if name == "review_key_rule":
+            continue
+        if name in supplied:
+            cols.append(name)
+            params[name] = supplied[name]
+            continue
+        if col.get("nullable", True) or col.get("default") is not None:
+            continue
+        raise AssertionError(
+            f"NOT NULL column {name!r} has no server default; supply it for the insert")
+    db.execute(text(
+        f"INSERT INTO projects ({', '.join(cols)}) "
+        f"VALUES ({', '.join(':' + c for c in cols)})"), params)
+    me = client.get("/api/auth/me", headers=auth).json()["id"]
+    db.add(Membership(user_id=me, project_id=pid, role="owner", access="write"))
+    db.commit()
+    db.expire_all()
+    stored = db.get(Project, pid)
+    assert stored is not None
+    key = client.post("/api/api-keys", json={"name": "shared", "project_id": pid,
+                             "scopes": ["read", "write", "gate"]},
+                      headers=auth).json()["plaintext"]
+    return pid, key, stored.review_key_rule
+
+
 def test_an_existing_project_stays_at_advise_and_finishes_a_same_key_item(
-        client, key, proj, db):
-    # `proj` models a project that existed before the update: stored at advise.
+        client, auth, db):
+    proj, key, stored = _existing_project_from_column_default(client, auth, db)
+    # Read the stored column: fleet.review_key_rule falls back to advise on a missing value.
+    assert stored == "advise"
     assert fleet.review_key_rule(db, proj) == "advise"
     w, r = _two_seats_one_key(client, key, db, proj)
     item_id = _built_by(client, key, w)
