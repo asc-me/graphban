@@ -271,6 +271,7 @@ function foldReviewCells(cells: HarnessReviewCell[], floor: number): HarnessRevi
       miss: prev.f2.miss + cell.f2.miss,
       miss_unconfirmed: prev.f2.miss_unconfirmed + cell.f2.miss_unconfirmed,
       confirmed: prev.f2.confirmed + cell.f2.confirmed,
+      not_known: (prev.f2.not_known ?? 0) + (cell.f2.not_known ?? 0),
     };
     const f2n = f2.miss + f2.miss_unconfirmed + f2.confirmed;
     const f3 = { n: prev.f3.n + cell.f3.n, other: prev.f3.other + cell.f3.other };
@@ -317,7 +318,7 @@ function ReviewQuality({ cells, floor }: { cells: HarnessReviewCell[]; floor: nu
               F1 {cell.f1.rate === null ? "—" : `${Math.round(cell.f1.rate * 100)}%`} n={cell.f1.n}
             </span>
             <span data-testid="harness-f2" className="text-muted">
-              F2 miss {cell.f2.miss}/{cell.f2.n} unconfirmed {cell.f2.miss_unconfirmed}
+              F2 miss {cell.f2.miss}/{cell.f2.n} unconfirmed {cell.f2.miss_unconfirmed} · not known {cell.f2.not_known ?? 0}
             </span>
             <span data-testid="harness-f3" className="text-muted">
               F3 unclassified {cell.f3.unclassified === null ? "—" : `${Math.round(cell.f3.unclassified * 100)}%`}

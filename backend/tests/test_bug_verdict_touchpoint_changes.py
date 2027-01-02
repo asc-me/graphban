@@ -55,7 +55,8 @@ def test_a_widening_observation_updates_the_verdict(client, auth, db):
     reviewed = items_svc.create_item(db, title="reviewed", project_id=proj, touchpoints=[PATH])
     check_id = _check(db, proj, reviewed.id)
     db.commit()
-    bug = items_svc.create_item(db, title="a bug", project_id=proj, status="next",
+    bug = items_svc.create_item(db, title="a bug", description=f"caused by {reviewed.id}",
+                                project_id=proj, status="next",
                                 tags=["bug"], touchpoints=["backend/elsewhere.py"])
     bug_key = bug.key
     assert _state(db, check_id) == ("confirmed", False)
@@ -71,7 +72,8 @@ def test_a_reviewed_items_touchpoint_change_is_picked_up_by_the_recompute(db, cl
     reviewed = items_svc.create_item(db, title="reviewed", project_id=proj,
                                      touchpoints=["backend/elsewhere.py"])
     check_id = _check(db, proj, reviewed.id)
-    items_svc.create_item(db, title="a bug", project_id=proj, status="next",
+    items_svc.create_item(db, title="a bug", description=f"caused by {reviewed.id}",
+                          project_id=proj, status="next",
                           tags=["bug"], touchpoints=[PATH])
     db.commit()
     assert _state(db, check_id) == ("confirmed", False)

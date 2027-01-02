@@ -23,6 +23,15 @@ It is history for people and for gbfleet's guidance, not a chooser: nothing here
   budget left; routing decisions show what the router did with the headroom over 7 days; the
   review reserve is kept back so review is not starved by build.
 
+## Review misses
+
+A sign-off counts as a missed bug only when a later bug is tied to the work signed off: it names
+the ticket (title, description, or a `found_during` / `fixes` link), or its fix changes the same
+function (a shared `file::symbol` touchpoint). A bug that only shares a file is shown as
+"not known". The F2 miss rate leaves "not known" out of both the rate and `n`, and the cell
+shows its count separately. The nightly pass works stored checks out again with this rule, and
+running it twice changes nothing.
+
 ## Preferences
 
 Your profile (excluded harnesses) saves as your default; a project override or policy (per-item,

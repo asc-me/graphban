@@ -121,7 +121,7 @@ REVIEW_WINDOW_DAYS = 14
 WITHDRAWAL_DAYS = 90
 
 SAMPLED = ("first_choice", "fallback", "explicit", "unknown", "probe")
-REVIEW_KINDS = ("miss", "false_bounce", "confirmed", "withdrawn")
+REVIEW_KINDS = ("miss", "false_bounce", "confirmed", "withdrawn", "not_known")
 PROBE_TRIGGERS = ("new_row", "version_change")
 #: D11's contribution field set. Criterion 31 adds `probe` (the sampling count) and
 #: nothing else — no path, item, reviewer or repository name.
@@ -2909,9 +2909,47 @@ def _is_not_a_bug(item) -> bool:
 
 
 def _touch_overlap(a, b) -> bool:
-    left = {_norm_path(p) for p in (a or []) if isinstance(p, str) and p.strip()}
-    right = {_norm_path(p) for p in (b or []) if isinstance(p, str) and p.strip()}
+    # `file::symbol` touchpoints overlap on the file; whether the function matches is
+    # `_bug_tied`'s question (GRPH-3705).
+    left = {_norm_path(p).partition("::")[0] for p in (a or []) if isinstance(p, str) and p.strip()}
+    right = {_norm_path(p).partition("::")[0] for p in (b or []) if isinstance(p, str) and p.strip()}
     return bool(left & right)
+
+
+def _symbols(touchpoints) -> set[tuple[str, str]]:
+    """`file::symbol` touchpoints (the code graph's node paths) as (file, symbol) pairs."""
+    out = set()
+    for p in touchpoints or []:
+        if isinstance(p, str) and "::" in p:
+            f, _, sym = _norm_path(p).partition("::")
+            if f and sym.strip():
+                out.add((f, sym.strip()))
+    return out
+
+
+def _names_item(bug, item_id: str) -> bool:
+    text = f"{getattr(bug, 'title', '') or ''}\n{getattr(bug, 'description', '') or ''}"
+    return re.search(rf"(?<![\w-]){re.escape(item_id)}(?![\w])", text) is not None
+
+
+def _bug_tied(db: Session, item, bug) -> bool:
+    """GRPH-3705: a later bug counts against a sign-off only when it is tied to that work.
+
+    Tied = the bug names the ticket (title, description, or a found_during / fixes link),
+    or its fix changes the same function (a shared `file::symbol` touchpoint). Sharing a
+    file is not enough: that is "not known", never a miss.
+    """
+    from app.models import Link
+
+    if _names_item(bug, item.id):
+        return True
+    if _symbols(item.touchpoints) & _symbols(bug.touchpoints):
+        return True
+    return db.scalar(select(Link.id).where(
+        Link.project_id == item.project_id,
+        Link.type.in_(("found_during", "fixes")),
+        ((Link.a == bug.id) & (Link.b == item.id)) | ((Link.a == item.id) & (Link.b == bug.id))
+    ).limit(1)) is not None
 
 
 def _red_sabotage(item) -> bool:
@@ -3723,11 +3761,19 @@ def _on_bug_event(db: Session, bug) -> None:
             Item.id != bug.id)).all()
     if not rows:
         return
+    items = {i.id: i for i in db.scalars(select(Item).where(
+        Item.id.in_({c.item_id for c, _ in rows})))}
     classification = db.scalar(select(WorkClassification).where(
         WorkClassification.item_id == bug.id))
     unrelated = classification is not None and classification.outcome == "unrelated"
     for check, touchpoints in rows:
         if not _touch_overlap(touchpoints, bug.touchpoints):
+            continue
+        if check.item_id not in items or not _bug_tied(db, items[check.item_id], bug):
+            # Only the file is shared: the reviewer is not known to have missed this.
+            if check.kind == "confirmed":
+                check.kind = "not_known"
+                check.checked_at = _now()
             continue
         # Withdrawal recomputes within 90 days of the verdict (criterion 30).
         verdict_at = _aware(check.verdict_at)
@@ -3776,6 +3822,7 @@ def _recompute_check(db: Session, check) -> None:
     bugs = [b for b in db.scalars(select(Item).where(
         Item.project_id == check.project_id, Item.id != item.id)).all() if _is_bug_item(b)]
     matched = None
+    shared_file = False
     for bug in bugs:
         if not _touch_overlap(item.touchpoints, bug.touchpoints):
             continue
@@ -3785,11 +3832,24 @@ def _recompute_check(db: Session, check) -> None:
         delta = filed_at - verdict_at
         if delta < timedelta(0) or delta > timedelta(days=REVIEW_WINDOW_DAYS):
             continue
+        if not _bug_tied(db, item, bug):
+            shared_file = True
+            continue
         matched = bug
         break
     if matched is None:
-        if now - verdict_at > timedelta(days=REVIEW_WINDOW_DAYS) and check.kind not in (
-                "miss", "withdrawn"):
+        # A stored miss that rested on a shared file alone is worked out again (GRPH-3705);
+        # a withdrawn one stays withdrawn. Running this twice lands on the same kind.
+        if check.kind == "miss" and check.contradicted_by and (now - verdict_at) <= timedelta(
+                days=WITHDRAWAL_DAYS):
+            check.kind = "not_known" if shared_file else "confirmed"
+            check.unconfirmed = False
+            check.contradicted_by = None
+        elif shared_file and check.kind in ("confirmed", "not_known"):
+            check.kind = "not_known"
+            check.unconfirmed = False
+        elif now - verdict_at > timedelta(days=REVIEW_WINDOW_DAYS) and check.kind not in (
+                "miss", "withdrawn", "not_known"):
             check.kind = "confirmed"
             check.unconfirmed = False
         check.checked_at = now
@@ -3841,7 +3901,7 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
                 "checked": 0, "bounced": 0, "signed_off": 0,
                 "false_bounce": 0, "bounce_confirmed": 0, "unclassified": 0,
                 "miss": 0, "miss_unconfirmed": 0, "signoff_confirmed": 0,
-                "members": [],
+                "not_known": 0, "members": [],
             })
             if raw not in cell["members"]:
                 cell["members"].append(raw)
@@ -3862,6 +3922,8 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
                     cell["miss"] += 1
                 elif check.kind == "confirmed":
                     cell["signoff_confirmed"] += 1
+                elif check.kind == "not_known":
+                    cell["not_known"] += 1
 
     out = []
     for (vendor, model, cap, band), cell in sorted(buckets.items()):
@@ -3891,6 +3953,8 @@ def review_cells(db: Session, project_ids: list[str]) -> list[dict]:
             "f2": {"rate": miss_rate, "n": recall_den,
                    "miss": cell["miss"], "miss_unconfirmed": cell["miss_unconfirmed"],
                    "confirmed": cell["signoff_confirmed"],
+                   # Left out of the rate and of n: a shared file alone is not a miss.
+                   "not_known": cell["not_known"],
                    "label": "by touchpoint overlap"},
             "f3": {"unclassified": unclassified, "n": bounced,
                    "other": cell["unclassified"]},

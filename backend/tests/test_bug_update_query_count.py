@@ -124,7 +124,8 @@ def test_verdicts_for_a_filed_bug(db, proj, ago, change, expected):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id, ago=ago).id
     db.commit()
-    kw = {"touchpoints": [PATH], "tags": ["bug"], "status": "next", **change}
+    kw = {"touchpoints": [PATH], "tags": ["bug"], "status": "next",
+          "description": f"caused by {item.id}", **change}
     done = kw.pop("status") == "done"
     bug_id = items_svc.create_item(db, title="a bug", project_id=proj, status="next", **kw).id
     if done:
@@ -136,7 +137,7 @@ def test_later_changes_to_the_bug_update_the_check(db, proj):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id).id
     db.commit()
-    bug_id = _bug(db, proj, touchpoints=["backend/elsewhere.py"]).id
+    bug_id = _bug(db, proj, description=f"caused by {item.id}", touchpoints=["backend/elsewhere.py"]).id
     assert _state(db, check_id) == ("confirmed", False)
     items_svc.update_item(db, bug_id, touchpoints=[PATH])
     assert _state(db, check_id) == ("miss", True)
@@ -150,7 +151,7 @@ def test_an_unrelated_classification_withdraws(db, proj):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id).id
     db.commit()
-    bug = _bug(db, proj)
+    bug = _bug(db, proj, description=f"caused by {item.id}")
     db.add(WorkClassification(item_id=bug.id, prd_id="p", outcome="unrelated",
                               reasoning="r", confidence=0.9, graded_by="t"))
     db.commit()
@@ -184,7 +185,8 @@ def test_signing_off_a_bug_confirms_its_miss(client, auth, db, proj):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id).id
     db.commit()
-    bug_id = items_svc.create_item(db, title="a bug", project_id=proj, status="next",
+    bug_id = items_svc.create_item(db, title="a bug", description=f"caused by {item.id}",
+                                   project_id=proj, status="next",
                                    tags=["bug"], touchpoints=[PATH]).id
     builder = s3._agent(client, key, "builder", capabilities={"vendor": "a", "model": "m"})
     assert items_svc.claim_item(db, bug_id, builder) is not None
@@ -208,7 +210,7 @@ def test_classifying_a_bug_unrelated_withdraws(db, proj, monkeypatch):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id).id
     db.commit()
-    bug = _bug(db, proj)
+    bug = _bug(db, proj, description=f"caused by {item.id}")
     prd = prd_svc.create_prd(db, title="goal", project_id=proj)
     bug.prd_id, bug.status = prd.id, "done"
     db.commit()
