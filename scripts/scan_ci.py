@@ -261,8 +261,10 @@ FLEET_READERS = {
     # `rulings`: the ruling-wanted watcher's whole start against the real server (GRPH-3110).
     # `red_hold_bounce`: the real server's held row through the drain's CI gate (GRPH-3211).
     # `arbiter_model`: the server's grant-harness copy against the watcher's (GRPH-3428).
+    # `spec_review_waiting`: the design-review prompt the waiting test pins (GRPH-3469).
     "fleet/src/gbfleet/watcher.py": ("deploy_docs", "outside_review", "rulings",
-                                     "red_hold_bounce", "arbiter_model"),
+                                     "red_hold_bounce", "arbiter_model",
+                                     "spec_review_waiting"),
     "fleet/src/gbfleet/until_merge.py": ("red_hold_bounce", *_GROUP_TRIAL),
     "fleet/src/gbfleet/until_review.py": ("red_hold_bounce",),
     # `until_merge.trial_cycle` plans with the scheduler, replays heads through worktree's

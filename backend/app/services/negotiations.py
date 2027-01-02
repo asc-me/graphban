@@ -13,14 +13,21 @@ Rules:
 - When every kept clause is agreed the state is `ready_to_sign`.
 - Removing the link stops an open negotiation and keeps its rows (`stop_for_link`).
 - `rounds` counts stored turns, for the limits a later ticket sets.
+- A live link whose "agree a contract" choice is on gets a negotiation (`begin_for_link`). It
+  is `waiting_for_work` until `shared_work.find` lists something, then `running` with the
+  linking (`from`) side first. A contract already on the link becomes the first clauses,
+  already agreed, so only changes are discussed (GRPH-3669). `recheck_project` is the one
+  hook the ticket, PRD, dependency and PRD-join writers call.
 """
 # area: core
 from __future__ import annotations
 
+import logging
+import re
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -72,6 +79,99 @@ def start(db: Session, *, link_id: str, first_side: str = "from",
         db.rollback()
         raise Validation("this link already has an open negotiation") from None
     return neg
+
+
+_BULLET = re.compile(r"(?:[-*+]|\d+[.)])\s+(.*)")
+
+
+def contract_rules(body: str) -> list[str]:
+    """The rules of a contract text: its list items, else its paragraphs. Headings are not rules."""
+    bullets: list[list[str]] = []
+    paragraphs: list[str] = []
+    for block in re.split(r"\n\s*\n", body or ""):
+        para: list[str] = []
+        in_list = any(_BULLET.match(ln.strip()) for ln in block.splitlines())
+        for line in (ln.strip() for ln in block.splitlines()):
+            if not line or line.startswith("#"):
+                continue
+            m = _BULLET.match(line)
+            if m:
+                bullets.append([m.group(1).strip()])
+            elif bullets and in_list:
+                bullets[-1].append(line)
+            else:
+                para.append(line)
+        if para:
+            paragraphs.append(" ".join(para))
+    rules = [" ".join(b) for b in bullets]
+    return rules or paragraphs
+
+
+def _seed_from_contract(db: Session, neg: ContractNegotiation, link: ProjectLink) -> None:
+    from app.services import documents as documents_svc
+    from app.services import project_links as links_svc
+
+    doc = links_svc.load_contract(db, link, missing="soft")
+    if doc is None:
+        return
+    neg.base_contract_version = str(doc.version)
+    for position, text in enumerate(contract_rules(documents_svc.body_text(doc)), start=1):
+        db.add(ContractClause(
+            negotiation_id=neg.id, position=position, text=text, written_by_side="to",
+            state="agreed", accepted_by=list(SIDES)))
+
+
+def begin_for_link(db: Session, link: ProjectLink) -> ContractNegotiation | None:
+    """The link's open negotiation, made if it has none. None when the link is not live or
+    its contract choice is off. Commits only when it makes one."""
+    if link.removed_at is not None or not link.is_live or not link.agree_contract:
+        return None
+    neg = open_negotiation(db, link.id)
+    if neg is not None:
+        return neg
+    try:
+        neg = ContractNegotiation(
+            id=f"neg_{uuid.uuid4().hex[:12]}", link_id=link.id, state="waiting_for_work",
+            turn_side="from", created_at=_now(), updated_at=_now())
+        db.add(neg)
+        db.flush()
+        _seed_from_contract(db, neg, link)
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        return open_negotiation(db, link.id)
+    return neg
+
+
+def check_link(db: Session, link: ProjectLink) -> ContractNegotiation | None:
+    """Begin the link's negotiation if needed, and move a waiting one to running when there
+    is shared work. The linking side goes first."""
+    neg = begin_for_link(db, link)
+    if neg is None or neg.state != "waiting_for_work":
+        return neg
+    from app.services import shared_work
+
+    if shared_work.find(db, link):
+        neg.state, neg.turn_side, neg.updated_at = "running", "from", _now()
+        db.commit()
+    return neg
+
+
+def recheck_project(db: Session, project_id: str) -> None:
+    """Called after a ticket or PRD is made or its text changes, or a dependency or PRD join
+    is made. One query for a project with no live link that agrees a contract. Never raises:
+    the write it follows is already committed."""
+    try:
+        links = list(db.scalars(select(ProjectLink).where(
+            ProjectLink.removed_at.is_(None), ProjectLink.consent == "live",
+            ProjectLink.agree_contract.is_(True),
+            or_(ProjectLink.from_project_id == project_id,
+                ProjectLink.to_project_id == project_id))))
+        for link in links:
+            check_link(db, link)
+    except Exception:  # noqa: BLE001 - a hook must not fail the write it follows
+        db.rollback()
+        logging.getLogger(__name__).exception("negotiation recheck failed for %s", project_id)
 
 
 def clauses(db: Session, negotiation_id: str) -> list[ContractClause]:
