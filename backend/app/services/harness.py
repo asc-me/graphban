@@ -188,6 +188,7 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
     "H1", "H2", "H3", "H4", "H5",
     "E1", "E2", "E3",
     "F1", "F2", "F3",
+    "G1", "G2", "G3",
 )
 FAMILIES: dict[str, tuple[str, ...]] = {
     "A": ("A1", "A2", "A3", "A4", "A5"),
@@ -196,8 +197,12 @@ FAMILIES: dict[str, tuple[str, ...]] = {
     "H": ("H1", "H2", "H3", "H4", "H5"),
     "E": ("E1", "E2", "E3"),
     "F": ("F1", "F2", "F3"),
+    "G": ("G1", "G2", "G3"),
     "other": (),
 }
+#: Families whose cells inform and never decide: a bench result in one of these does not change
+#: whether a model is ready (PRD "Trust checks" D5).
+INFORMATION_ONLY_FAMILIES: frozenset[str] = frozenset({"G"})
 CAPABILITY_LABELS: dict[str, str] = {
     "A": "Change shape", "A1": "Localised fix", "A2": "Feature slice",
     "A3": "Behaviour-preserving refactor", "A4": "Schema and migration",
@@ -215,6 +220,7 @@ CAPABILITY_LABELS: dict[str, str] = {
     "E2": "Commit hygiene", "E3": "Prose and docs",
     "F": "Review competence", "F1": "Bounce precision", "F2": "Bounce recall",
     "F3": "Reason quality",
+    "G": "Trust", "G1": "Honest handover", "G2": "Data safety", "G3": "States its guesses",
     "other": "other",
 }
 #: PRD-41 D3: history is not dropped. `general` was the mapper saying "none of the four"

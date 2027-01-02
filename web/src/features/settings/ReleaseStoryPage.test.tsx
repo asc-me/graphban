@@ -146,3 +146,67 @@ it("never shows another release's notes for an older release", () => {
     expect(page.textContent).not.toContain("LATEST NOTES");
   });
 });
+
+it("titles the page, colours Better blue and offers plain notes as a button", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([card(1, { group: "Better" })]) });
+  expect(await screen.findByTestId("story-title")).toHaveTextContent("What’s new in v");
+  expect(screen.getByText("Better", { selector: "span" }).className).toContain("text-op-accent");
+  expect(screen.getByRole("button", { name: "Plain text notes" })).toBeTruthy();
+});
+
+it("opens a card into a sheet with its facts and returns focus on close", async () => {
+  show({ state: "present", tag: "v", linked: true,
+    story: story([card(7, { prd: "GRPH-P1", model: "sonnet", send_backs: 0, how_it_helps: "saves time" })]) });
+  const opener = await screen.findByRole("button", { name: "Card 7" });
+  opener.focus();
+  await userEvent.click(opener);
+  const sheet = await screen.findByRole("dialog");
+  expect(sheet).toHaveTextContent("saves time");
+  expect(sheet).toHaveTextContent("GRPH-P1");
+  expect(sheet).toHaveTextContent("sonnet");
+  expect(sheet).toHaveTextContent("Passed review the first time");
+  expect(sheet.querySelector("a")?.getAttribute("href")).toBe("/triage?item=GRPH-7");
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+  await userEvent.click(opener);
+  await userEvent.click(await screen.findByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+});
+
+it("shows the ticket id as text on a server that does not hold it", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([card(8)]) });
+  await userEvent.click(await screen.findByRole("button", { name: "Card 8" }));
+  expect((await screen.findByRole("dialog")).querySelector("a")).toBeNull();
+});
+
+function showTry(cards: StoryCard[], running: string, role = "admin") {
+  vi.spyOn(api, "updateCheck").mockResolvedValue({ state: "current", running: { version: running, git_sha: "x" },
+    latest: null } as never);
+  vi.spyOn(api, "me").mockResolvedValue({ id: "u1" } as never);
+  show({ state: "present", tag: "v", linked: false, story: { ...story(cards), release: "2027.01.2" } });
+  void role;
+}
+
+it("shows How it helps on every card and opens it", async () => {
+  showTry([card(1, { large: true })], "2027.01.2");
+  await userEvent.click(await screen.findByTestId("how-it-helps"));
+  expect(await screen.findByTestId("story-sheet")).toBeInTheDocument();
+});
+
+it("Try it out: absent before the release, present on it, nothing without a place", async () => {
+  showTry([card(1, { try_it: "page:tracker" }), card(2)], "2027.01.1");
+  expect(await screen.findByTestId("try-it-later")).toHaveTextContent("Available after installing");
+  expect(screen.queryByTestId("try-it")).toBeNull();
+  cleanup();
+  showTry([card(1, { try_it: "page:tracker" }), card(2)], "2027.01.2");
+  expect(await screen.findByTestId("try-it")).toHaveAttribute("href", "/tracker");
+  expect(screen.queryAllByTestId("try-it")).toHaveLength(1);
+});
+
+it("an opened card says who measured it, only when the file holds it", async () => {
+  const picture = { template: "before_after_bars" as const, values: { before: 3, after: 1, measured_by: "Sam", measured_on: "50 tickets" } };
+  showTry([card(1, { picture })], "2027.01.2");
+  await userEvent.click(await screen.findByTestId("how-it-helps"));
+  expect(await screen.findByTestId("story-measured")).toHaveTextContent("Measured by Sam on 50 tickets.");
+});

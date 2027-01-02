@@ -129,11 +129,11 @@ def test_one_red_component_makes_the_whole_check_red(tmp_path):
     assert V.run_check(repo, "HEAD", check)[0] == V.FAIL
 
 
-def test_template_quick_sample_covers_every_leaf_in_at_most_seven_tasks():
+def test_template_quick_sample_covers_every_leaf_in_at_most_eight_tasks():
     from gbfleet.bench import suite as S
 
     tpl = S.load(S.template_manifest())
-    assert 0 < len(S.quick_tasks(tpl)) <= 7
+    assert 0 < len(S.quick_tasks(tpl)) <= 8
     assert S.quick_problems(tpl) == []
 
 
@@ -166,7 +166,8 @@ def _truncate_suite(**over):
 def test_template_build_tasks_each_carry_a_literal_implementation():
     from gbfleet.bench import suite as S
 
-    builds = [t for t in S.load(S.template_manifest()).tasks if t.kind == "build"]
+    builds = [t for t in S.load(S.template_manifest()).tasks
+              if t.kind == "build" and t.missing_rule is None]
     assert builds and all(t.literal for t in builds)
     for t in builds:
         mods = [p for p in t.touchpoints if not p.startswith("tests/")]

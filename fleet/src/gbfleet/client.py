@@ -198,6 +198,10 @@ ARBITER_WANTED_PATH = "/api/arbiter/wanted"
 ARBITER_STARTS_PATH = "/api/arbiter/starts"
 ARBITER_SERVER_TRIES_PATH = "/api/arbiter/tries"
 ARBITER_WATCHER_PATH = "/api/arbiter/watcher"
+#: The same key's contract-negotiation routes (GRPH-3675, GRPH-3676).
+ARBITER_TURNS_PATH = "/api/arbiter/turns"
+ARBITER_TURN_STARTS_PATH = "/api/arbiter/turns/starts"
+ARBITER_TURN_TRIES_PATH = "/api/arbiter/turns/tries"
 
 #: A repository's contribution setting and the watcher's target-read report (GRPH-3556, P170).
 #: The project id is part of the path, so `_post` admits the report by its shape, like the
@@ -1835,6 +1839,27 @@ class Graphban:
         if reset_at:
             body["reset_at"] = reset_at
         return self._arbiter_server_call("POST", ARBITER_SERVER_TRIES_PATH, body)
+
+    def get_arbiter_turns(self) -> dict:
+        """`{max_running, model, turns: [...]}`: negotiation turns with no agent (GRPH-3675)."""
+        return self._arbiter_server_call("GET", ARBITER_TURNS_PATH)
+
+    def post_arbiter_turn_start(self, *, negotiation: str, side: str, round: int,
+                                machine: str = "", model: str = "", harness: str = "") -> dict:
+        """Ask to start one agent on a negotiation turn: the server records the start and makes
+        the seat and the side's negotiation key in one transaction. A 409 is "not now"."""
+        return self._arbiter_server_call("POST", ARBITER_TURN_STARTS_PATH, {
+            "negotiation": negotiation, "side": side, "round": round,
+            "machine": machine or None, "model": model or None, "harness": harness or None})
+
+    def post_arbiter_turn_try(self, *, start_id: str, ended: str, detail: str = "",
+                              reset_at: str = "") -> dict:
+        """How a negotiation agent ended (`exited`, `timed_out`, `failed_to_start`,
+        `out_of_quota`, `signed_out`)."""
+        body = {"start_id": start_id, "ended": ended, "detail": detail}
+        if reset_at:
+            body["reset_at"] = reset_at
+        return self._arbiter_server_call("POST", ARBITER_TURN_TRIES_PATH, body)
 
     def put_arbiter_watcher(self, *, machine: str, model: str = "",
                             check_every_seconds: int = 0) -> dict:

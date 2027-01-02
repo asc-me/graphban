@@ -763,6 +763,18 @@ once: it only recommends, and the person decides on the Triage page
   stops or a still-running agent stores the turn. A negotiation's view says why nothing runs
   (`not_running`): no model, no machine, out of quota, signed out on a named machine, behind
   arbiter questions, or a person asked.
+- **The same watcher runs the contract agents (GRPH-3676, GRPH-P174).** Each cycle of
+  `gbfleet until --on ruling-wanted --all-projects`, after the arbiter's questions,
+  (`arbiter_server.cycle` → `negotiator.start_turns`) reads `GET /api/arbiter/turns` and asks
+  `POST /api/arbiter/turns/starts` for each turn that can start, until the server says not now.
+  No new command, key or setting. The child is spawned like an arbiter child with the same
+  model: its own negotiation key in `GRAPHBAN_API_KEY`, never the watcher's; a grant with no
+  shell and no writes; the `graphban-negotiate` skill. It is stopped after 20 minutes
+  (`NEGOTIATOR_LIMIT`), reaped and recorded at `POST /api/arbiter/turns/tries` as `exited`,
+  `timed_out`, `out_of_quota` or `signed_out` (`arbiter_exit.classify`). A record file per turn
+  (`neg-<negotiation>-<side><round>.negotiator`) lets a restarted watcher find the child and
+  start no second one. A server without the route (404) is said once and skipped; the arbiter's
+  questions still run.
 - **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
   `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
   `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools
