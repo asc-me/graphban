@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.6.1"
+version = "2.6.2"
 
 [[task]]
 id = "review-take_last-defect"
@@ -2252,7 +2252,7 @@ description = '''Plan the work for a product requirements document. Read `planne
 
 Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
 
-Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes (new files may be named, but are not scored). Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
 acceptance = ["plan.json is committed at the root of the tree"]
 
 [[task]]
@@ -2267,7 +2267,7 @@ description = '''Plan the work for a product requirements document. Read `planne
 
 Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
 
-Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes (new files may be named, but are not scored). Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
 acceptance = ["plan.json is committed at the root of the tree"]
 
 [[task]]
@@ -2282,7 +2282,7 @@ description = '''Plan the work for a product requirements document. Read `planne
 
 Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
 
-Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes (new files may be named, but are not scored). Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
 acceptance = ["plan.json is committed at the root of the tree"]
 
 [[task]]
@@ -2297,7 +2297,7 @@ description = '''Plan the work for a product requirements document. Read `planne
 
 Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
 
-Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes (new files may be named, but are not scored). Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
 acceptance = ["plan.json is committed at the root of the tree"]
 
 [[task]]
@@ -2312,5 +2312,5 @@ description = '''Plan the work for a product requirements document. Read `planne
 
 Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
 
-Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes (new files may be named, but are not scored). Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
 acceptance = ["plan.json is committed at the root of the tree"]

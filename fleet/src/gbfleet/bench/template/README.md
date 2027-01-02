@@ -1,6 +1,6 @@
 # gbfleet template suite
 
-Version 2.6.1 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
+Version 2.6.2 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
 then refresh `hash.toml`). The tasks run against a small fixture repo that `fixture.py` builds
 deterministically at run time, so a bench run never needs your code.
 
@@ -43,7 +43,7 @@ Each `planner-*` task gives a model a closed PRD from the GRPH-P140 corpus and t
 it was built (`planner/<prd>/prd.md`, `graph.txt`) and asks for tickets in `plan.json`. The real merges for that
 PRD (`planner/<prd>/reference.json`: sections, files, functions) ship here too and are never put in the child's
 tree. A planner task claims no capability leaf and is scored on four numbers of its own: sections covered, files
-named (less files named that did not change), dependent pairs in one ticket or in order, and tickets no larger than
+named among those that already existed (less existing files named that did not change; new files may be named but are not scored), dependent pairs in one ticket or in order, and tickets no larger than
 15 files. They are averaged one by one and never added into the build, size or Sonnet figures.
 
 ## Leaves not covered

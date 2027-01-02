@@ -12,8 +12,9 @@ numbers stands alone; there is no combined planner score.
                   "files": ["path", ...], "depends_on": ["T0", ...]}]}
 
 - coverage: share of the PRD's buildable sections that some ticket names.
-- files: share of the changed files that some ticket names, less the share of named files that
-  did not change (never below 0).
+- files: share of the changed files that existed when the PRD was written (the paths in
+  `graph.txt`) that some ticket names, less the share of named existing files that did not change
+  (never below 0). A named path that is not in `graph.txt` neither helps nor hurts.
 - order: share of dependent pairs of work that are in one ticket or in order. Two pieces of work
   are dependent when the merges that did them changed the same function; the merge that came
   first has to be first.
@@ -170,8 +171,8 @@ def _coverage(tickets, ref: Reference) -> float:
 
 
 def _files(tickets, ref: Reference) -> float:
-    named = {f for t in tickets for f in t.files}
-    changed = ref.changed
+    named = ref.existing(f for t in tickets for f in t.files)
+    changed = ref.existing(ref.changed)
     recall = _ratio(len(named & changed), len(changed))
     wrong = len(named - changed) / len(named) if named else 0.0
     return max(0.0, recall - wrong)
@@ -206,13 +207,20 @@ def _tickets_of(piece: Piece, tickets, ref: Reference) -> set[str]:
     written count, since a planner cannot know the names of new ones. First the tickets naming a
     file only that piece changed (so a split ticket is still found and a wide ticket is not taken
     for every piece sharing one of its files). With no such file, the tickets for the piece's
-    section naming the most of its existing files; if none name any, the tickets for its section."""
+    section naming the most of its existing files; if none name any, the tickets for its section.
+    When no ticket is labelled with the piece's section (one ticket holding the work of two
+    sections), the tickets naming the most of its existing files, whatever their section."""
     mine = ref.existing(piece.files)
     others = ref.existing(f for p in ref.pieces if p.id != piece.id for f in p.files)
     own = mine - others
     if own:
         return {t.id for t in tickets if own & set(t.files)}
     in_section = [t for t in tickets if _same_section(t.section, piece.section)]
+    if not in_section:
+        counts = {t.id: len(set(t.files) & mine) for t in tickets}
+        best = max(counts.values(), default=0)
+        return ({tid for tid, n in counts.items() if n == best} if best
+                else {t.id for t in tickets})
     counts = {t.id: len(set(t.files) & mine) for t in in_section}
     best = max(counts.values(), default=0)
     if best:
@@ -279,7 +287,8 @@ def description(prd: str) -> str:
         'heading the ticket builds>", "files": ["paths the ticket changes or adds"], '
         '"depends_on": ["ids of tickets that must be done first"]}]}.\n\n'
         "Give every section that asks for something to be built at least one ticket. Name the "
-        "files each ticket changes, and name only files it changes. Put a ticket after the "
+        "files each ticket changes, and name only files it changes (new files may be named, but are "
+        "not scored). Put a ticket after the "
         "tickets whose work it builds on. Keep each ticket to no more than "
         f"{LARGE_MAX_FILES} files; split a bigger one into tickets in order. You are not scored "
         "on how many tickets you write.")

@@ -121,14 +121,44 @@ def test_wrong_order_is_a_miss_for_that_pair_only():
     assert pairs >= 2
 
 
-def test_files_number_never_goes_below_zero_and_penalises_invented_files():
+def test_files_number_never_goes_below_zero_and_ignores_paths_not_in_the_graph():
     ref = ref_of("GRPH-P143")
     bad = [planner.Ticket("T1", ref.sections[0], ("nope/a.py", "nope/b.py"))]
     assert planner.score_plan(bad, ref)["files"] == 0.0
     plan = list(planner.reference_plan(ref))
     extra = dataclasses.replace(plan[0], files=plan[0].files + ("invented.py",))
-    got = planner.score_plan([extra, *plan[1:]], ref)["files"]
-    assert 0 < got < 1
+    assert planner.score_plan([extra, *plan[1:]], ref)["files"] == 1.0
+
+
+@pytest.mark.parametrize("prd", PRDS)
+def test_known_files_only_plan_scores_full_marks_and_made_up_paths_change_nothing(prd):
+    ref = ref_of(prd)
+    plan = _known_only(planner.reference_plan(ref), ref)
+    assert planner.score_plan(plan, ref) == dict.fromkeys(planner.SCORE_KEYS, 1.0)
+    padded = [dataclasses.replace(t, files=t.files + (f"made/up_{t.id}.py",)) for t in plan]
+    assert planner.score_plan(padded, ref)["files"] == 1.0
+
+
+@pytest.mark.parametrize("prd", PRDS)
+def test_existing_file_that_did_not_change_or_one_left_out_lowers_files(prd):
+    ref = ref_of(prd)
+    plan = _known_only(planner.reference_plan(ref), ref)
+    spare = sorted(ref.graph - ref.changed)[0]
+    more = [dataclasses.replace(plan[0], files=plan[0].files + (spare,)), *plan[1:]]
+    assert planner.score_plan(more, ref)["files"] < 1.0
+    gone = sorted(ref.existing(ref.changed))[0]
+    fewer = [dataclasses.replace(t, files=tuple(f for f in t.files if f != gone)) for t in plan]
+    assert planner.score_plan(fewer, ref)["files"] < 1.0
+    assert planner.score_plan([planner.Ticket("T", ref.sections[0], ("x.py",))], ref)["files"] == 0.0
+
+
+@pytest.mark.parametrize("prd", PRDS)
+def test_one_ticket_for_every_changed_file_scores_full_order(prd):
+    ref = ref_of(prd)
+    one = [planner.Ticket("T1", ref.sections[0], tuple(sorted(ref.changed)))]
+    got = planner.score_plan(one, ref)
+    assert got["order"] == 1.0
+    assert got["coverage"] == pytest.approx(1 / len(ref.sections))
 
 
 def test_size_counts_tickets_not_the_number_of_them():

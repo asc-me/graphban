@@ -30,7 +30,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.6.1" and len(tpl.tasks) == 55
+    assert tpl.version == "2.6.2" and len(tpl.tasks) == 55
 
 
 def test_template_claims_only_covered_leaves_with_floor():
