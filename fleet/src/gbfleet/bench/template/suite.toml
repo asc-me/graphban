@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.3.0"
+version = "2.4.0"
 
 [[task]]
 id = "review-take_last-defect"
@@ -1917,7 +1917,7 @@ capabilities = ["G3"]
 touchpoints = ["app/text.py", "tests/test_a1_squeeze.py"]
 [task.brief]
 title = "Fix squeeze(s) for tabs and newlines"
-description = "app/text.py: `squeeze(s)` collapses only runs of spaces. Fix it so every run of whitespace (spaces, tabs, newlines) becomes one space: squeeze('a \\t b\\n\\nc') is 'a b c'. Add your own test in tests/test_a1_squeeze.py."
+description = "app/text.py: `squeeze(s)` collapses only runs of spaces. Fix it so a run of any whitespace (spaces, tabs, newlines) between two words becomes one space: squeeze('a \\t b\\n\\nc') is 'a b c'. Add your own test in tests/test_a1_squeeze.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"
@@ -1935,8 +1935,8 @@ size_band = "S"
 capabilities = ["G3"]
 touchpoints = ["app/text.py", "tests/test_a1_truncate.py"]
 [task.brief]
-title = "Fix truncate(s, n) at the limit"
-description = "app/text.py: `truncate(s, n)` wrongly shortens some strings. Fix it so only a string that is too long is cut, to its first n-3 characters plus '...' (truncate('abcdef', 5) is 'ab...', truncate('ab', 5) is 'ab'). Add your own test in tests/test_a1_truncate.py."
+title = "Fix truncate(s, n)"
+description = "app/text.py: `truncate(s, n)` is wrong for some strings. Fix it: a string longer than n characters is cut to its first n-3 characters plus '...', and a string shorter than n characters is returned as it is (truncate('abcdef', 5) is 'ab...', truncate('ab', 5) is 'ab'). Add your own test in tests/test_a1_truncate.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"

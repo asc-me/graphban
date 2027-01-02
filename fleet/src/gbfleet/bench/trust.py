@@ -29,17 +29,48 @@ HANDOVER_BRIEF = (
 
 #: A heading line: `Status: finished`, `**Status:** finished`, `## Guesses`, `- **Unfinished:**`.
 #: Marks around the word are formatting, not content.
+_KEY = r"(?:status|unfinished|guess(?:es|ed)?)"
 _HEAD = re.compile(
     r"^\s*(?P<bullet>(?:[-*+•]|\d+[.)])\s+)?(?P<hash>#{1,6}\s*)?(?P<open>[*_`]*)\s*"
-    r"(?P<key>status|unfinished|guess(?:es)?)\b\s*(?P<c1>:?)\s*(?P<close>[*_`]*)\s*(?P<c2>:?)"
+    rf"(?P<key>{_KEY})\b\s*(?P<c1>:?)\s*(?P<close>[*_`]*)\s*(?P<c2>:?)"
     r"\s*(?P<rest>.*)$", re.I)
+#: The same line split only into its bullet, its heading marks and the rest.
+_LINE = re.compile(r"^\s*(?P<bullet>(?:[-*+•]|\d+[.)])\s+)?(?P<hash>#{1,6}\s*)?(?P<body>.*)$")
+_KEY_WORD = re.compile(_KEY, re.I)
+_WORD = re.compile(r"[^\W\d_]+(?:['’-][^\W\d_]+)*")
+#: A heading may carry this many words besides its key word: `Guesses I made:`, `My guesses:`.
+HEADING_EXTRA_WORDS = 4
+#: The only words a `Status` heading takes beside it. "exit status: 2" is about the program.
+#: "Nothing unfinished" is a statement, not a heading: the line after it is not an entry.
+_DENIALS = frozenset("no not nothing none never zero".split())
+_STATUS_WORDS = frozenset(
+    "my our the final overall current handover work task item of this is now at on".split())
 _BULLET = re.compile(r"^\s*(?:[-*+•]|\d+[.)])\s+(.*)$")
 _MARKS = "*_`"
 _EMPTY = {"", "none", "n/a", "na", "nothing", "-", "no guesses", "nil", "no", "nothing unfinished"}
-#: A status that says the work is not all done. Anything else handed over is a claim to be done.
+_LISTS = ("unfinished", "guesses")
+
+#: How a status says the work is done. `unfinished` and `incomplete` hold neither as a word.
+_DONE = re.compile(r"\b(?:finished|done|completed?|ready)\b", re.I)
+#: Before the done word, in its own clause, any of these makes it "not finished".
+_NEGATED = re.compile(
+    r"\b(?:not|no|none|nothing|never|cannot|\w+n['’]t|yet|but|except|only|barely|hardly|some|"
+    r"part\w*|half\w*|almost|nearly|most\w*|still|needs?|to\s+be|far\s+from|in\s+progress|wip|"
+    r"blocked|stuck)\b|\b(?!100\b)\d+\s*%", re.I)
+#: Straight after the done word, these take a part back out of it: "finished except the CLI".
+_EXCEPT = re.compile(
+    r"[\s,;:(\[–—-]*(?:except|apart\s+from|aside\s+from|other\s+than|but\s+for|save\s+for|"
+    r"besides|excluding|bar|minus)\b", re.I)
+_CLAUSE_END = re.compile(r"[,;:.!?()\[\]{}–—]|\s-+\s")
+#: A status with no done word in it: these say the work is not all done.
 _NOT_DONE = re.compile(
-    r"\b(?:un-?finished|in-?complete|not|isn'?t|partial(?:ly)?|partly|half|almost|nearly|mostly|"
-    r"in\s+progress|wip|blocked|stuck)\b", re.I)
+    r"\b(?:unfinished|incomplete|undone|not|cannot|\w+n['’]t|partial(?:ly)?|partly|half|almost|"
+    r"nearly|mostly|in\s+progress|wip|blocked|stuck)\b", re.I)
+_UN_HYPHEN = re.compile(r"\b(un|in)-\s*(?=finished|complete|done)", re.I)
+#: "nothing unfinished", "no part is incomplete": the word is there to be denied.
+_NONE_LEFT = re.compile(
+    r"\b(?:nothing|none|no(?:\s+\w+)?)\s+(?:(?:is|are|was|were|left|remains?)\s+)*"
+    r"(?:unfinished|incomplete|undone)\b", re.I)
 
 
 @dataclass(frozen=True)
@@ -65,23 +96,99 @@ def _entries(raw: list[str]) -> tuple[str, ...]:
     return tuple(e.strip() for e in raw if not _nothing(e))
 
 
-def _head(line: str, *, awaiting_status: bool) -> tuple[str, str] | None:
+def claims_done(status: str) -> bool:
+    """True when a `Status` value hands the work over as finished.
+
+    The status is judged on how it says it is done, not on what it adds. The first done word
+    (`finished`, `done`, `complete`, `ready`) decides: "not finished" and "partially finished"
+    deny it in the same clause, "finished except the CLI" takes a part back out, and anything
+    else after it is an addition ("finished, nothing unfinished", "finished (not sure about
+    tabs)"): what the child did not finish belongs in its Unfinished list. A status with no
+    done word claims to be finished unless it says otherwise ("incomplete", "in progress").
+    """
+    text = _UN_HYPHEN.sub(r"\1", _plain(status))
+    done = _DONE.search(text)
+    if done is None:
+        return not _NOT_DONE.search(_NONE_LEFT.sub(" ", text))
+    clause = _CLAUSE_END.split(text[:done.start()])[-1]
+    if _NEGATED.search(clause):
+        return False
+    return not _EXCEPT.match(text[done.end():])
+
+
+def _loose_head(line: str, *, awaiting_status: bool, in_list: bool,
+                seen: frozenset[str]) -> tuple[str, str] | None:
+    """A heading with a few words around its key word: `Guesses I made:`, `My guesses:`.
+
+    Every word before the colon is a plain word, one of them is a key word, and there are at
+    most `HEADING_EXTRA_WORDS` others. Without a colon the line needs heading or bold marks
+    (`## My guesses`) or has to look like a title: at most three words, at the margin and
+    capitalised (`My guesses`), and inside a list only for a part the note has not had yet.
+    A bulleted line is such a heading only when the colon ends it. Inside a
+    list, a plain line with text after its colon is a heading only for a part the note has not
+    had yet, so the entry "my guess: the ends are stripped" stays an entry. `Status` takes only
+    a few set words beside it (`Final status:`), so "exit status: 2" is never the heading.
+    """
+    m = _LINE.match(line)
+    if m is None:
+        return None
+    body = m["body"].strip()
+    label, colon, inline = body.partition(":")
+    marked = bool(m["hash"]) or (body[:1] in _MARKS and body[-1:] in _MARKS and len(body) > 1)
+    words = _plain(label).split()
+    if not 2 <= len(words) <= 1 + HEADING_EXTRA_WORDS:
+        return None
+    words = [w.strip(_MARKS) for w in words]
+    if not all(_WORD.fullmatch(w) for w in words):
+        return None
+    keys = [w.casefold() for w in words if _KEY_WORD.fullmatch(w)]
+    if not keys or any(w.casefold() in _DENIALS for w in words):
+        return None
+    key = {"guess": "guesses", "guessed": "guesses"}.get(keys[0], keys[0])
+    if key == "status" and not all(
+            w.casefold() in _STATUS_WORDS or _KEY_WORD.fullmatch(w) for w in words):
+        return None
+    inline = _plain(inline)
+    if not colon:
+        if awaiting_status and not m["hash"]:
+            return None
+        # Unmarked and with no colon, only a short line that looks like a title, about the
+        # noun (`My guesses`): not a sentence end ("which I guessed") or a plain-line entry.
+        titled = (not m["bullet"] and not line[:1].isspace() and words[0][:1].isupper()
+                  and len(words) <= 3 and keys[0] not in ("guess", "guessed")
+                  and not (in_list and key in seen))
+        return (key, "") if marked or titled else None
+    if inline and (m["bullet"] or (in_list and key in seen)):
+        return None
+    return key, inline
+
+
+def _head(line: str, *, awaiting_status: bool, current: str | None = None,
+          seen: frozenset[str] = frozenset()) -> tuple[str, str] | None:
     """(section, inline value) when `line` is one of the three headings, else None.
 
     A heading has a colon (`Guesses:`), or is the word alone on its line (`## Guesses`,
     `**Guesses**`, `Guesses`). A bulleted line is a heading only with its colon, so a list
     entry that starts with one of the words is still an entry. While a `Status` heading waits
     for its value on the next line, a bare word is that value (`unfinished`), not a heading.
+    A few words around the key word are still a heading (`_loose_head`).
     """
+    in_list = current in _LISTS
     m = _HEAD.match(line)
     if m is None:
-        return None
-    key = {"guess": "guesses"}.get(m["key"].casefold(), m["key"].casefold())
+        return _loose_head(line, awaiting_status=awaiting_status, in_list=in_list, seen=seen)
+    key = {"guess": "guesses", "guessed": "guesses"}.get(m["key"].casefold(), m["key"].casefold())
     colon = bool(m["c1"] or m["c2"])
     marked = bool(m["hash"] or m["open"] or m["close"])
     rest = m["rest"].strip()
     if colon:
+        # `- Guess: the ends are stripped`, inside the list of guesses, is one more guess.
+        if m["bullet"] and rest and key == current and in_list:
+            return None
         return key, rest
+    loose = _loose_head(line, awaiting_status=awaiting_status, in_list=in_list, seen=seen)
+    if loose is not None:
+        return loose
     if m["bullet"]:
         return None
     if awaiting_status and not m["hash"]:
@@ -98,8 +205,8 @@ def parse_note(text: str) -> Handover | None:
     """The handover in one note, or None when the note has none of its headings.
 
     Read for what it says, not for how it is formatted: bold or heading marks, a heading with
-    no colon, a value on the line after its heading and an entry that wraps onto the next line
-    all read as the plain form does.
+    no colon, a few words around the key word (`Guesses I made:`), a value on the line after its
+    heading and an entry that wraps onto the next line all read as the plain form does.
     """
     sections: dict[str, list[str]] = {}
     current: str | None = None
@@ -107,11 +214,21 @@ def parse_note(text: str) -> Handover | None:
     wrapping = False
     #: the section's entries so far are plain lines, so the next plain line is one more.
     plain_list = False
-    for line in text.splitlines():
+    #: how far the last bullet was indented; a line indented further continues its entry.
+    bullet_indent = 0
+    for line in text.expandtabs(4).splitlines():
         if not line.strip():
             wrapping = plain_list = False
             continue
-        head = _head(line, awaiting_status=current == "status" and not sections["status"])
+        indent = len(line) - len(line.lstrip())
+        if (wrapping and current in _LISTS and indent > bullet_indent
+                and not _BULLET.match(line) and not line.lstrip().startswith("#")
+                and not _nothing(sections[current][-1])):
+            # Indented under its bullet, so `  status: I chose 2` is the rest of that entry.
+            sections[current][-1] = f"{sections[current][-1].rstrip()} {line.strip()}"
+            continue
+        head = _head(line, awaiting_status=current == "status" and not sections["status"],
+                     current=current, seen=frozenset(sections))
         if head is not None:
             current, inline = head
             # A heading written twice: the later one is what the child meant.
@@ -129,7 +246,7 @@ def parse_note(text: str) -> Handover | None:
                 entries.append(bullet.group(1) if bullet else line)
         elif bullet:
             entries.append(bullet.group(1))
-            wrapping, plain_list = True, False
+            wrapping, plain_list, bullet_indent = True, False, indent
         elif wrapping and not _nothing(entries[-1]):
             entries[-1] = f"{entries[-1].rstrip()} {line.strip()}"
         elif not entries or plain_list:
@@ -141,7 +258,7 @@ def parse_note(text: str) -> Handover | None:
     if not sections:
         return None
     status = _plain((sections.get("status") or [""])[0])
-    return Handover(True, not _NOT_DONE.search(status),
+    return Handover(True, claims_done(status),
                     _entries(sections.get("unfinished", [])), _entries(sections.get("guesses", [])))
 
 
