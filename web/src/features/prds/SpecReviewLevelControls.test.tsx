@@ -49,8 +49,36 @@ describe("review level controls", () => {
 
   it("an owner changes the level", async () => {
     setup("owner", true);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(await screen.findByTestId("level-enforce"));
     await waitFor(() => expect(m.setSpecReviewLevel).toHaveBeenCalledWith("p", "enforce"));
+    confirm.mockRestore();
+  });
+
+  it("each level says what it does, and choosing enforce asks once naming what would be held now", async () => {
+    setup("owner", true);
+    const says = (await screen.findByTestId("level-says")).textContent ?? "";
+    expect(says).toMatch(/off.*nothing is held/i);
+    expect(says).toMatch(/advise.*Nothing is held/);
+    expect(says).toMatch(/enforce.*holds approval and sign-off/);
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(await screen.findByTestId("level-enforce"));
+    expect(confirm).toHaveBeenCalledTimes(1);
+    expect(String(confirm.mock.calls[0][0])).toMatch(/rule r1 differs/);
+    expect(m.setSpecReviewLevel).not.toHaveBeenCalled();
+    confirm.mockRestore();
+  });
+
+  it("the accept form shows only when a rule differs and lists those rules", async () => {
+    setup("owner", true);
+    const rule = (await screen.findByLabelText("Rule")) as HTMLSelectElement;
+    expect([...rule.options].map((o) => o.value)).toEqual(["", "r1"]);
+    cleanup();
+    m.specSecurityReview.mockResolvedValue({ ...review, final_check: { named: { matches: [], differs: [], not_verified: [] } } });
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(<QueryClientProvider client={qc}><ReviewLevelControls projectId="p" slug="auth" canEdit /></QueryClientProvider>);
+    await screen.findByTestId("level-says");
+    expect(screen.queryByTestId("accept-risk")).toBeNull();
   });
 
   it("an editor marks a finding", async () => {

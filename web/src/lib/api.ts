@@ -3229,6 +3229,11 @@ export interface SpecDesignEvidence {
   todo: SpecTodo[];
   todo_count: number;
   blocking: boolean;
+  /** What the server would refuse now, read from the same functions that refuse (GRPH-3795). */
+  review_level?: "off" | "advise" | "enforce";
+  holds?: { approval: string[]; signoff: string[] };
+  differing_rules?: string[];
+  levels?: Record<string, "report" | "observe" | "enforce">;
   /** Possible causes of the gaps, with their trails (GRPH-3736). Absent on an older server. */
   causes?: SpecCause[];
 }

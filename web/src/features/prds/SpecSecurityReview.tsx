@@ -102,11 +102,16 @@ export function SpecSecurityReview({ projectId, slug }: { projectId: string; slu
 
 const RATINGS = ["right", "wrong", "not useful"] as const;
 const LEVELS = ["off", "advise", "enforce"] as const;
+const LEVEL_SAYS: Record<(typeof LEVELS)[number], string> = {
+  off: "Nothing is asked for and nothing is held.",
+  advise: "Findings are shown. Nothing is held.",
+  enforce: "An open critical or high finding, a missing required review or a rule that differs holds approval and sign-off.",
+};
 
 /** The review level with how often findings were marked right, wrong and not useful
  *  (GRPH-3477). An owner or admin changes the level or accepts the risk of a rule that
  *  differs; anyone who can edit marks a finding. A person who cannot sees no button. */
-export function ReviewLevelControls({ projectId, slug, canEdit }: { projectId: string; slug: string; canEdit: boolean }) {
+export function ReviewLevelControls({ projectId, slug, canEdit, differingRules }: { projectId: string; slug: string; canEdit: boolean; differingRules?: string[] }) {
   const level = useSpecReviewLevel(projectId);
   const review = useSpecSecurityReview(projectId, slug);
   const me = useMe();
@@ -123,7 +128,17 @@ export function ReviewLevelControls({ projectId, slug, canEdit }: { projectId: s
   const isAdmin = role === "owner" || role === "admin";
   const r = level.data.ratings;
   const findings = review.data && review.data.status !== "Not reviewed" ? review.data.findings : [];
-  const differs = review.data && review.data.status !== "Not reviewed" ? review.data.final_check?.named.differs ?? [] : [];
+  const differs = differingRules ?? (review.data && review.data.status !== "Not reviewed" ? review.data.final_check?.named.differs ?? [] : []);
+  const openHigh = findings.filter((f) => f.state === "open" && (f.severity === "critical" || f.severity === "high"));
+  const chooseLevel = (l: (typeof LEVELS)[number]) => {
+    setErr(null);
+    if (l === "enforce") {
+      const now = [...openHigh.map((f) => `open ${f.severity} finding: ${f.summary}`), ...differs.map((d) => `rule ${d} differs`)];
+      const say = now.length ? `Enforce would hold now:\n- ${now.join("\n- ")}` : "Enforce would hold nothing now.";
+      if (!window.confirm(`${say}\nSet the level to enforce?`)) return;
+    }
+    setLevel.mutate(l, { onError: fail });
+  };
   const fail = (e: unknown) => setErr(e instanceof Error ? e.message : "That was refused");
   return (
     <div data-testid="review-level" className="space-y-2 text-small">
@@ -136,9 +151,14 @@ export function ReviewLevelControls({ projectId, slug, canEdit }: { projectId: s
           {LEVELS.map((l) => (
             <button key={l} type="button" data-testid={`level-${l}`} disabled={l === level.data.level || setLevel.isPending}
               className="rounded border border-control px-2 py-0.5 disabled:opacity-50"
-              onClick={() => { setErr(null); setLevel.mutate(l, { onError: fail }); }}>{l}</button>
+              onClick={() => chooseLevel(l)}>{l}</button>
           ))}
         </div>
+      )}
+      {isAdmin && (
+        <ul className="text-muted" data-testid="level-says">
+          {LEVELS.map((l) => <li key={l}><strong>{l}</strong>: {LEVEL_SAYS[l]}</li>)}
+        </ul>
       )}
       {canEdit && findings.length > 0 && (
         <ul className="space-y-1" data-testid="rate-findings">
@@ -154,15 +174,17 @@ export function ReviewLevelControls({ projectId, slug, canEdit }: { projectId: s
           ))}
         </ul>
       )}
-      {isAdmin && (
+      {isAdmin && differs.length > 0 && (
         <form data-testid="accept-risk" className="space-y-1"
           onSubmit={(e) => {
             e.preventDefault(); setErr(null);
             accept.mutate({ rule, reason, until: new Date(until).toISOString() }, { onError: fail, onSuccess: () => { setRule(""); setReason(""); setUntil(""); } });
           }}>
           <p className="font-medium">Accept the risk of a rule that differs</p>
-          <input aria-label="Rule" list="differing-rules" value={rule} onChange={(e) => setRule(e.target.value)} className="w-full rounded border border-control px-1.5 py-0.5" />
-          <datalist id="differing-rules">{differs.map((d) => <option key={d} value={d} />)}</datalist>
+          <select aria-label="Rule" value={rule} onChange={(e) => setRule(e.target.value)} className="w-full rounded border border-control px-1.5 py-0.5">
+            <option value="">Choose a rule</option>
+            {differs.map((d) => <option key={d} value={d}>{d}</option>)}
+          </select>
           <input aria-label="Reason" value={reason} onChange={(e) => setReason(e.target.value)} className="w-full rounded border border-control px-1.5 py-0.5" />
           <input aria-label="End date" type="date" value={until} onChange={(e) => setUntil(e.target.value)} className="rounded border border-control px-1.5 py-0.5" />
           <button type="submit" disabled={!rule.trim() || !reason.trim() || !until || accept.isPending}

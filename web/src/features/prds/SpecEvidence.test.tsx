@@ -521,3 +521,46 @@ describe("Cause tags (GRPH-3736)", () => {
     expect(screen.getAllByTestId("undecided-cause")).toHaveLength(1);
   });
 });
+
+// GRPH-3795: the page says what the server holds, from `holds` and the blocking rows.
+describe("Evidence tab at each security review level", () => {
+  const held = (): SpecDesignEvidence => ({
+    ...clear(), review_level: "enforce", blocking: true,
+    holds: { approval: ["open high finding SF-1: delete is open"], signoff: ["arch: rule 'r1' differs"] },
+    levels: { security_review: "enforce" },
+    todo: [
+      { key: "approval_held", action: "Approving this spec is held", why: "open high finding SF-1", who: "person", blocking: true },
+      { key: "signoff_held", action: "Signing off work is held", why: "rule r1 differs", who: "person", blocking: true },
+      { key: "fix_labels", action: "Fix labels", why: "x", who: "agent", blocking: false },
+    ], todo_count: 3,
+  });
+
+  it("at enforce, blocking rows come first with the Blocking tag, and the line says what is held", () => {
+    render(<SpecEvidenceView ev={held()} canEdit />);
+    const rows = screen.getAllByTestId("todo-row");
+    expect(rows.map((r) => r.dataset.key)).toEqual(["approval_held", "signoff_held", "fix_labels"]);
+    expect(rows[0].textContent).toMatch(/Blocking/);
+    expect(rows[1].textContent).toMatch(/Blocking/);
+    expect(rows[2].textContent).not.toMatch(/Blocking/);
+    const line = screen.getByTestId("evidence-blocking").textContent;
+    expect(line).toMatch(/approving this spec and signing off work is held/);
+    expect(line).not.toMatch(/None of this blocks/);
+  });
+
+  it("at advise and off the line reads as it did", () => {
+    for (const level of ["advise", "off"] as const) {
+      render(<SpecEvidenceView ev={{ ...withTodo(clear(), ["fix_labels", "agent"]), review_level: level }} canEdit />);
+      expect(screen.getByTestId("evidence-blocking").textContent).toMatch(/None of this blocks/);
+      expect(screen.queryByText("Blocking")).toBeNull();
+      cleanup();
+    }
+  });
+
+  it("at enforce the security review shows Enforced, not Reports only", () => {
+    render(<SpecEvidenceView ev={held()} canEdit />);
+    const tag = screen.getByTestId("check-review").querySelector("[data-testid=level-tag]") as HTMLElement;
+    expect(tag.dataset.level).toBe("enforce");
+    expect(tag.textContent).toBe("Enforced");
+    expect(screen.getByTestId("key-enforce").textContent).toMatch(/Security review/);
+  });
+});

@@ -725,6 +725,22 @@ def _differs_holds(db: Session, project_id: str, rows, now: datetime) -> list[st
     return holds
 
 
+def differing_rules(db: Session, *, project_id: str, slug: str, commit: str | None) -> list[str]:
+    """The rules of `slug` whose newest verdict at `commit` differs and is not an accepted risk:
+    the ones a person can choose to accept (GRPH-3795)."""
+    named = (commit or "").strip()
+    if not named:
+        return []
+    now = datetime.now(timezone.utc)
+    slug = docs._spec_slug(slug)
+    rows = [row for row in db.scalars(select(SpecChangeVerdict).where(
+        SpecChangeVerdict.project_id == project_id, SpecChangeVerdict.slug == slug))
+        if items_svc.same_commit(row.commit, named)]
+    return sorted({v.get("rule", "") for s, v in _newest_per_rule(rows)
+                   if v.get("verdict") == "differs" and v.get("rule")
+                   and not _accepted(db, project_id, s, v.get("rule", ""), now)})
+
+
 NAME_THE_COMMIT = ("sign-off at enforce names the reviewed commit: pass the commit that was "
                    "checked, so differences from other commits are not held against this one")
 

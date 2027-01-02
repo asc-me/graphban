@@ -213,3 +213,46 @@ def test_signoff_without_a_commit_asks_for_one_and_lists_no_differences(db, pid)
     holds = reviews.signoff_holds(db, project_id=pid, commit=None)
     assert holds == [reviews.NAME_THE_COMMIT]
     assert not any("differs" in h for h in holds)
+
+
+# GRPH-3795: the Evidence tab reads the holds from the functions that refuse.
+def _evidence(db, pid, monkeypatch, head=FULL):
+    from app.services import spec_evidence as ev
+    from app.services import stack as stack_svc
+
+    monkeypatch.setattr(stack_svc, "project_head_sha", lambda db_, pid_: head)
+    return ev.design_evidence(db, pid, "auth-flow")
+
+
+def test_evidence_blocks_only_at_enforce_and_matches_the_refusal(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _review(db, pid, "critical")
+    _store_differs(db, pid, FULL)
+    for level in ("off", "advise"):
+        _level(db, pid, level)
+        e = _evidence(db, pid, monkeypatch)
+        assert e["blocking"] is False and e["holds"] == {"approval": [], "signoff": []}
+        assert not any(t["blocking"] for t in e["todo"])
+        assert e["levels"]["security_review"] == "report"
+    _level(db, pid, "enforce")
+    e = _evidence(db, pid, monkeypatch)
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert e["holds"]["signoff"] == reviews.signoff_holds(db, project_id=pid, commit=FULL)
+    assert e["holds"]["approval"] and e["holds"]["signoff"]
+    assert e["blocking"] is True and e["review_level"] == "enforce"
+    assert e["levels"]["security_review"] == "enforce"
+    blocking = [t["key"] for t in e["todo"] if t["blocking"]]
+    assert blocking and e["todo"][0]["blocking"]  # blocking rows come first
+    assert e["differing_rules"] == ["r1"]
+
+
+def test_evidence_differing_rules_empty_once_the_risk_is_accepted(db, pid, monkeypatch):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _store_differs(db, pid, FULL)
+    _level(db, pid, "enforce")
+    reviews.accept_verdict_risk(db, project_id=pid, slug="auth-flow", rule="r1", reason="ok",
+                                until=SOON, actor="user:u1", role="owner")
+    e = _evidence(db, pid, monkeypatch)
+    assert e["differing_rules"] == [] and e["holds"]["signoff"] == []
