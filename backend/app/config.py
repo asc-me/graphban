@@ -528,6 +528,12 @@ class Settings(BaseSettings):
     # loop — the value the test suite runs at, which drives `repo_visibility.refresh_due`.
     repo_visibility_seconds: int = 300
 
+    # How often the leader re-works stored harness review checks (GRPH-3799). The default
+    # is once a day; the first pass runs at startup so an upgrade replaces results made
+    # under an older rule without waiting a day. `0` disables the loop — the value the
+    # test suite runs at, which drives the loop and service directly.
+    review_checks_seconds: int = 86400
+
     # LLM call spans (GRPH-225). How long `llm_call_spans` rows live; 0 or negative
     # keeps everything. The table is telemetry, not the ledger — unbounded growth of
     # per-call rows is the difference between a cost panel and an ops incident.

@@ -3731,15 +3731,55 @@ def check_reviews(db: Session, project_id: str | None = None) -> int:
     """Nightly pass over the 14-day window. Recomputes every check; returns rows written."""
     from app.models import HarnessReviewCheck
 
-    stmt = select(HarnessReviewCheck)
-    if project_id:
-        stmt = stmt.where(HarnessReviewCheck.project_id == project_id)
-    rows = list(db.scalars(stmt).all())
-    links = {}
-    for pid in {r.project_id for r in rows}:
-        links.update(_bug_links(db, pid))
+    if project_id is not None:
+        return _check_project_reviews(db, project_id)
+    rows = list(db.scalars(select(HarnessReviewCheck)).all())
+    by_project: dict[str, list] = {}
     for row in rows:
-        _recompute_check(db, row, links)
+        by_project.setdefault(row.project_id, []).append(row)
+    total = 0
+    for pid, checks in by_project.items():
+        total += _check_project_reviews(db, pid, checks)
+    return total
+
+
+def check_reviews_all(db: Session) -> int:
+    """Daily pass over every project; one project failing is logged, not fatal (GRPH-3799)."""
+    from app.models import Project
+
+    project_ids = list(db.scalars(select(Project.id)).all())
+    total = 0
+    for pid in project_ids:
+        try:
+            total += _check_project_reviews(db, pid)
+            db.commit()
+        except Exception:  # noqa: BLE001 — one project must not stop the others
+            db.rollback()
+            logger.exception("harness: review checks failed for project %s", pid)
+    return total
+
+
+def _check_project_reviews(db: Session, project_id: str, rows=None) -> int:
+    """Recompute one project's checks; reads its items, links and classifications once."""
+    from app.models import HarnessReviewCheck, WorkClassification
+
+    if rows is None:
+        rows = list(db.scalars(select(HarnessReviewCheck).where(
+            HarnessReviewCheck.project_id == project_id)).all())
+    if not rows:
+        return 0
+    items = list(db.scalars(select(Item).where(Item.project_id == project_id)).all())
+    by_id = {item.id: item for item in items}
+    bugs = [item for item in items if _is_bug_item(item)]
+    links = _bug_links(db, project_id)
+    classifications = {
+        c.item_id: c for c in db.scalars(
+            select(WorkClassification).join(Item, Item.id == WorkClassification.item_id)
+            .where(Item.project_id == project_id)).all()
+    }
+    preloaded = {"items": by_id, "bugs": bugs, "classifications": classifications}
+    for row in rows:
+        _recompute_check(db, row, links, preloaded=preloaded)
     db.flush()
     return len(rows)
 
@@ -3817,14 +3857,19 @@ def _on_bug_event(db: Session, bug) -> None:
     db.flush()
 
 
-def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = None) -> None:
+def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = None,
+                     preloaded: dict | None = None) -> None:
     """Confirm, miss, false-bounce or withdraw from later events. Idempotent.
 
     `links` is the project's found_during / fixes links (`_bug_links`); a pass over many
-    checks reads them once and hands them in."""
+    checks reads them once, along with the project's items and classifications, and hands
+    them in through `preloaded`."""
     from app.models import Item, WorkClassification
 
-    item = db.get(Item, check.item_id) if check.item_id else None
+    if preloaded is not None:
+        item = preloaded["items"].get(check.item_id) if check.item_id else None
+    else:
+        item = db.get(Item, check.item_id) if check.item_id else None
     if item is None:
         return
     verdict_at = _aware(check.verdict_at) or _aware(check.checked_at) or _now()
@@ -3846,21 +3891,30 @@ def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = Non
         return
 
     # signed_off: look for a later bug on overlapping touchpoints.
-    bugs = [b for b in db.scalars(select(Item).where(
-        Item.project_id == check.project_id, Item.id != item.id)).all() if _is_bug_item(b)]
+    if preloaded is not None:
+        bugs = [b for b in preloaded["bugs"] if b.id != item.id]
+        classifications = preloaded["classifications"]
+    else:
+        bugs = [b for b in db.scalars(select(Item).where(
+            Item.project_id == check.project_id, Item.id != item.id)).all()
+                if _is_bug_item(b)]
+        classifications = None
     if links is None:
         links = _bug_links(db, check.project_id)
     matched = None
     shared_file = False
     for bug in bugs:
-        tied = _bug_tied(item, bug, links.get(bug.id))
-        if not tied and not _touch_overlap(item.touchpoints, bug.touchpoints):
-            continue
+        # Skip outside the 14-day window BEFORE matching the bug's text (GRPH-3799):
+        # most stored bugs cannot match most checks, and the regex over every bug was the
+        # slow part of the pass.
         filed_at = _aware(bug.created_at)
         if filed_at is None:
             continue
         delta = filed_at - verdict_at
         if delta < timedelta(0) or delta > timedelta(days=REVIEW_WINDOW_DAYS):
+            continue
+        tied = _bug_tied(item, bug, links.get(bug.id))
+        if not tied and not _touch_overlap(item.touchpoints, bug.touchpoints):
             continue
         if not tied:
             shared_file = True
@@ -3887,8 +3941,9 @@ def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = Non
     if (now - verdict_at) > timedelta(days=WITHDRAWAL_DAYS) and check.kind == "miss":
         check.checked_at = now
         return
-    classification = db.scalar(select(WorkClassification).where(
-        WorkClassification.item_id == matched.id))
+    classification = (classifications.get(matched.id) if classifications is not None else
+                      db.scalar(select(WorkClassification).where(
+                          WorkClassification.item_id == matched.id)))
     unrelated = classification is not None and classification.outcome == "unrelated"
     check.contradicted_by = matched.id
     if _is_not_a_bug(matched) or unrelated:
