@@ -4,15 +4,15 @@ Adds the exact preview snapshot a signed-in person approved with Send, and the t
 request the watcher opened for it. Reversible.
 
 Revision ID: 0399
-Revises: 0398
+Revises: 0399
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0399"
-down_revision: Union[str, None] = "0398"
+revision: str = "0400"
+down_revision: Union[str, None] = "0399"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
