@@ -4358,7 +4358,8 @@ def tool_take_turn(call: ToolCall) -> Any:
     key = _refuse_unless_negotiation_key(call)
     neg = neg_svc.take_turn(
         call.db, negotiation_id=key.negotiation_id, side=key.negotiation_side,
-        answers=call.args.get("answers"), new_clauses=call.args.get("new_clauses"))
+        answers=call.args.get("answers"), new_clauses=call.args.get("new_clauses"),
+        defer=call.defer)
     return {"id": neg.id, "state": neg.state, "turn_side": neg.turn_side,
             "rounds": neg.rounds}
 
@@ -4574,6 +4575,7 @@ def tool_remove_project_link(call: ToolCall) -> Any:
     link, removed = project_links_svc.remove(
         db, from_project_id=pid, to_project_id=to_id,
         agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        defer=call.defer,
     )
     payload = project_links_svc.as_dict(link)
     if removed:

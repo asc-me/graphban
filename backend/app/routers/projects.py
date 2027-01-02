@@ -226,6 +226,7 @@ def list_link_targets(
 def remove_project_link(
     project_id: str,
     link_id: str,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -243,7 +244,7 @@ def remove_project_link(
     try:
         link, removed = project_links_svc.remove(
             db, from_project_id=link.from_project_id, to_project_id=link.to_project_id,
-            user_id=user.id,
+            user_id=user.id, defer=background.add_task,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
@@ -259,7 +260,7 @@ def remove_project_link(
         try:
             other, other_removed = project_links_svc.remove(
                 db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
-                user_id=user.id)
+                user_id=user.id, defer=background.add_task)
         except Validation as e:
             raise HTTPException(422, str(e)) from e
         if other_removed:

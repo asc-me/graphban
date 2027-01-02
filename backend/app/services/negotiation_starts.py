@@ -150,7 +150,7 @@ def _tell_person(db: Session, neg: ContractNegotiation, row: NegotiationStart) -
 
 # ── Settling ──────────────────────────────────────────────────────────────────────────
 
-def settle(db: Session, now: datetime | None = None) -> int:
+def settle(db: Session, now: datetime | None = None, defer=None) -> int:
     """Close every start with no ending whose turn was stored (`taken`, no try) and give up
     those past `GIVE_UP_SECONDS` (one failure). In the caller's transaction; returns how many
     were closed."""
@@ -172,7 +172,7 @@ def settle(db: Session, now: datetime | None = None) -> int:
         n += 1
         if ending == TAKEN and neg is not None:
             nq.close_agent_failed(db, neg.id, reason="the turn was taken",
-                                  side=row.side, round=row.round)
+                                  side=row.side, round=row.round, defer=defer)
         elif ending == GAVE_UP and failures_on_turn(db, neg.id, row.round) >= MAX_FAILURES:
             _tell_person(db, neg, row)
     return n
@@ -247,10 +247,10 @@ def why_not_running(db: Session, neg: ContractNegotiation,
     return idle_reason(db, now)
 
 
-def waiting_turns(db: Session, now: datetime | None = None) -> list[dict]:
+def waiting_turns(db: Session, now: datetime | None = None, defer=None) -> list[dict]:
     """Running negotiations with no agent on the current turn, oldest first."""
     now = now or utcnow()
-    settle(db, now)
+    settle(db, now, defer=defer)
     db.commit()
     started = {r.open_slot for r in db.scalars(select(NegotiationStart).where(
         NegotiationStart.open_slot.is_not(None)))}
@@ -277,7 +277,7 @@ def waiting_turns(db: Session, now: datetime | None = None) -> list[dict]:
 # ── Starting ──────────────────────────────────────────────────────────────────────────
 
 def start_one(db: Session, *, user_id: str, negotiation_id: str, side: str, round: int,
-              machine: str = "", model: str = "", harness: str = "") -> dict:
+              machine: str = "", model: str = "", harness: str = "", defer=None) -> dict:
     """Start an agent on one turn in ONE transaction: check the shared limit under the
     arbiter's lock, record the start, make the seat and the side's negotiation key, commit.
     Any refusal or failure rolls all of it back: no seat, key or start is left, no try is used."""
@@ -286,7 +286,7 @@ def start_one(db: Session, *, user_id: str, negotiation_id: str, side: str, roun
 
     try:
         arbiter_starts._lock_starts(db)
-        settle(db)
+        settle(db, defer=defer)
         db.commit()
         arbiter_starts._lock_starts(db)  # the lock lasts one transaction
         neg = db.get(ContractNegotiation, negotiation_id)
@@ -356,7 +356,7 @@ def start_one(db: Session, *, user_id: str, negotiation_id: str, side: str, roun
 # ── How an agent ended ────────────────────────────────────────────────────────────────
 
 def record_end(db: Session, *, start_id: str, ended: str, detail: str = "",
-               reset_at: str = "") -> dict:
+               reset_at: str = "", defer=None) -> dict:
     """End a start. A stored turn closes it `taken` whatever was reported and adds no try.
     `out_of_quota` / `signed_out` pause the machine and add no try. Any other ending is one
     failure; the second on a turn tells a person once."""
@@ -392,7 +392,7 @@ def record_end(db: Session, *, start_id: str, ended: str, detail: str = "",
     db.flush()
     if row.ending == TAKEN:
         nq.close_agent_failed(db, neg.id, reason="the turn was taken",
-                              side=row.side, round=row.round)
+                              side=row.side, round=row.round, defer=defer)
     if counted and failures_on_turn(db, neg.id, row.round) >= MAX_FAILURES:
         told = _tell_person(db, neg, row)
     db.commit()

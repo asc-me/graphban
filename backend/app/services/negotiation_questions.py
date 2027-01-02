@@ -250,12 +250,17 @@ def _open_agent_failed(db: Session, neg: ContractNegotiation) -> Item | None:
 
 
 def close_agent_failed(db: Session, neg_id: str, *, reason: str,
-                       side: str | None = None, round: int | None = None) -> int:
+                       side: str | None = None, round: int | None = None,
+                       defer=None) -> int:
     """Close open failed-turn questions when the negotiation stopped or a turn was stored.
 
     A decision wait cannot go to `done` without a stored answer (P75 D7), so this records
     a system close as that answer, then completes through `items.update_item`. The close
     is not a person's `Try again`: `failures_on_turn` ignores it. `update_item` commits.
+
+    `defer` schedules the judge and the lesson extractor that `done` triggers. A request
+    handler must pass one: inline, the caller times out on a close that was recorded
+    (GRPH-3080).
     """
     from app.services import items as items_svc
     from app.services import negotiations as ng
@@ -284,7 +289,7 @@ def close_agent_failed(db: Session, neg_id: str, *, reason: str,
                       "at": ts, "at_iso": now.isoformat(), "closed": True}
         it.decision = {**(it.decision or {}), "negotiation": new_info, "answer": answer_doc}
         db.flush()
-        items_svc.update_item(db, it.id, status="done", blocker="")
+        items_svc.update_item(db, it.id, defer=defer, status="done", blocker="")
         db.flush()
         closed += 1
     return closed
