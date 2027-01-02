@@ -14,6 +14,7 @@ behaves exactly as before. This module is the only writer of those rows.
 # area: core
 from __future__ import annotations
 
+import fnmatch
 import uuid
 from datetime import datetime, timezone
 
@@ -83,14 +84,25 @@ def _branch(raw) -> str | None:
     return value or None
 
 
-def row_for(db: Session, project_id: str, repo: str) -> RepoContribution | None:
+def row_for(db: Session, project_id: str, repo: str, *,
+            for_update: bool = False) -> RepoContribution | None:
     """The stored row for one repository, or None when the repository has no setting."""
-    return db.scalar(
-        select(RepoContribution).where(
-            RepoContribution.project_id == project_id,
-            RepoContribution.repo == _key(repo),
-        )
+    query = select(RepoContribution).where(
+        RepoContribution.project_id == project_id,
+        RepoContribution.repo == _key(repo),
     )
+    if for_update:
+        # Serialise the ticket lookup and write on the setting, which exists even
+        # when there is no ticket to lock. SQLite ignores FOR UPDATE and defers
+        # taking its writer lock until the first write.
+        if db.get_bind().dialect.name == "sqlite":
+            connection = db.connection()
+            if not connection.connection.driver_connection.in_transaction:
+                connection.exec_driver_sql("BEGIN IMMEDIATE")
+        else:
+            query = query.with_for_update()
+        query = query.execution_options(populate_existing=True)
+    return db.scalar(query)
 
 
 def view(repo: str, row: RepoContribution | None = None) -> dict:
@@ -481,7 +493,7 @@ def sent_files(db: Session, project_id: str, repo: str) -> dict[str, list[str]]:
     ).all()
     out: dict[str, list[str]] = {}
     for row in rows:
-        path = str(row.path or "").strip()
+        path = row.path
         version = str(row.file_version or "").strip()
         if path and version:
             versions = out.setdefault(path, [])
@@ -500,7 +512,7 @@ def open_update_tickets(db: Session, project_id: str | None = None) -> list[Item
     query = select(Item).where(Item.status != "done")
     if project_id:
         query = query.where(Item.project_id == project_id)
-    rows = db.scalars(query).all()
+    rows = db.scalars(query.execution_options(populate_existing=True)).all()
     out: list[Item] = []
     for item in rows:
         tags = {str(tag).strip().lower() for tag in (item.tags or [])}
@@ -629,14 +641,14 @@ def _test_path(name: str) -> str:
 
 
 def _problem_touchpoints(conflict_files: list[str], failing_tests: list[str]) -> list[str]:
-    out: list[str] = []
-    for path in list(conflict_files) + [_test_path(name) for name in failing_tests]:
-        if not isinstance(path, str):
-            continue
-        value = path.strip()
-        if value and value not in out:
-            out.append(value)
-    return out
+    paths = conflict_files + [_test_path(name) for name in failing_tests]
+    return list(dict.fromkeys(path for path in paths if path))
+
+
+def matches_literal_path(area: str, path: str) -> bool:
+    """Match a declared file, directory or glob without trimming a Git filename."""
+    return (area == path or path.startswith(area.rstrip("/") + "/")
+            or fnmatch.fnmatchcase(path, area))
 
 
 def _changed_tickets(db: Session, project_id: str, files: list[str]) -> dict[str, list[dict]]:
@@ -666,10 +678,15 @@ def _changed_tickets(db: Session, project_id: str, files: list[str]) -> dict[str
 
     matching: dict[str, list] = {}
     for path in files:
-        hits = [
-            row for row in rows
-            if clustering.shared_touchpoints(list(row.touchpoints or []), [path])
-        ]
+        if path != path.strip():
+            hits = [row for row in rows if any(
+                matches_literal_path(area, path) for area in (row.touchpoints or [])
+            )]
+        else:
+            hits = [
+                row for row in rows
+                if clustering.shared_touchpoints(list(row.touchpoints or []), [path])
+            ]
         hits.sort(key=when, reverse=True)
         if hits:
             matching[path] = hits[:5]
@@ -751,20 +768,21 @@ def _problem_description(
     return "\n".join(lines) + "\n"
 
 
-def _clean_problem_list(raw, field: str) -> list[str]:
-    """Validate a report list; newlines and odd characters are kept and escaped for display."""
+def _clean_problem_list(raw, field: str, *, literal: bool = False) -> list[str]:
+    """Git paths may consist entirely of whitespace. Only trim test names."""
     if raw is None:
         return []
     if not isinstance(raw, (list, tuple, set)):
         raise Validation(f"{field} must be a list")
-    out: list[str] = []
+    out: dict[str, None] = {}
     for entry in raw:
-        if not isinstance(entry, str) or not entry.strip():
+        if not isinstance(entry, str):
             raise Validation(f"{field} entries must be non-empty strings")
-        value = entry.strip()
-        if value not in out:
-            out.append(value)
-    return out
+        value = entry if literal else entry.strip()
+        if not value:
+            raise Validation(f"{field} entries must be non-empty strings")
+        out[value] = None
+    return list(out)
 
 
 def file_update_problem(
@@ -790,7 +808,7 @@ def file_update_problem(
     from app.services import lines as lines_svc
 
     normalized_repo = _key(repo)
-    row = row_for(db, project_id, normalized_repo)
+    row = row_for(db, project_id, normalized_repo, for_update=True)
     if row is None:
         raise Validation(
             f"no contribution setting is stored for {normalized_repo}; an update problem "
@@ -817,7 +835,7 @@ def file_update_problem(
     commit = str(target_commit or "").strip()
     if not commit or len(commit) > 100 or any(ch.isspace() for ch in commit):
         raise Validation("target_commit must be one commit id")
-    conflicts = _clean_problem_list(conflict_files, "conflict_files")
+    conflicts = _clean_problem_list(conflict_files, "conflict_files", literal=True)
     tests = _clean_problem_list(failing_tests, "failing_tests")
     if not conflicts and not tests:
         raise Validation("an update problem needs a conflicting file or a failing test")
@@ -873,7 +891,7 @@ def file_update_problem(
         )
         if stale:
             items_svc.remove_touchpoints(
-                db, existing, stale, by=UPDATE_PROBLEM_TAG, planner=True)
+                db, existing, stale, by=UPDATE_PROBLEM_TAG, planner=True, literal=True)
         updated = items_svc.update_item(
             db, existing.id, title=title, description=description, touchpoints=touchpoints,
         )

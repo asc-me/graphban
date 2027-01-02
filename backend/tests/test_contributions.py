@@ -663,14 +663,18 @@ def test_sent_file_versions_are_read_per_repository(db):
         project_id="core", repo=REPO, contribution_id="c2",
         path="src/a.py", file_version="e" * 40,
     ))
+    db.add(ContributionSentFile(
+        project_id="core", repo=REPO, contribution_id="c2",
+        path=" ", file_version="f" * 40,
+    ))
     db.commit()
-    assert contrib.sent_files(db, "core", REPO) == {
+    expected = {
         "src/a.py": ["a" * 40, "e" * 40], "src/b.py": ["b" * 40],
+        " ": ["f" * 40],
     }
+    assert contrib.sent_files(db, "core", REPO) == expected
     # An address spelling reaches the same rows; another repository has none.
-    assert contrib.sent_files(db, "core", "https://github.com/Acme/App.git") == {
-        "src/a.py": ["a" * 40, "e" * 40], "src/b.py": ["b" * 40],
-    }
+    assert contrib.sent_files(db, "core", "https://github.com/Acme/App.git") == expected
     assert contrib.sent_files(db, "core", TARGET) == {}
 
 
@@ -693,6 +697,61 @@ def test_the_sent_files_migration_upgrade_and_downgrade_round_trip():
     script = ScriptDirectory(str(_BACKEND / "alembic"))
     assert script.get_revision(mod.revision) is not None
     assert mod.down_revision is None or script.get_revision(mod.down_revision) is not None
+
+
+def test_overlapping_reports_file_one_ticket(db, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from sqlalchemy import event
+
+    from app.db import SessionLocal
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    report = dict(target_repo=TARGET, target_branch="trunk", target_commit="a" * 40,
+                  conflict_files=["shared.py"])
+    lookup = contrib.open_update_tickets
+    first_read = Event()
+    competing = Event()
+
+    def report_again():
+        assert first_read.wait(timeout=10)
+        with SessionLocal() as other:
+            # Let the first request proceed once this session reaches the database lock.
+            # Without a lock, finish the entire second write before returning the stale [].
+            @event.listens_for(other.connection(), "before_cursor_execute")
+            def waiting(conn, cursor, statement, params, context, many):
+                if "FOR UPDATE" in statement or statement == "BEGIN IMMEDIATE":
+                    competing.set()
+
+            try:
+                result = contrib.file_update_problem(other, "core", REPO, **report)
+                other.commit()
+                return result
+            finally:
+                competing.set()
+
+    def overlap(session, project_id):
+        rows = lookup(session, project_id)
+        if session is db:
+            assert rows == []
+            first_read.set()
+            assert competing.wait(timeout=10)
+        return rows
+
+    monkeypatch.setattr(contrib, "open_update_tickets", overlap)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second = pool.submit(report_again)
+        first = contrib.file_update_problem(db, "core", REPO, **report)
+        db.commit()
+        other = second.result(timeout=10)
+
+    assert first["id"] == other["id"]
+    assert first["created"] and not other["created"] and not other["updated"]
+    assert [item.id for item in lookup(db, "core")] == [first["id"]]
 
 
 def test_an_update_problem_files_one_ticket_and_a_newer_commit_updates_it(db):

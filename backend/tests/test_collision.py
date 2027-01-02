@@ -1020,6 +1020,58 @@ def test_a_status_scope_keeps_that_status_and_a_blank_one_keeps_every_item(
 
 # ---- An open update maintenance ticket holds back other tickets over its files (GRPH-3563) ----
 
+def test_conflicts_keep_literal_filenames_through_reports_and_holds(db, monkeypatch):
+    from app.models import Item
+    from app.services import contributions as contrib
+    from app.services import lines as lines_svc
+
+    _no_code_hits(monkeypatch)
+    repo, target = "github.com/acme/app", "github.com/upstream/project"
+    if lines_svc.get_line(db, "core") is None:
+        lines_svc.create_line(db, "core", "Maintenance")
+    contrib.set_contribution(
+        db, "core", repo, method="fork", target_repo=target, target_branch="trunk")
+    earlier = _item(db, "Edited the space file", touchpoints=[" "])
+    earlier.status = "done"
+    db.commit()
+    files = ["shared.py", " ", " leading.py", "trailing.py "]
+    result = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=files,
+    )
+    ticket = db.get(Item, result["id"])
+    assert ticket.touchpoints == files
+    assert earlier.key in ticket.description
+    for path in files:
+        assert contrib._code_span(path) in ticket.description
+
+    items_svc.update_item(db, ticket.id, touchpoints=["builder.py"])
+    assert ticket.touchpoints == files + ["builder.py"]
+    siblings = [_item(db, f"Sibling {i}", touchpoints=[path]) for i, path in enumerate(files)]
+    separate = _item(db, "Different filename", touchpoints=["leading.py"])
+    wildcard = _item(db, "Wildcard", touchpoints=["*"])
+    holds = collision.update_ticket_holds(db, "core")
+    assert holds[0]["files"] == files + ["builder.py"]
+    for sibling in siblings:
+        assert collision.item_held_by_update_ticket(sibling, holds, repo=repo) == ticket.key
+    assert collision.item_held_by_update_ticket(separate, holds, repo=repo) == ""
+    assert collision.item_held_by_update_ticket(wildcard, holds, repo=repo) == ticket.key
+    clusters = collision.clusters_for_project(db, "core")
+    members = {i for cluster in clusters for i in cluster["items"]}
+    assert ticket.id in members
+    assert members.isdisjoint(sibling.id for sibling in siblings)
+
+    changed = ["shared.py", "trailing.py ", " new.py "]
+    second = contrib.file_update_problem(
+        db, "core", repo, target_repo=target, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=changed,
+    )
+    assert second["id"] == ticket.id
+    holds = collision.update_ticket_holds(db, "core")
+    assert set(holds[0]["files"]) == {*changed, "builder.py"}
+    assert collision.item_held_by_update_ticket(siblings[1], holds, repo=repo) == ""
+
+
 def test_an_open_maintenance_ticket_holds_back_every_ticket_over_its_files(db, monkeypatch):
     """A ticket that would edit a conflicting file is not handed out until the ticket is done."""
     from app.models import Item, Project

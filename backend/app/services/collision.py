@@ -987,8 +987,7 @@ def update_ticket_holds(db: Session, project_id: str | None) -> list[dict]:
     ).all())
     out: list[dict] = []
     for row in tickets:
-        files = [str(p).strip() for p in (row.touchpoints or [])
-                 if isinstance(p, str) and str(p).strip()]
+        files = [p for p in (row.touchpoints or []) if isinstance(p, str) and p]
         if not files:
             continue
         out.append({
@@ -1000,7 +999,8 @@ def update_ticket_holds(db: Session, project_id: str | None) -> list[dict]:
 
 
 def _update_hold_hit(item: Item, holds: list[dict],
-                     repo: str | None = None) -> tuple[dict, list[str]] | None:
+                     repo: str | None = None,
+                     areas: list[str] | None = None) -> tuple[dict, list[str]] | None:
     """The open maintenance ticket holding `item` back, with the overlapping files.
 
     A hold only covers its own repository: a README.md conflict in one repository does not
@@ -1009,18 +1009,29 @@ def _update_hold_hit(item: Item, holds: list[dict],
     too it is held conservatively, because it could be the repository the ticket names.
     """
     from app.services import fleet as fleet_svc
+    from app.services.contributions import matches_literal_path
 
     if any(item.id == hold["id"] for hold in holds):
         return None
     item_repo = repo if repo is not None else getattr(item, "repo", None)
-    areas = list(item.touchpoints or [])
+    if areas is None:
+        areas = list(item.touchpoints or [])
     for hold in holds:
         if hold["project_id"] != item.project_id:
             continue
         hold_repo = hold.get("repo")
         if hold_repo and item_repo and hold_repo != item_repo:
             continue
-        overlap = fleet_svc.areas_collide(areas, hold["files"])
+        # The general area matcher trims both sides. Keep padded Git paths
+        # distinct, including a single space, and still honor declared globs.
+        files = hold["files"]
+        literal = [path for path in files if path != path.strip()]
+        overlap = [area for area in areas if any(
+            matches_literal_path(area, path) for path in literal
+        )]
+        if not overlap:
+            regular = [path for path in files if path == path.strip()] if literal else files
+            overlap = fleet_svc.areas_collide(areas, regular)
         if overlap:
             return hold, [str(p) for p in overlap]
     return None
@@ -1051,31 +1062,19 @@ def _hold_for_update_tickets(
     the clusters (so neither the divvy nor `claim_cluster` hands it out) and named on the
     maintenance ticket's cluster with the files it holds.
     """
-    from app.services import fleet as fleet_svc
-
     if not holds:
         return clusters
-    ticket_ids = {hold["id"] for hold in holds}
     # Recompute overlap from the declared areas where present; a cluster can carry an item
     # whose areas came from prediction, so read `areas` first and fall back to touchpoints.
     repos = items_svc.project_repos(db, pool)
     held: dict[str, tuple[dict, list[str]]] = {}
     by_id = {it.id: it for it in pool}
     for item in pool:
-        if item.id in ticket_ids:
-            continue
         item_repo = items_svc.item_repo(db, item, repos)
         item_areas = areas.get(item.id) or list(item.touchpoints or [])
-        for hold in holds:
-            if hold["project_id"] != item.project_id:
-                continue
-            hold_repo = hold.get("repo")
-            if hold_repo and item_repo and hold_repo != item_repo:
-                continue
-            overlap = fleet_svc.areas_collide(item_areas, hold["files"])
-            if overlap:
-                held[item.id] = (hold, [str(p) for p in overlap])
-                break
+        hit = _update_hold_hit(item, holds, repo=item_repo, areas=item_areas)
+        if hit:
+            held[item.id] = hit
     if not held:
         return clusters
 

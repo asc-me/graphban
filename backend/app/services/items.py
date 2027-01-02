@@ -1838,7 +1838,7 @@ def touchpoint_intake(existing, incoming) -> dict:
 
 
 def remove_touchpoints(db: Session, item: Item, remove, *, by: str | None,
-                       planner: bool = False) -> list[str]:
+                       planner: bool = False, literal: bool = False) -> list[str]:
     """Take paths off an item's touchpoints (GRPH-1398). Returns the paths actually removed.
 
     `touchpoints` only ever unions, so a broad glob filed to unblock a PR stayed on the item
@@ -1851,7 +1851,8 @@ def remove_touchpoints(db: Session, item: Item, remove, *, by: str | None,
     """
     if isinstance(remove, str):
         remove = [remove]
-    wanted = [q.strip() for q in (remove or []) if isinstance(q, str) and q.strip()]
+    wanted = [q if literal else q.strip() for q in (remove or []) if isinstance(q, str)]
+    wanted = [q for q in wanted if q]
     if not wanted:
         return []
     holder = item.claimed_by
@@ -1876,7 +1877,7 @@ def remove_touchpoints(db: Session, item: Item, remove, *, by: str | None,
     return removed
 
 
-def union_touchpoints(existing, incoming) -> list[str]:
+def union_touchpoints(existing, incoming, *, literal: bool = False) -> list[str]:
     """Add measured paths without removing declared ones (GRPH-611 / P30 D10).
 
     `update_item(touchpoints=[...])` used to assign the incoming list straight over the
@@ -1899,7 +1900,7 @@ def union_touchpoints(existing, incoming) -> list[str]:
     for path in list(existing or []) + list(incoming or []):
         if not isinstance(path, str):
             continue
-        cleaned = path.strip()
+        cleaned = path if literal else path.strip()
         if not cleaned or cleaned in seen:
             continue
         seen.add(cleaned)
@@ -4721,7 +4722,12 @@ def update_item(db: Session, item_id: str, defer=None, submitted_by: str | None 
         # predicted/declared paths and read as "no collision".
         incoming_tps = fields["touchpoints"]
         if incoming_tps:
-            item.touchpoints = union_touchpoints(item.touchpoints, incoming_tps)
+            from app.services.contributions import UPDATE_PROBLEM_TAG
+
+            # A builder adding a declaration to a maintenance ticket must also
+            # preserve its existing literal Git filenames, including a single space.
+            item.touchpoints = union_touchpoints(
+                item.touchpoints, incoming_tps, literal=UPDATE_PROBLEM_TAG in (item.tags or []))
             from app.services import areas as areas_svc
             areas_svc.refresh_item(db, item)  # GRPH-3486: never over a chosen area
     if fields.get("area") is not None:
