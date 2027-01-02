@@ -4263,6 +4263,24 @@ _OTHER_PROJECT_MATERIAL = (
     "it.>>>", "<<<END MATERIAL FROM THE OTHER PROJECT>>>")
 
 
+#: Keys whose strings the server sets (ids, statuses, dates, enumerations): left as they are in
+#: the other project's records. Every other string in them was written by a person or agent
+#: there, so it is fenced whatever its key (tags, touchpoints, section names, links, lane basis).
+_SERVER_SET_KEYS = frozenset({
+    "id", "item", "item_id", "other_item", "project_id", "prd_id", "line_id", "status",
+    "state", "kind", "type", "severity", "fidelity", "area", "priority", "version", "key",
+    "blocked_by", "assignee", "claimed_by", "review_claimed_by", "built_by", "reviewed_by",
+    "agent", "agent_id", "vendor", "model", "schema_version", "adapter", "commit", "range",
+    "created_at", "updated_at", "recorded_at", "claimed_at", "ready", "tier", "reach",
+    "test_scope", "found_bug", "scope", "engine", "pr", "checklist", "a", "b",
+    "failure_class", "bounce_kind", "bounce_risk", "session_id", "attempt_id", "host",
+    "requested_tier", "declared_model", "declared_tier", "outcome", "repo"})
+
+
+def _is_server_set(key: str | None) -> bool:
+    return bool(key) and (key in _SERVER_SET_KEYS or key.endswith(("_id", "_ids", "_at")))
+
+
 def _as_other_project_material(value: Any, own_project: str | None, under: str | None = None,
                                foreign: bool = True) -> Any:
     """`value` with free text from the other project fenced. A record naming `own_project` as
@@ -4276,8 +4294,7 @@ def _as_other_project_material(value: Any, own_project: str | None, under: str |
                 for k, v in value.items()}
     if isinstance(value, list):
         return [_as_other_project_material(v, own_project, under, foreign) for v in value]
-    if (foreign and isinstance(value, str) and value
-            and under in _ARBITER_MATERIAL_KEYS):
+    if (foreign and isinstance(value, str) and value and not _is_server_set(under)):
         return outside_review.as_material(value, _OTHER_PROJECT_MATERIAL)
     return value
 
@@ -4313,7 +4330,8 @@ def tool_get_negotiation(call: ToolCall) -> Any:
             if t["side"] != side:
                 t["text"], t["reason"] = fenced(t["text"]), fenced(t["reason"])
     for w in out["shared_work"]:
-        w["other_title"] = fenced(w["other_title"])
+        if "other_title" in w:
+            w["other_title"] = fenced(w["other_title"])
     if out["starting_contract"]:
         out["starting_contract"]["body"] = fenced(out["starting_contract"]["body"])
     return out

@@ -353,6 +353,7 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
     """What a side reads before its turn: the clauses with their turns, which wait for
     `side`, the shared work, the action list for `side`, and the contract it started from."""
     from app.models import Item, Link
+    from app.security import authz
     from app.services import project_links
 
     _check_side(side)
@@ -370,6 +371,10 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
             "reason": t.reason})
     rows = clauses(db, neg.id)
     mine, theirs = side_project(link, side), side_project(link, _other(side))
+    # The other project's ticket text is only read when the link's action list allows it,
+    # the same check get_item_details goes through; otherwise the id alone is given.
+    via = authz.link_side(db, mine, theirs)
+    may_read = via is not None and "read_tickets" in authz.side_actions(*via)
     ours = {i for i in db.scalars(select(Item.id).where(Item.project_id == mine))}
     others = {i: (t, s) for i, t, s in db.execute(
         select(Item.id, Item.title, Item.status).where(Item.project_id == theirs))}
@@ -377,8 +382,10 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
     for lk in db.scalars(select(Link).where(Link.project_id.in_([mine, theirs]))):
         for near, far in ((lk.a, lk.b), (lk.b, lk.a)):
             if near in ours and far in others:
-                shared.append({"item": near, "other_item": far, "type": lk.type,
-                               "other_title": others[far][0], "other_status": others[far][1]})
+                entry = {"item": near, "other_item": far, "type": lk.type}
+                if may_read:
+                    entry["other_title"], entry["other_status"] = others[far]
+                shared.append(entry)
     actions = link.forward_actions if side == "from" else link.back_actions
     base = project_links.load_contract(db, link, missing="soft")
     return {

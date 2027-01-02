@@ -225,3 +225,62 @@ def test_only_this_key_is_shown_the_two_tools(client, db, world, auth):
     assert not theirs & {"get_negotiation", "take_turn"}
     err = _error(client, ordinary, "take_turn", {"new_clauses": ["x"]})
     assert err.get("rule_id") == RULE
+
+
+def test_get_negotiation_gives_no_ticket_text_while_read_tickets_is_off(client, db, world):
+    from app.models import Link
+    from app.services import link_actions
+
+    db.add(Item(id="nk-2", project_id=world["a"], number=2, title="their secret plan",
+                status="blocked"))
+    db.add(Item(id="nk-3", project_id=world["b"], number=3, title="ours", status="next"))
+    db.add(Link(project_id=world["b"], a="nk-3", b="nk-2", type="dependency"))
+    link = db.get(ProjectLink, "pjl_nk")
+    db.commit()
+    _, key = _key(db, world, "to")
+    link_actions.write_lists(link, back=[])
+    db.commit()
+    off = _ok(client, key, "get_negotiation")["shared_work"]
+    assert off and off[0]["other_item"] == "nk-2"
+    assert "other_title" not in off[0] and "other_status" not in off[0]
+    assert "their secret plan" not in str(off)
+    link_actions.write_lists(link, back=["read_tickets"])
+    db.commit()
+    on = _ok(client, key, "get_negotiation")["shared_work"][0]
+    assert "their secret plan" in on["other_title"] and on["other_status"] == "blocked"
+
+
+def test_every_free_text_field_of_the_other_projects_ticket_is_marked(client, db, world):
+    from app.services import link_actions
+
+    mark = "ZQX-MARKER"
+    db.add(Item(id="nk-4", project_id=world["a"], number=4, title=f"{mark} title",
+                description=f"{mark} desc", status="next", tags=[f"{mark}-tag"],
+                touchpoints=[f"{mark}/file.py"], prd_section=f"{mark} section",
+                blocker=f"{mark} blocker",
+                evidence=[{"kind": "url", "detail": f"{mark} d", "url": f"https://{mark}.x"}]))
+    link = db.get(ProjectLink, "pjl_nk")
+    link_actions.write_lists(link, back=["read_tickets"])
+    db.commit()
+    _, key = _key(db, world, "to")
+    seen = []
+    for tool, args in (("get_item_details", {"id": "nk-4"}),
+                       ("search_items", {"query": mark, "fields": "full"})):
+        out = _rpc(client, key, tool, args).json()["result"]
+        assert not out.get("isError"), out
+        seen.append(out["structuredContent"])
+
+    def walk(v, fenced=False):
+        if isinstance(v, dict):
+            for x in v.values():
+                yield from walk(x)
+        elif isinstance(v, list):
+            for x in v:
+                yield from walk(x)
+        elif isinstance(v, str) and mark in v:
+            yield v
+
+    hits = [s for body in seen for s in walk(body)]
+    assert hits
+    for s in hits:
+        assert s.startswith("<<<MATERIAL FROM THE OTHER PROJECT"), s
