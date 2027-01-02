@@ -17501,7 +17501,7 @@ def resolve_diagram_citations(db: Session, project_id: str, tokens: list[str]) -
 # ~60 s limit. The work runs on a thread; the call waits `GRILL_INLINE_SECONDS` and, if it
 # is not done, says so. The same call sent again finds the job and returns its outcome.
 # Jobs live in process memory: a restart loses them, and a repeat call then finds no job
-# and runs the work afresh (`answer_grill` records no second turn either way), so
+# and runs the work afresh (an answer resent after its job was lost is recorded again), so
 # "running" is never reported for a job that no longer exists. A job that raises is kept
 # as failed and reported as such once.
 
@@ -17521,13 +17521,19 @@ _GRILL_JOBS: dict[str, _GrillJob] = {}
 _GRILL_LOCK = threading.Lock()
 
 
-def grill_job(key: str, work, *, wait: float | None = None, keep: bool = True):
+def grill_job_known(key: str) -> bool:
+    """Whether a job for `key` is running or finished and not yet collected."""
+    with _GRILL_LOCK:
+        return key in _GRILL_JOBS
+
+
+def grill_job(key: str, work, *, wait: float | None = None, keep: bool = False):
     """Run `work()` on a thread for `key`, or join the run already there.
 
     Returns `(state, value)`: `("done", result)`, `("failed", error)` or `("running",
     None)` once `wait` seconds (default `GRILL_INLINE_SECONDS`) have passed. With
-    `keep` false a finished job is forgotten when collected; otherwise its result stays
-    for repeat calls for a while.
+    `keep` false a finished job is forgotten when collected, so a later identical call is a
+    new one; a job nobody has collected stays for repeat calls for a while.
     """
     wait = GRILL_INLINE_SECONDS if wait is None else wait
     now = time.monotonic()

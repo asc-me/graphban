@@ -6794,8 +6794,12 @@ def tool_answer_grill(call: ToolCall) -> Any:
     window = prd_svc.grill_window(db, prd.id, project_id=prd.project_id)
     history = prd_svc.grill_history(db, prd.id, since=window, project_id=prd.project_id)
     # GRPH-3803. The same answer sent again, because the first reply never reached the
-    # caller, is not a second turn: the last turn on record is that answer.
-    if not (history and history[-1] == {"role": "user", "text": answer}):
+    # caller, is not a second turn: its grading job is still there, running or finished
+    # and not yet collected. An identical answer after a collected result is a new one.
+    answer_hash = hashlib.sha256(answer.encode()).hexdigest()[:16]
+    same_last = bool(history) and history[-1] == {"role": "user", "text": answer}
+    if not (same_last and prd_svc.grill_job_known(
+            f"answer:{prd.id}:{len(history)}:{answer_hash}")):
         prd_svc.record_grill_turns(
             db, prd.id, history + [{"role": "user", "text": answer}],
             via="agent", actor=f"agent:{key.name or key.id}",
@@ -6805,8 +6809,7 @@ def tool_answer_grill(call: ToolCall) -> Any:
     # The answer is saved. Grading is a model call that can outlast the client's limit,
     # so it runs as a job: a fast grader answers here, a slow one is reported as running
     # and the same call sent again returns its outcome.
-    job_key = "answer:" + prd.id + ":" + str(len(history)) + ":" + hashlib.sha256(
-        answer.encode()).hexdigest()[:16]
+    job_key = f"answer:{prd.id}:{len(history)}:{answer_hash}"
     prd_id, project_id = prd.id, prd.project_id
     state, value = prd_svc.grill_job(
         job_key, lambda: _grade_grill_answer(prd_id, project_id))
