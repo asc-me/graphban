@@ -39,3 +39,10 @@ it("says not recorded for an attempt with nothing kept", async () => {
   show();
   expect(await screen.findByTestId("attempt-not-recorded-dlg_b")).toHaveTextContent("not recorded");
 });
+
+it("says the instructions could not be read when attempts is missing", async () => {
+  vi.mocked(api.itemInstructions).mockResolvedValue([] as never);
+  show();
+  expect(await screen.findByText("The instructions could not be read.")).toBeInTheDocument();
+  expect(screen.queryByText("No attempts.")).toBeNull();
+});

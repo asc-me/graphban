@@ -6,6 +6,10 @@ export function AttemptInstructions({ itemId }: { itemId: string }) {
   const { data, isError } = useItemInstructions(itemId, true);
   if (isError) return <p className="text-body text-st-blocked">The instructions could not be read.</p>;
   if (!data) return <p className="text-body text-faint">Loading…</p>;
+  // A payload with no attempts list is unread, not "no attempts" — the layout harness
+  // answers unmatched paths with `[]`, and `.length` on that used to crash the panel.
+  if (!Array.isArray(data.attempts))
+    return <p className="text-body text-st-blocked">The instructions could not be read.</p>;
   if (!data.attempts.length)
     return <p className="text-body text-faint">No attempts.</p>;
   return (
