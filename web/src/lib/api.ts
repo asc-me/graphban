@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionRequest, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -1242,6 +1242,17 @@ export const api = {
     request<{ groups: ContributionReadyGroup[] }>(
       `/projects/${encodeURIComponent(projectId)}/contributions/ready`,
     ),
+  /** GRPH-3566, P170: contribution requests and their prepared previews. */
+  contributionRequests: (projectId: string) =>
+    request<{ requests: ContributionRequest[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+    ),
+  /** GRPH-3566, P170: pick finished tickets to prepare for the target. A signed-in person. */
+  createContributionRequest: (projectId: string, body: { repo: string; items: string[] }) =>
+    request<ContributionRequest>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/requests`,
+      { method: "POST", body: JSON.stringify(body) },
+    ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>
     request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),
@@ -1796,6 +1807,9 @@ export const api = {
   /** File a confirmed prompt issue; with a report offered it returns `{filed:false, report_offer}` unless `local`. */
   specCauseFile: (projectId: string, gap: { kind: string; key: string }, local = false) =>
     request<{ filed: boolean; item_id?: string; report_offer?: SpecCauseReportOffer }>(`/specs/causes/file`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, local }) }),
+  /** File a confirmed PRD gap: a ticket on the section, or a fix on the line when the PRD is closed. */
+  specCauseFilePrd: (projectId: string, gap: { kind: string; key: string }) =>
+    request<{ filed: boolean; item_id?: string }>(`/specs/causes/file-prd`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap }) }),
   /** Send the report the person read to Graphban, with exactly the text given. */
   specCauseReport: (projectId: string, gap: { kind: string; key: string }, title: string, detail: string) =>
     request<{ sent: boolean; request_id?: string }>(`/specs/causes/report`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, title, detail }) }),
@@ -3264,7 +3278,7 @@ export interface SpecCause {
     status: string;
     range: { from: string; to: string } | null;
     tickets: { id: string; title: string }[];
-    prd_section: { recorded: boolean; prd_id?: string; section?: string; version?: string; reason?: string } | null;
+    prd_section: { recorded: boolean; prd_id?: string; prd_key?: string; section?: string; version?: string; reason?: string } | null;
     instructions: { recorded: boolean; delegation_id?: string; hash?: string; reason?: string; skills?: Record<string, string | null> } | null;
     missing: string[];
   };

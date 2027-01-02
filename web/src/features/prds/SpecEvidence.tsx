@@ -335,8 +335,8 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
         <ol className="mt-3 divide-y divide-line rounded-[12px] border border-line-2 px-4" data-testid="todo-list">
           {ev.todo.map((t, i) => (
             <li key={`${t.key}-${i}`} className="flex flex-wrap items-start gap-3 py-3" data-testid="todo-row" data-key={t.key}>
-              <span className="text-muted tabular-nums">{i + 1}.</span>
-              <div className="min-w-0 flex-1">
+              <span className="text-muted tabular-nums max-sm:hidden">{i + 1}.</span>
+              <div className="min-w-0 flex-1 max-sm:basis-full">
                 <p className="font-medium">{t.action}{t.blocking && <span className="ml-2 rounded border px-1 text-[10.5px]">Blocking</span>}</p>
                 <p className="text-small text-muted">{t.why}</p>
                 <div className="mt-1 flex flex-wrap items-center gap-1.5" data-testid="todo-tags">
@@ -537,6 +537,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
       causeActions={{
         decide: (gap, decision) => act.decide.mutateAsync({ gap, decision }),
         file: (gap, local) => act.file.mutateAsync({ gap, local }),
+        filePrd: (gap) => act.filePrd.mutateAsync({ gap }),
         report: (gap, title, detail) => act.report.mutateAsync({ gap, title, detail }),
       }}
       onReview={async (c) => { await review.mutateAsync(c); }}

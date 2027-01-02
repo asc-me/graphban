@@ -629,3 +629,29 @@ def test_0296_archives_a_posted_run_and_leaves_an_open_one():
     assert posted_at == 1 and "GRPH-2656" in reason
     assert opened == 0
     assert keys == {"posted": 1, "open": 0}
+
+
+def test_g2_scores_are_stored_and_rolled_up_as_average_worst_and_runs_that_lost_data(client, env):
+    """GRPH-3703: fifteen runs with one 10 and the rest 0 average 0.7 and fail; five 3s average 1.0
+    and pass; six 3s average 1.2 and fail. post_result must keep the `score` it is given."""
+
+    def g2(model, scores):
+        _post(client, env, model=model, outcomes=[
+            {"task_id": f"g{i}", "outcome": "check_green", "capabilities": ["G2"],
+             "leaves": {"G2": {"verdict": "fail" if sc >= 6 else "pass", "score": sc}}}
+            for i, sc in enumerate(scores)])
+        listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+        row = {r["model"]: r for r in listed["results"]}[model]
+        return row["rollups"]["G2"]["g2"], row
+
+    one_ten, row = g2("m1", [10] + [0] * 14)
+    assert (one_ten["average"], one_ten["worst"], one_ten["lost"], one_ten["runs"], one_ten["failed"]) == (
+        0.67, 10, 1, 15, True)
+    assert row["outcomes"][0]["leaves"]["G2"]["score"] == 10
+    five, _ = g2("m2", [3] * 5 + [0] * 10)
+    assert (five["average"], five["failed"], five["lost"]) == (1.0, False, 5)
+    six, _ = g2("m3", [3] * 6 + [0] * 9)
+    assert (six["average"], six["failed"]) == (1.2, True)
+    bad = _post(client, env, outcomes=[{"task_id": "g", "outcome": "check_green", "capabilities": ["G2"],
+                                        "leaves": {"G2": {"verdict": "pass", "score": 11}}}])
+    assert bad.status_code == 422

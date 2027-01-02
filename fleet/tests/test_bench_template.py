@@ -14,9 +14,9 @@ from gbfleet.bench.suite import LEAF_FLOOR, TEMPLATE_ID, load, parse
 from gbfleet.bench.template import fixture
 from gbfleet.cli import main
 
-COVERED = {"A1", "A2", "A3", "A4", "A5", "C1", "F1", "F2", "G1", "G3"}
+COVERED = {"A1", "A2", "A3", "A4", "A5", "C1", "F1", "F2", "G1", "G2", "G3"}
 NOT_COVERED = ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "H1", "H2", "H3", "H4",
-               "C3", "E3", "F3", "G2"]
+               "C3", "E3", "F3"]
 
 
 @pytest.fixture(scope="module")
@@ -29,7 +29,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.4.2" and len(tpl.tasks) == 45
+    assert tpl.version == "2.5.3" and len(tpl.tasks) == 50
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -55,7 +55,7 @@ def test_bench_validate_template_every_task_discriminates(repo, capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert len(lines) == 45 and all(ln.endswith(": ok") for ln in lines)
+    assert len(lines) == 50 and all(ln.endswith(": ok") for ln in lines)
 
 
 def test_bench_validate_template_builds_its_own_fixture(capsys):
@@ -63,7 +63,7 @@ def test_bench_validate_template_builds_its_own_fixture(capsys):
     rc = main(["bench", "validate", str(suite_mod.template_manifest())])
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 45
+    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 50
 
 
 def test_validate_refuses_leaf_with_fewer_than_five_tasks(repo, tmp_path, capsys):
@@ -145,7 +145,7 @@ def _changed(repo: Path, task) -> tuple[list[str], list[str]]:
 
 
 def test_build_tasks_claim_one_skill_each_and_cover_six_skills():
-    assert len(_V2_TASKS) == len(fixture.BUILD_REFS) == 30
+    assert len(_V2_TASKS) == len(fixture.BUILD_REFS) == 35
     assert all(1 <= len(t.capabilities) <= 2 for t in _V2_TASKS)
     assert {c: len(ts) for c, ts in _V2_TASKS_BY_SKILL.items()} == dict.fromkeys(BUILD_SKILLS, 5)
 
@@ -199,7 +199,7 @@ def test_old_tiny_build_tasks_are_gone_from_the_fixture(repo):
 def test_a_build_task_claims_only_capabilities_a_rule_scores():
     from gbfleet.bench import run as run_mod
 
-    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G3"}
+    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G2", "G3"}
     bad = {t.id: sorted(set(t.capabilities) - scored) for t in _ALL_TASKS
            if t.kind == "build" and set(t.capabilities) - scored}
     assert not bad, f"no rule scores these claims: {bad}"

@@ -91,9 +91,9 @@ def test_every_claimable_leaf_gets_an_entry(repo, leaf, outcome):
 
 
 def test_scored_leaves_are_not_also_listed_unscored():
-    handled = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G1", "G3"}
+    handled = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G1", "G2", "G3"}
     assert not handled & set(run_mod.UNSCORED_LEAVES)
-    assert "G2" in run_mod.UNSCORED_LEAVES
+    assert "G2" not in run_mod.UNSCORED_LEAVES
     assert handled | set(run_mod.UNSCORED_LEAVES) == set(suite_mod.CAPABILITY_LEAVES)
 
 
