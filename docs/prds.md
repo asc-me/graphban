@@ -342,3 +342,23 @@ Coverage and Acceptance tabs stay in Edit.
 A gap on a live spec's Evidence tab can carry the tag **Possible PRD gap** or **Possible prompt issue**. Opening it shows the trail (the gap, the ticket, its PRD section, the instructions its agent received), each step linked and a missing step named. A person who can edit confirms the cause or says **That's not the cause** (the tag stays hidden until the trail changes); an agent is refused both. **File as a prompt issue** files a fix on the maintenance line with the trail, or offers a report to Graphban that the person reads before it is sent. Causes only report: no approval, sign-off or merge depends on one. `get_document` on a live spec returns them under `evidence.causes`.
 
 The Evidence tab of a live spec shows what the security review level holds (GRPH-3795). At **enforce**, a row per hold comes first with the **Blocking** tag (`approval_held` from `approval_holds`, `signoff_held` from `signoff_holds` at the project's head commit), the line under the heading says what is held, and the security review shows **Enforced**. A missing required review is one Blocking row that keeps **Get the security review done**, the button and **Agent can do this**. At advise and off nothing blocks and the page reads as before. `design_evidence` returns `review_level`, `holds`, `differing_rules` and `blocking`. Choosing enforce asks once, from `GET /api/specs/reviews/enforce-holds`: what enforce would hold for every live spec, worked out by the same code as `approval_holds` and `signoff_holds` with the level taken as enforce. Each line names the spec. While that read is loading or has failed, the question says it could not be worked out. Choosing enforce reads that list again. Setting the level or accepting a risk refreshes the Evidence tab, the Specs summary and that list. An open critical or high finding or a missing required review holds approval; a rule that differs holds a sign-off. The accept-a-risk form shows only when a rule differs, and lists those rules. When both approval and a sign-off are held, the line under the heading says they are held.
+
+## A security review that is not independent (GRPH-3796)
+
+At enforce a required security review counts only when it is independent. A review by the
+spec's author or builder, or by an agent on the same access key, is shown as "not
+independent" and leaves the approval held; an earlier independent review of the same version
+still counts. A review that shares only the vendor and model is shown as not independent and
+still counts. At advise nothing is refused. An accepted risk past its end date is open again,
+still names who accepted it and why, and holds the next approval; an approved spec or closed
+PRD is not reopened.
+
+One answer decides whether a version has a review that counts (`review_standing` in
+`spec_reviews.py`), and four places read it: the hold on approval, the list of specs waiting
+for a review (`GET /api/specs/reviews/waiting`, which the watcher starts a reviewer from), the
+`current` count sent to the console, and the Evidence tab. So a spec whose only reviews of its
+newest version do not count is held at enforce, is still waiting for a review, is not counted
+as current, and keeps its "Get the security review done" row, which says the review that
+exists is not independent. An independent review clears all four. The waiting list and the
+counts do not read the level: at advise nothing is refused and the review is still wanted. A
+review a person records through the API counts when the person marks it independent.

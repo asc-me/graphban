@@ -103,6 +103,58 @@ def _cited_items(db: Session, project_id: str, slug: str) -> list[Item]:
     return found
 
 
+def _key_conflict(db: Session, agent: Agent, authors: set, builders: set,
+                  cited: list[Item]) -> bool:
+    """True when the reviewer is the same agent or shares an access key with an author or
+    builder. Sharing only a vendor and model is not a conflict (GRPH-3796)."""
+    for other in (db.get(Agent, a) for a in authors | builders):
+        if other is not None and (other.id == agent.id or (
+                other.api_key_id and other.api_key_id == agent.api_key_id)):
+            return True
+    if agent.api_key_id:
+        for item in cited:
+            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
+            if agent.api_key_id in recorded.values():
+                return True
+    return False
+
+
+def _counts_as_review(db: Session, r: SpecReview) -> bool:
+    """A review counts as the required one when it is independent, or shares only the vendor
+    and model with the author or builder (shown as not independent, still counts)."""
+    if r.independent:
+        return True
+    agent = db.get(Agent, r.reviewer) if r.reviewer else None
+    if agent is None:
+        return False
+    authors = {x.created_by for x in docs._spec_rows(db, r.project_id, r.slug) if x.created_by}
+    cited = _cited_items(db, r.project_id, r.slug)
+    builders = {i.built_by for i in cited if i.built_by}
+    return not _key_conflict(db, agent, authors, builders, cited)
+
+
+# GRPH-3796: the three answers to "does this version have the review its setting asks for".
+COUNTS, NOT_INDEPENDENT, NOT_REVIEWED = "counts", "not independent", "not reviewed"
+
+
+def review_standing(db: Session, *, project_id: str, slug: str, version: str) -> str:
+    """Whether `version` of the spec has a review that counts as the required one (GRPH-3796).
+
+    The one answer `approval_holds`, `waiting`, the Evidence tab and the `current` count sent
+    to the console all read, so none of them calls a spec reviewed while another holds it.
+    `counts` when any review of that version counts (a newer one that does not never hides
+    it), `not independent` when it has reviews and none counts, `not reviewed` when it has
+    none. It does not read the project's level: advise refuses nothing, and the review is
+    still wanted."""
+    found = db.scalars(select(SpecReview).where(
+        SpecReview.project_id == project_id, SpecReview.slug == slug,
+        SpecReview.spec_version == version
+    ).order_by(SpecReview.independent.desc(), SpecReview.created_at.desc())).all()
+    if not found:
+        return NOT_REVIEWED
+    return COUNTS if any(_counts_as_review(db, r) for r in found) else NOT_INDEPENDENT
+
+
 def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent) -> tuple[str, bool]:
     """`(model, independent)` for a review recorded by `agent` (GRPH-3467).
 
@@ -129,16 +181,11 @@ def _reviewer_standing(db: Session, *, project_id: str, slug: str, agent: Agent)
         raise errors.Refused(
             403, "the agent that built the code does not review it",
             rule_id="spec_review.not_the_builder", hint="another agent takes this review")
-    independent = True
-    for other in (db.get(Agent, a) for a in authors | builders):
-        if _shares_standing(agent, other, caps):
-            independent = False
-    if independent and agent.api_key_id:
-        for item in cited:
-            recorded = item.author_keys if isinstance(item.author_keys, dict) else {}
-            if agent.api_key_id in recorded.values():
+    independent = not _key_conflict(db, agent, authors, builders, cited)
+    if independent:
+        for other in (db.get(Agent, a) for a in authors | builders):
+            if _shares_standing(agent, other, caps):
                 independent = False
-                break
     return str(caps.get("model") or ""), independent
 
 
@@ -539,11 +586,14 @@ def set_review_required(db: Session, *, project_id: str, slug: str, required: bo
 
 
 def waiting(db: Session, *, project_id: str) -> dict:
-    """The specs whose security review is required and has not been made on their newest
-    version (GRPH-3468): what `gban fleet until --on spec-review` starts a reviewer for.
+    """The specs whose security review is required and whose newest version has no review
+    that counts (GRPH-3468, GRPH-3796): what `gban fleet until --on spec-review` starts a
+    reviewer for.
 
-    `{wanted: [{slug, spec_version}]}`, by slug. A spec whose newest review is on its newest
-    version is not waiting; one with no review is."""
+    `{wanted: [{slug, spec_version}]}`, by slug. A spec is waiting when its newest version has
+    no review, or only reviews that are not independent by agent or access key
+    (`review_standing`): the same answer that holds its approval at enforce, so a held
+    approval always has a reviewer on the way."""
     slugs = sorted(set(db.scalars(select(Document.slug).where(
         Document.project_id == project_id, Document.kind == docs.SYSTEM_SPEC,
         Document.slug.is_not(None)))))
@@ -553,10 +603,7 @@ def waiting(db: Session, *, project_id: str) -> dict:
         if not rows or not review_setting(db, project_id=project_id, slug=slug)["required"]:
             continue
         version = docs.spec_label(rows[-1])
-        newest = db.scalars(select(SpecReview).where(
-            SpecReview.project_id == project_id, SpecReview.slug == slug
-        ).order_by(SpecReview.created_at.desc())).first()
-        if newest is None or newest.spec_version != version:
+        if review_standing(db, project_id=project_id, slug=slug, version=version) != COUNTS:
             wanted.append({"slug": slug, "spec_version": version})
     return {"wanted": wanted}
 
@@ -568,6 +615,13 @@ HOLDING = ("critical", "high")
 MISSING_REVIEW_HOLD = (
     "the required security review has not been made on this version "
     "(not reviewed — a review that failed or had no model is not a pass)")
+NOT_INDEPENDENT_HOLD = (
+    "the required security review on this version is not independent "
+    "(the reviewer is the spec's author or builder, or shares their key): "
+    "another agent reviews it")
+# The holds a required review that does not count puts on approval. The Evidence tab
+# shows either as its one "Get the security review done" row (GRPH-3795, GRPH-3796).
+REVIEW_HOLDS = (MISSING_REVIEW_HOLD, NOT_INDEPENDENT_HOLD)
 
 
 def _is_person(actor: str) -> bool:
@@ -647,11 +701,12 @@ def _approval_holds_at_enforce(db: Session, *, project_id: str, slug: str) -> li
             holds.append(f"open {f.severity} finding {f.id}: {f.summary}")
     if review_setting(db, project_id=project_id, slug=slug)["required"]:
         rows = docs._spec_rows(db, project_id, slug)
-        newest = db.scalars(select(SpecReview).where(
-            SpecReview.project_id == project_id, SpecReview.slug == slug
-        ).order_by(SpecReview.created_at.desc())).first()
-        if rows and (newest is None or newest.spec_version != docs.spec_label(rows[-1])):
+        standing = review_standing(db, project_id=project_id, slug=slug,
+                                   version=docs.spec_label(rows[-1])) if rows else COUNTS
+        if standing == NOT_REVIEWED:
             holds.append(MISSING_REVIEW_HOLD)
+        elif standing == NOT_INDEPENDENT:
+            holds.append(NOT_INDEPENDENT_HOLD)
     return holds
 
 

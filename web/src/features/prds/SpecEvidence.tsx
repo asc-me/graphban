@@ -189,7 +189,8 @@ function securitySay(s: SpecEvidenceSecurity | undefined): { tone: Tone; say: st
   if (s.status === "not_required") {
     return { tone: "ok", say: "Not required", clears: "", why: matched };
   }
-  return { tone: "warn", say: "Needed, and not done yet", clears: "an independent reviewer has reviewed this version.", why: matched };
+  const say = s.not_independent ? "Needed: the review of this version is not independent" : "Needed, and not done yet";
+  return { tone: "warn", say, clears: "an independent reviewer has reviewed this version.", why: matched };
 }
 
 /** What clears the open checks of the Rules section, naming only the kinds that are open.

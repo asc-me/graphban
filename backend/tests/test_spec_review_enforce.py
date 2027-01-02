@@ -12,10 +12,14 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app import errors
+from app.services import documents as docs
+from app.services import prds as prd_svc
 from app.services import spec_checks as sc
 from app.services import spec_reviews as reviews
+from tests.prd_approve import approve
 from tests.test_documents import (  # noqa: F401
-    ACCEPT_COMMIT, _SPEC_DIAGRAM, _accept, _idea, db, pid)
+    ACCEPT_COMMIT, BODY as PRD_BODY, _SPEC_DIAGRAM, _accept, _idea, db, pid)
+from tests.test_prd_close import _defer_all
 
 SPEC = ("## Flow\n" + _SPEC_DIAGRAM + "built\n\n## Rules\n- only an admin can delete\n")
 SOON = datetime.now(timezone.utc) + timedelta(days=30)
@@ -23,7 +27,7 @@ SOON = datetime.now(timezone.utc) + timedelta(days=30)
 
 def _review(db, pid, severity):
     reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
-                          sound=["roles"], not_checked=["rates"],
+                          sound=["roles"], not_checked=["rates"], independent=True,
                           findings=[{"severity": severity, "summary": "delete is open"}])
 
 
@@ -298,3 +302,188 @@ def test_evidence_differing_rules_empty_once_the_risk_is_accepted(db, pid, monke
                                 until=SOON, actor="user:u1", role="owner")
     e = _evidence(db, pid, monkeypatch)
     assert e["differing_rules"] == [] and e["holds"]["signoff"] == []
+
+
+# GRPH-3796: at enforce a review that is not independent does not count as the required one.
+from app.models import Agent, SpecReview  # noqa: E402
+
+
+def _required(db, pid, level="enforce"):
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    _level(db, pid, level)
+
+
+def _row(db, pid, *, independent, reviewer="", age=0):
+    from app.services import documents as docs
+    rows = docs._spec_rows(db, pid, "auth-flow")
+    db.add(SpecReview(
+        id=f"SR-t{age}{int(independent)}", project_id=pid, slug="auth-flow",
+        spec_version=docs.spec_label(rows[-1]), commit=ACCEPT_COMMIT, reviewer=reviewer,
+        sound=["x"], not_checked=["y"], independent=independent,
+        created_at=datetime.now(timezone.utc) - timedelta(minutes=age)))
+    db.commit()
+
+
+def test_not_independent_review_holds_at_enforce_independent_releases_advise_refuses_none(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _row(db, pid, independent=False)
+    _required(db, pid, "advise")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    _level(db, pid, "enforce")
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+    _row(db, pid, independent=True, age=5)  # older, but independent: still released
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_a_newer_not_independent_review_does_not_hide_an_earlier_independent_one(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _required(db, pid)
+    _row(db, pid, independent=True, age=10)
+    _row(db, pid, independent=False, age=0)
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_a_review_sharing_only_vendor_and_model_is_shown_as_such_and_counts(db, pid):  # noqa: F811
+    caps = {"vendor": "anthropic", "model": "opus", "tier": "frontier"}
+    db.add(Agent(id="a-author", project_id=pid, number=1, capabilities=caps))
+    db.add(Agent(id="a-rev", project_id=pid, number=2, capabilities=caps))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid)
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-rev"))
+    assert out["independent"] is False
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+
+
+def test_a_same_key_review_holds_at_enforce(db, pid):  # noqa: F811
+    from sqlalchemy import select
+    from app.models import ApiKey, User
+
+    user = db.scalars(select(User)).first()
+    assert user is not None
+    key = ApiKey(id="k-same-3796", user_id=user.id, project_id=pid,
+                 prefix="gb_sk_s", hashed_key="h")
+    db.add(key)
+    db.flush()
+    db.add(Agent(id="a-author", project_id=pid, number=1, api_key_id=key.id,
+                 capabilities={"vendor": "anthropic", "model": "opus", "tier": "frontier"}))
+    db.add(Agent(id="a-rev", project_id=pid, number=2, api_key_id=key.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid, "advise")
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-rev"))
+    assert out["independent"] is False
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    _level(db, pid, "enforce")
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+
+
+def _waiting(db, pid):
+    return [r for r in reviews.waiting(db, project_id=pid)["wanted"] if r["slug"] == "auth-flow"]
+
+
+def test_a_held_spec_is_waiting_until_an_independent_review_clears_both(db, pid):  # noqa: F811
+    """GRPH-3796: the hold has a way out. A spec whose only review of its newest version is on
+    a shared key is held at enforce AND is in `waiting`, so a reviewer is started for it; an
+    independent review clears both."""
+    from sqlalchemy import select
+    from app.models import ApiKey, User
+
+    user = db.scalars(select(User)).first()
+    shared = ApiKey(id="k-shared-3796", user_id=user.id, project_id=pid,
+                    prefix="gb_sk_a", hashed_key="h1")
+    other = ApiKey(id="k-other-3796", user_id=user.id, project_id=pid,
+                   prefix="gb_sk_b", hashed_key="h2")
+    db.add_all([shared, other])
+    db.flush()
+    db.add(Agent(id="a-author", project_id=pid, number=1, api_key_id=shared.id,
+                 capabilities={"vendor": "anthropic", "model": "opus", "tier": "frontier"}))
+    db.add(Agent(id="a-same-key", project_id=pid, number=2, api_key_id=shared.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.add(Agent(id="a-apart", project_id=pid, number=3, api_key_id=other.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid)
+    before = _waiting(db, pid)
+    assert [r["slug"] for r in before] == ["auth-flow"]  # no review yet
+
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-same-key"))
+    assert out["independent"] is False
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+    # Still waiting, on the same row: the watcher's back-off for a reviewer that ended with
+    # its spec still waiting is keyed on this slug and version, so it is not started again
+    # at once (fleet `test_a_review_that_ended_without_a_result_waits_out_its_back_off`).
+    assert _waiting(db, pid) == before
+    version = before[0]["spec_version"]
+    assert reviews.review_standing(db, project_id=pid, slug="auth-flow",
+                                   version=version) == reviews.NOT_INDEPENDENT
+
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-apart"))
+    assert out["independent"] is True
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert _waiting(db, pid) == []
+    assert reviews.review_standing(db, project_id=pid, slug="auth-flow",
+                                   version=version) == reviews.COUNTS
+
+
+def test_waiting_and_the_hold_agree_when_a_newer_review_does_not_count(db, pid):  # noqa: F811
+    """An earlier independent review is not hidden from `waiting` by a newer one that does not
+    count, and a review sharing only the vendor and model takes the spec off the list."""
+    _idea(db, pid, SPEC)
+    _required(db, pid)
+    _row(db, pid, independent=True, age=10)
+    _row(db, pid, independent=False, age=0)
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert _waiting(db, pid) == []
+
+
+def test_waiting_lists_a_not_independent_review_at_advise_too(db, pid):  # noqa: F811
+    """`waiting` does not read the level: advise refuses nothing, and the review is still wanted."""
+    _idea(db, pid, SPEC)
+    _row(db, pid, independent=False)
+    _required(db, pid, "advise")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    assert [r["slug"] for r in _waiting(db, pid)] == ["auth-flow"]
+
+
+def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _review(db, pid, "critical")
+    fid = reviews.security_review(db, project_id=pid, slug="auth-flow")["findings"][0]["id"]
+    reviews.set_finding_state(db, project_id=pid, slug="auth-flow", finding_id=fid,
+                              state="accepted", actor="user:u1", role="owner",
+                              reason="known", until=SOON)
+    _level(db, pid, "enforce")
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    approved = _accept(db, pid)["status"]
+    prd = prd_svc.create_prd(db, title="Cites auth", project_id=pid,
+                             body=PRD_BODY + "\n\nRelies on @spec:auth-flow.\n")
+    approve(db, prd)
+    cited = [s for s in docs.specs_for_prd(db, prd.id, pid) if s["slug"] == "auth-flow"]
+    assert cited and cited[0]["relation"] == "relies"
+    prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd), closed_by="user:1")
+    db.refresh(prd)
+    closed_status, closed_record = prd.status, dict(prd.close_record)
+    assert closed_status == "closed"
+    from app.models import SpecFinding
+    f = db.get(SpecFinding, fid)
+    f.accepted_until = datetime.now(timezone.utc) - timedelta(days=1)
+    db.commit()
+    shown = reviews.security_review(db, project_id=pid, slug="auth-flow")["findings"][0]
+    assert shown["state"] == "open" and shown["accepted_by"] == "user:u1"
+    assert shown["accepted_reason"] == "known"
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert docs._spec_rows(db, pid, "auth-flow")[-1].status == approved
+    db.refresh(prd)
+    assert prd.status == closed_status == "closed"
+    assert prd.close_record == closed_record
