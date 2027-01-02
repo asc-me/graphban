@@ -3450,6 +3450,87 @@ def test_an_open_update_pr_conflict_keeps_files_whose_target_version_we_sent(
     assert _git(tmp_path / "origin.git", "show", f"{head2}:kept.txt") == "ours later still"
 
 
+@pytest.mark.parametrize("has_ci", [False, True])
+def test_an_open_update_pr_conflict_only_in_sent_files_reports_or_merges_by_ci(
+        monkeypatch, tmp_path, has_ci):
+    """GRPH-3743: with CI, a conflict only in already-sent files waits for a person and
+    names those files; without CI, our branch is merged in keeping our versions."""
+    from gbfleet import propose as propose_mod
+
+    fork, target, sent_blob = _squash_conflict_repo(tmp_path)
+    origin = tmp_path / "origin.git"
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    if has_ci:
+        fake.ci = ("pending", "", "")
+    else:
+        monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    clock = {"now": NOW}
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock["now"])
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    setting = _fork_setting(auto_merge=has_ci)
+    problems: list[dict] = []
+    logs: list[str] = []
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            return {"kept.txt": [sent_blob]}
+
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-16", "created": True}
+
+        def call(self, tool, **kw):
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "" if has_ci else "exit 0"}
+
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(fake.prs) == 1 and fake.prs[0]["state"] == "OPEN"
+    branch = fake.prs[0]["headRefName"]
+    head1 = fake.prs[0]["headRefOid"]
+
+    # Move the open update branch and our integration branch apart on the same already-sent
+    # file, so the next look conflicts there with no file needing maintenance work.
+    _git(fork, "checkout", "-q", "-b", "edit-update", head1)
+    _commit_file(fork, "kept.txt", "update branch edit\n", "edit open update branch")
+    _git(fork, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    moved_head = _git(origin, "rev-parse", f"refs/heads/{branch}")
+    _git(fork, "checkout", "-q", "main")
+    _commit_file(fork, "kept.txt", "ours later still\n", "our later edit")
+    _git(fork, "push", "-q", "origin", "main")
+    clock["now"] = NOW + timedelta(minutes=40)
+    logs.clear()
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=logs.append,
+    )
+    assert problems == [], "already-sent files must not file a maintenance ticket"
+    assert len(fake.prs) == 1 and fake.prs[0]["state"] == "OPEN"
+    if has_ci:
+        status_lines = [line for line in logs if "watcher: update PR" in line]
+        assert status_lines, "the update outcome was not logged"
+        assert "waiting_for_person" in status_lines[-1]
+        assert "kept.txt" in status_lines[-1]
+        assert "waiting_for_person" not in fake.prs[0]["body"]
+        assert "kept.txt" in fake.prs[0]["body"]
+        assert "waiting for a person" in fake.prs[0]["body"]
+        assert _git(origin, "rev-parse", f"refs/heads/{branch}") == moved_head
+    else:
+        new_head = _git(origin, "rev-parse", f"refs/heads/{branch}")
+        assert new_head != moved_head
+        assert _git(origin, "show", f"{new_head}:kept.txt") == "ours later still"
+        assert "kept.txt" not in fake.prs[0]["body"]
+
+
 def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch, tmp_path):
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
     monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
