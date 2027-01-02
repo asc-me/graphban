@@ -1178,8 +1178,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "record_spec_review",
         "description": (
-            "Record this key's security review of its one system spec. Needs `commit`, "
-            "`sound` and `not_checked`; findings optional."
+            "Record this key's security review of its one system spec. Needs `sound` and "
+            "`not_checked`; findings optional. With `prd_id`: that PRD's final check "
+            "instead, a verdict per rule; `tests_passed` {test: bool} reuses an unchanged one."
         ),
         "inputSchema": {
             "type": "object",
@@ -1191,9 +1192,12 @@ TOOLS: list[dict[str, Any]] = [
                 "findings": {"type": "array", "items": {"type": "object"}},
                 "not_true": {"type": "array", "items": {"type": "object"}},
                 "decisions": {"type": "array", "items": {"type": "string"}},
+                "prd_id": {"type": "string"},
+                "verdicts": {"type": "array", "items": {"type": "object"}},
+                "tests_passed": {"type": "object"},
                 "agent_id": {"type": "string"},
             },
-            "required": ["slug", "commit", "sound", "not_checked"],
+            "required": ["slug", "commit"],
         },
         "outputSchema": {"type": "object"},
     },
@@ -1589,8 +1593,8 @@ TOOLS: list[dict[str, Any]] = [
         "name": "close_prd",
         "description": (
             "Close a PRD. Terminal. Gates on disposition, not delivery: each undelivered "
-            "section is promoted or deferred with a reason. `rule_decisions` is the closer's "
-            "decision per stored final-check rule that differs or was not verified."
+            "section is promoted or deferred with a reason. Refused while a final-check rule "
+            "differs or was not verified: a person decides those, in the web app."
         ),
         "inputSchema": {
             "type": "object",
@@ -1610,17 +1614,6 @@ TOOLS: list[dict[str, Any]] = [
                             "title": {"type": "string"},
                         },
                         "required": ["section", "disposition"],
-                    },
-                },
-                "rule_decisions": {
-                    "type": "array",
-                    "items": {
-                        "type": "object",
-                        "properties": {
-                            "rule": {"type": "string"},
-                            "decision": {"type": "string"},
-                        },
-                        "required": ["rule", "decision"],
                     },
                 },
             },
@@ -6469,6 +6462,16 @@ def tool_record_spec_review(call: ToolCall) -> Any:
             403, "record_spec_review records the agent registered on this key",
             rule_id="spec_review.seat_only",
             hint="pass the agent_id register_agent returned")
+    if args.get("prd_id"):
+        # The final check (GRPH-3475): the reviewer's other record, on the same seat and
+        # the same one spec. The key's write scope decides which PRD it may name.
+        from app.services import spec_checks as checks_svc
+
+        prd = _writable_prd(db, args["prd_id"], call.allowed, key)
+        return checks_svc.run_final_check(
+            db, prd=prd, commit=str(args.get("commit") or ""), verdicts=args.get("verdicts"),
+            tests_passed=args.get("tests_passed"), recorded_by=f"agent:{agent.id}",
+            slug=str(args.get("slug") or ""))
     return reviews_svc.record_review(
         db, project_id=call.pid, slug=str(args.get("slug") or ""),
         commit=str(args.get("commit") or ""), sound=args.get("sound"),
@@ -6937,6 +6940,8 @@ def tool_close_prd(call: ToolCall) -> Any:
         out = dict(prd_svc.close_prd(
             db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
             closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key),
+            # Not in the schema, and refused by the service when sent (GRPH-3475): only a
+            # person decides a rule that differs or was not verified.
             rule_decisions=args.get("rule_decisions") or None))
         # The outputSchema says `disclosure` is a string, and a JUDGED close has no
         # disclosure to make — the record keeps None so a mechanical close can never be
@@ -6948,7 +6953,9 @@ def tool_close_prd(call: ToolCall) -> Any:
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         # Conflict, not validation: the request is well-formed and permitted — the PRD
         # simply is not accounted for yet, and the message says what is outstanding.
-        raise errors.Conflict(str(e), hint="disposition the outstanding sections first")
+        person = "only a person decides" in str(e)
+        raise errors.Conflict(str(e), hint="a person closes this PRD in the web app" if person
+                              else "disposition the outstanding sections first")
 
 
 def tool_learning_loop(call: ToolCall) -> Any:

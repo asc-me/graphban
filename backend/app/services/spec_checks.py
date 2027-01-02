@@ -157,16 +157,31 @@ def unresolved_rules(verdicts: list[dict]) -> list[dict]:
             if v["verdict"] in ("differs", "not verified")]
 
 
+def is_person(who: str) -> bool:
+    """Whether a `closed_by` / `recorded_by` names a person. Every door writes `user:<id>`
+    for a person's session and `agent:<name>` for a key, so anything else is not a person."""
+    return (who or "").strip().startswith("user:")
+
+
 def rule_decisions_for_close(verdicts: list[dict], decisions: list[dict],
                             closed_by: str) -> list[dict]:
-    """Every differing or unverified rule needs the person's decision before a PRD closes.
-    `decided_by` is the authenticated closer, never a name the request body sent.
-    Returns the decisions to record; raises `errors.Validation` naming any rule left out."""
+    """Every differing or unverified rule needs a person's decision before a PRD closes.
+    `decided_by` is the authenticated closer, never a name the request body sent. A closer
+    that is not a person is refused while such a rule exists, and may send no decision at
+    all: an agent never accepts a risk (P165). Returns the decisions to record; raises
+    `errors.Validation` naming every rule left out."""
     by_rule = {_s(d, "rule"): d for d in decisions}
     out: list[dict] = []
     missing: list[str] = []
     who = (closed_by or "").strip()
-    for u in unresolved_rules(verdicts):
+    open_rules = unresolved_rules(verdicts)
+    if not is_person(who) and (open_rules or decisions):
+        named = "; ".join(f"{u['rule']} ({u['verdict']})" for u in open_rules)
+        raise errors.Validation(
+            "only a person decides a rule that differs or was not verified"
+            + (f": {named}" if named else "")
+            + ". A person closes this PRD in the web app")
+    for u in open_rules:
         d = by_rule.get(u["rule"])
         if d is None or not _s(d, "decision"):
             missing.append(f"{u['rule']} ({u['verdict']})")
@@ -340,28 +355,47 @@ def reviewed_specs_changed_by(db: Session, prd) -> list[dict]:
     return out
 
 
-def stored_verdicts_for_close(db: Session, prd) -> list[dict]:
-    """The stored final-check verdicts for every reviewed spec this PRD changes.
-    Raises `errors.Validation` when a required check is missing."""
-    needed = reviewed_specs_changed_by(db, prd)
-    if not needed:
-        return []
-    stored = {(c["slug"], c["spec_version"]): c
-              for c in final_checks_for_prd(db, prd_id=prd.id, project_id=prd.project_id)}
-    missing = []
-    verdicts: list[dict] = []
-    for s in needed:
-        version = s.get("version") or s.get("live_version") or ""
-        row = stored.get((s["slug"], version)) or next(
-            (c for c in stored.values() if c["slug"] == s["slug"]), None)
-        if row is None:
-            missing.append(s["slug"])
+def final_check_state(db: Session, prd) -> dict:
+    """What the PRD page, close readiness and close all read: every stored check of this
+    PRD, and for each reviewed spec it changes whether the check read the version the PRD
+    approved. `missing` names a spec with no check of that version; `stale` names the ones
+    whose only check read another version, so an older check never stands in for this one.
+    `unresolved_rules` come from the current checks only."""
+    checks = final_checks_for_prd(db, prd_id=prd.id, project_id=prd.project_id)
+    by_version = {(c["slug"], c["spec_version"]): c for c in checks}
+    current: list[dict] = []
+    missing: list[str] = []
+    stale: list[dict] = []
+    for s in reviewed_specs_changed_by(db, prd):
+        version = s.get("version") or ""
+        check = by_version.get((s["slug"], version))
+        if check is not None:
+            current.append(check)
             continue
-        verdicts.extend(row["verdicts"])
-    if missing:
-        raise errors.Validation(
-            "no final check for reviewed spec: " + ", ".join(missing))
-    return verdicts
+        missing.append(s["slug"])
+        others = [c for c in checks if c["slug"] == s["slug"]]
+        if others:
+            stale.append({"slug": s["slug"], "version": version,
+                          "checked_version": others[-1]["spec_version"]})
+    unresolved = [{**u, "slug": c["slug"]} for c in current
+                  for u in unresolved_rules(c["verdicts"])]
+    return {"checks": checks, "current": current, "missing": missing, "stale": stale,
+            "unresolved_rules": unresolved}
+
+
+def stored_checks_for_close(db: Session, prd) -> list[dict]:
+    """The stored final check of each reviewed spec this PRD changes, at the version the
+    PRD approved. Raises `errors.Validation` when one is missing or read another version."""
+    state = final_check_state(db, prd)
+    old = {s["slug"]: s for s in state["stale"]}
+    problems = [
+        (f"the final check of {slug} read version {old[slug]['checked_version'] or 'unknown'}"
+         f" and this PRD approved {old[slug]['version'] or 'unknown'}; run it again")
+        if slug in old else f"no final check for reviewed spec: {slug}"
+        for slug in state["missing"]]
+    if problems:
+        raise errors.Validation("; ".join(problems))
+    return state["current"]
 
 
 def run_final_check(db: Session, *, prd, commit: str, verdicts: list[dict] | None = None,

@@ -244,6 +244,16 @@ describe("PRD page linked items, coverage and closed state (GRPH-2140)", () => {
     expect(await screen.findByTestId("prd-final-check-missing")).toHaveTextContent(
       "No final check for auth-flow");
   });
+
+  it("says when the only final check read another version of the spec (GRPH-3475)", async () => {
+    mocks.prdFinalCheck.mockResolvedValue({
+      checks: [], missing: ["auth-flow"],
+      stale: [{ slug: "auth-flow", version: "2.0", checked_version: "1.0" }],
+    });
+    await show("approved");
+    expect(await screen.findByTestId("prd-final-check-missing")).toHaveTextContent(
+      "The final check of auth-flow read version 1.0, and this PRD approved 2.0");
+  });
 });
 
 describe("what cites this PRD (GRPH-3008)", () => {

@@ -3497,8 +3497,10 @@ def close_prd(
     """Close a PRD — the terminal state (GRPH-244).
 
     The final check's stored verdicts (GRPH-3475) are loaded for each reviewed spec this
-    PRD changes. A close with no stored check is refused. Each rule that differs or was
-    not verified needs a decision in `rule_decisions`; `decided_by` is `closed_by`.
+    PRD changes, at the version the PRD approved. A close with no stored check of that
+    version is refused. Each rule that differs or was not verified needs a decision in
+    `rule_decisions`; `decided_by` is `closed_by`, and only a person (`user:<id>`) may
+    decide: a `closed_by` that is anything else is refused while such a rule exists.
 
     Closing with deferred work does not make the versions the PRD produced live
     (GRPH-3268): `spec_live` is the closing person's answer per version
@@ -3566,10 +3568,9 @@ def close_prd(
     from app.services import spec_checks
 
     try:
-        stored = spec_checks.stored_verdicts_for_close(db, prd)
-        if stored:
-            rules_decided = spec_checks.rule_decisions_for_close(
-                stored, rule_decisions or [], closed_by)
+        checks = spec_checks.stored_checks_for_close(db, prd)
+        rules_decided = spec_checks.rule_decisions_for_close(
+            [v for c in checks for v in c["verdicts"]], rule_decisions or [], closed_by)
     except errors.Validation as e:
         raise CloseRefused(str(e))
 
@@ -3611,6 +3612,14 @@ def close_prd(
         "disclosure": ready["disclosure"],
         "dispositions": recorded,
     }
+    if checks:
+        # Who recorded each check the close read, and whether that was the closer: a
+        # person who wrote the verdicts their own close relies on is shown, not hidden.
+        prd.close_record["final_checks"] = [
+            {"slug": c["slug"], "spec_version": c["spec_version"], "commit": c["commit"],
+             "recorded_by": c["recorded_by"],
+             "recorded_by_closer": bool(c["recorded_by"]) and c["recorded_by"] == closed_by}
+            for c in checks]
     if rules_decided:
         prd.close_record["rule_decisions"] = rules_decided
     prd.status = "closed"

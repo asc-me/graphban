@@ -1,4 +1,18 @@
-"""The final check (GRPH-3475, P165): reuse of earlier verdicts and the close decision."""
+"""The final check (GRPH-3475, P165): reuse of earlier verdicts and the close decision.
+
+The reviewer is an agent, so it records the check with a key: POST /prds/{id}/final-check
+takes a person or a write key, and `record_spec_review` with `prd_id` is the same write on
+the reviewer's seat. Only a person decides a rule that differs or was not verified: a close
+whose `closed_by` is not `user:<id>` is refused while such a rule exists, with or without
+`rule_decisions`. A check that read another version of the spec never satisfies close.
+
+Sabotage (a): make `spec_checks.is_person` return True; the three agent-close tests fail.
+Sabotage (b): in `final_check_state`, fall back to any check of the slug when none matches
+the version; `test_a_check_of_another_version_does_not_satisfy_close` fails.
+Sabotage (c): put `get_current_user` back on POST /final-check; the key tests fail.
+Sabotage (d): drop the `prd_id` branch in `tool_record_spec_review`;
+`test_the_reviewers_seat_records_the_final_check` fails.
+"""
 import pytest
 
 from app.models import CodeNode, SpecFinalCheck
@@ -8,6 +22,7 @@ from app.services import spec_reviews as reviews
 from tests.test_documents import (  # noqa: F401
     ACCEPT_COMMIT, BODY, _SPEC_DIAGRAM, _accept, _idea, _save_draft, db, pid)
 from tests.test_prd_close import _defer_all, approved  # noqa: F401
+from tests.test_spec_review_seat import _bound, _err, _ok, _register
 from tests.prd_approve import approve
 
 PRIOR = {"can delete": {"verdict": "matches", "test": "t::del", "cited_code_hash": "c1",
@@ -195,3 +210,148 @@ def test_the_prd_names_a_missing_final_check(client, auth, db, pid):
     shown = client.get(f"/api/prds/{prd.id}/final-check", headers=auth).json()
     assert shown["checks"] == []
     assert shown["missing"] == ["auth-flow"]
+
+
+# ---- who records the check, and who decides (the second bounce) ---------------------------
+DIFFERS = {"rule": RULE, "verdict": "differs", "code_location": CODE, "wrong": "code"}
+
+
+def _key(client, auth, pid, name="boss", scopes=("read", "write", "gate")):
+    r = client.post("/api/api-keys", json={"name": name, "project_id": pid,
+                    "scopes": list(scopes)}, headers=auth)
+    assert r.status_code in (200, 201), r.text
+    return r.json()["plaintext"]
+
+
+def test_an_agent_key_records_the_final_check_over_rest(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    key = _key(client, auth, pid, name="reviewer")
+    r = client.post(f"/api/prds/{prd.id}/final-check", headers={"X-API-Key": key},
+                    json={"commit": COMMIT, "verdicts": [_match()]})
+    assert r.status_code == 200, r.text
+    assert r.json()["checks"][0]["recorded_by"] == "agent:reviewer"
+    shown = client.get(f"/api/prds/{prd.id}/final-check", headers=auth).json()
+    assert shown["checks"][0]["recorded_by"] == "agent:reviewer"
+    assert shown["missing"] == []
+
+
+def test_a_read_only_key_cannot_record_the_final_check(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    key = _key(client, auth, pid, name="reader", scopes=("read",))
+    r = client.post(f"/api/prds/{prd.id}/final-check", headers={"X-API-Key": key},
+                    json={"commit": COMMIT, "verdicts": [_match()]})
+    assert r.status_code == 404, r.text
+    assert db.query(SpecFinalCheck).count() == 0
+
+
+def test_the_reviewers_seat_records_the_final_check(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    boss = _key(client, auth, pid)
+    planner = _ok(client, boss, "register_agent",
+                  {"label": "planner", "role_hint": "planner"})["agent_id"]
+    bound = _bound(client, pid, boss, planner, "auth-flow")
+    agent = _register(client, bound)
+    out = _ok(client, bound["key"], "record_spec_review", {
+        "slug": "auth-flow", "commit": COMMIT, "prd_id": prd.id, "agent_id": agent,
+        "verdicts": [{"rule": RULE, "verdict": "not verified", "reason": "no test"}]})
+    assert out["checks"][0]["counts"]["not_verified"] == 1
+    assert out["checks"][0]["recorded_by"] == f"agent:{agent}"
+    db.expire_all()
+    assert db.query(SpecFinalCheck).one().prd_id == prd.id
+    # Without `prd_id` it is still the design review, which needs its two lists.
+    err = _err(client, bound["key"], "record_spec_review", {
+        "slug": "auth-flow", "commit": COMMIT, "agent_id": agent})
+    assert "sound" in err["message"]
+
+
+def test_an_agent_cannot_close_a_prd_with_a_rule_that_differs(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[DIFFERS])
+    boss = _key(client, auth, pid)
+    args = {"prd_id": prd.id, "dispositions": _defer_all(db, prd)}
+    for extra in ({}, {"rule_decisions": [{"rule": RULE, "decision": "accept"}]}):
+        err = _err(client, boss, "close_prd", {**args, **extra})
+        assert "only a person decides" in err["message"] and RULE in err["message"]
+    db.refresh(prd)
+    assert prd.status == "approved" and prd.close_record is None
+
+
+def test_the_service_refuses_a_decision_from_anyone_but_a_person(db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[DIFFERS])
+    for who in ("agent:boss", "boss", ""):
+        with pytest.raises(prd_svc.CloseRefused, match="only a person decides"):
+            prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd), closed_by=who,
+                              rule_decisions=[{"rule": RULE, "decision": "accept"}])
+    # A decision sent where no rule is open is still not an agent's to send.
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[_match()])
+    with pytest.raises(prd_svc.CloseRefused, match="only a person decides"):
+        prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd), closed_by="agent:boss",
+                          rule_decisions=[{"rule": RULE, "decision": "accept"}])
+
+
+def test_an_agent_still_closes_when_every_rule_matches(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[_match()],
+                       recorded_by="agent:reviewer")
+    boss = _key(client, auth, pid)
+    out = _ok(client, boss, "close_prd",
+              {"prd_id": prd.id, "dispositions": _defer_all(db, prd)})
+    assert out["closed_by"] == "agent:boss"
+    db.refresh(prd)
+    assert prd.close_record["final_checks"] == [{
+        "slug": "auth-flow", "spec_version": "2.0", "commit": COMMIT,
+        "recorded_by": "agent:reviewer", "recorded_by_closer": False}]
+
+
+def test_the_close_record_says_when_the_closer_recorded_the_check(db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[_match()],
+                       recorded_by="user:closer")
+    rec = prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd),
+                            closed_by="user:closer")
+    assert rec["final_checks"][0]["recorded_by_closer"] is True
+
+
+def test_a_check_of_another_version_does_not_satisfy_close(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[_match()])
+    row = db.query(SpecFinalCheck).one()
+    assert row.spec_version == "2.0"
+    row.spec_version = "1.0"
+    db.commit()
+    with pytest.raises(prd_svc.CloseRefused,
+                       match="auth-flow read version 1.0 and this PRD approved 2.0"):
+        prd_svc.close_prd(db, prd, dispositions=_defer_all(db, prd), closed_by="user:1")
+    shown = client.get(f"/api/prds/{prd.id}/final-check", headers=auth).json()
+    assert shown["missing"] == ["auth-flow"]
+    assert shown["stale"] == [{"slug": "auth-flow", "version": "2.0",
+                               "checked_version": "1.0"}]
+    ready = client.get(f"/api/prds/{prd.id}/close-readiness", headers=auth).json()
+    assert ready["final_check_missing"] == ["auth-flow"]
+    assert ready["final_check_stale"][0]["checked_version"] == "1.0"
+    assert ready["unresolved_rules"] == []
+
+
+def test_close_readiness_names_the_rules_a_person_must_decide(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[DIFFERS])
+    ready = client.get(f"/api/prds/{prd.id}/close-readiness", headers=auth).json()
+    assert ready["unresolved_rules"] == [
+        {"rule": RULE, "verdict": "differs", "slug": "auth-flow"}]
+    assert ready["final_check_missing"] == []
+
+
+def test_a_person_closes_over_rest_with_a_decision_per_rule(client, auth, db, pid):
+    prd = _changing_prd(db, pid)
+    sc.run_final_check(db, prd=prd, commit=COMMIT, verdicts=[DIFFERS],
+                       recorded_by="agent:reviewer")
+    body = {"dispositions": _defer_all(db, prd)}
+    refused = client.post(f"/api/prds/{prd.id}/close", headers=auth, json=body)
+    assert refused.status_code == 409 and RULE in refused.text
+    done = client.post(f"/api/prds/{prd.id}/close", headers=auth, json={
+        **body, "rule_decisions": [{"rule": RULE, "decision": "fix the code in GRPH-1"}]})
+    assert done.status_code == 200, done.text
+    decided = done.json()["rule_decisions"][0]
+    assert decided["decision"] == "fix the code in GRPH-1"
+    assert decided["decided_by"].startswith("user:")

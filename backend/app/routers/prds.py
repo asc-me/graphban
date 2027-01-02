@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app import errors
 from app.errors import Refused
-from app.models import User
+from app.models import ApiKey, User
 from app.providers import iter_reply, llm_meter
 from app.schemas import (
     GrillApplyIn,
@@ -35,13 +35,14 @@ from app.schemas import (
     WatcherOptInIn,
 )
 from app.security import authz
-from app.security.deps import get_current_user
+from app.security.deps import get_current_user, get_user_or_agent_key
 from app.services import events as events_svc
 from app.services import items as items_svc
 from app.services import platform as platform_svc
 from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull as spec_pull_svc
+from app.services import spec_reviews as spec_reviews_svc
 from app.services import prototypes as proto_svc
 
 router = APIRouter(prefix="/prds", tags=["prds"])
@@ -395,51 +396,65 @@ def prd_close_readiness(prd_id: str, db: Session = Depends(get_db),
     prd = _require_readable_prd(db, user, prd_id)
     out = prd_svc.close_readiness(db, prd)
     out["undispositioned"] = prd_svc.dropped_intent(db, prd) if out["can_close"] else []
+    out.update(_final_check_out(db, prd))
+    return out
+
+
+def _final_check_out(db: Session, prd) -> dict:
+    """The final-check fields close readiness carries (GRPH-3475): the stored checks, the
+    specs with no check of the approved version, and the rules a person must decide."""
     from app.services import spec_checks as checks_svc
 
-    checks = checks_svc.final_checks_for_prd(db, prd_id=prd.id, project_id=prd.project_id)
-    needed = checks_svc.reviewed_specs_changed_by(db, prd)
-    have = {c["slug"] for c in checks}
-    out["final_check"] = checks
-    out["final_check_missing"] = [s["slug"] for s in needed if s["slug"] not in have]
-    unresolved = []
-    for c in checks:
-        unresolved.extend(checks_svc.unresolved_rules(c["verdicts"]))
-    out["unresolved_rules"] = unresolved
-    return out
+    state = checks_svc.final_check_state(db, prd)
+    return {"final_check": state["checks"], "final_check_missing": state["missing"],
+            "final_check_stale": state["stale"], "unresolved_rules": state["unresolved_rules"]}
 
 
 @router.get("/{prd_id}/final-check")
 def prd_final_check(prd_id: str, db: Session = Depends(get_db),
                     user: User = Depends(get_current_user)):
-    """The stored final check of this PRD against each reviewed spec it changes (GRPH-3475)."""
+    """The stored final check of this PRD against each reviewed spec it changes (GRPH-3475).
+    `missing` names a spec with no check of the version this PRD approved; `stale` names
+    the ones whose only check read another version."""
     prd = _require_readable_prd(db, user, prd_id)
     from app.services import spec_checks as checks_svc
 
-    checks = checks_svc.final_checks_for_prd(
-        db, prd_id=prd.id, project_id=prd.project_id)
-    needed = checks_svc.reviewed_specs_changed_by(db, prd)
-    have = {c["slug"] for c in checks}
-    return {"checks": checks,
-            "missing": [s["slug"] for s in needed if s["slug"] not in have]}
+    state = checks_svc.final_check_state(db, prd)
+    return {"checks": state["checks"], "missing": state["missing"], "stale": state["stale"]}
 
 
 @router.post("/{prd_id}/final-check")
 def prd_record_final_check(prd_id: str, payload: FinalCheckIn, db: Session = Depends(get_db),
-                           user: User = Depends(get_current_user)):
+                           who: User | ApiKey = Depends(get_user_or_agent_key)):
     """Run and store the final check (GRPH-3475). Rules come from the approved spec;
-    hashes from the code graph at `commit`; prior verdicts from the store."""
-    _require_writable_prd(db, user, prd_id)
-    prd = _visible_prd(db, user, prd_id)
-    if prd is None:
-        raise HTTPException(404, "prd not found")
+    hashes from the code graph at `commit`; prior verdicts from the store. Needs write
+    access: a person, or the reviewer's key. A key limited to one spec review records
+    its own spec only."""
+    slug = payload.slug
+    if isinstance(who, ApiKey):
+        writable = authz.key_writable_ids(db, who)
+        prd = prd_svc.get_prd(db, prd_id, project_ids=writable)
+        if prd is None or prd.project_id not in writable:
+            raise HTTPException(404, "prd not found")
+        recorded_by = f"agent:{who.name or who.id}"
+        if who.spec_review_seat_id:
+            if slug and spec_reviews_svc.named_spec(db, prd.project_id, slug) != who.spec_review_slug:
+                raise Refused(403, f"api key {who.name!r} is limited to one spec review; it "
+                              f"records the final check of {who.spec_review_slug} only",
+                              rule_id=authz.SPEC_REVIEW_KEY_RULE)
+            slug = who.spec_review_slug
+    else:
+        _require_writable_prd(db, who, prd_id)
+        prd = _visible_prd(db, who, prd_id)
+        if prd is None:
+            raise HTTPException(404, "prd not found")
+        recorded_by = f"user:{who.id}"
     from app.services import spec_checks as checks_svc
 
     try:
         return checks_svc.run_final_check(
             db, prd=prd, commit=payload.commit, verdicts=payload.verdicts,
-            tests_passed=payload.tests_passed, recorded_by=f"user:{user.id}",
-            slug=payload.slug)
+            tests_passed=payload.tests_passed, recorded_by=recorded_by, slug=slug)
     except errors.NotFound as e:
         raise HTTPException(404, str(e)) from e
     except errors.Validation as e:

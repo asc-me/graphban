@@ -13,6 +13,7 @@ import {
 import type { Prd, PrdVersion } from "@/lib/types";
 
 import { TargetActivity } from "@/features/activity/TargetActivity";
+import { PrdClosePanel, finalCheckGap } from "./PrdClose";
 import { PrdRequestsPanel } from "./PrdRequests";
 import { RenumberNotice } from "./RenumberNotice";
 import {
@@ -463,19 +464,19 @@ function SpecsBlock({ prd, body }: { prd: Prd; body: string }) {
   );
 }
 
-/** The column beside the text on the reading page. */
 /** The final check of this PRD against each reviewed spec it changes (GRPH-3475). */
 export function PrdFinalCheckPanel({ prdId }: { prdId: string }) {
   const { data } = usePrdFinalCheck(prdId);
   const checks = data?.checks ?? [];
   const missing = data?.missing ?? [];
+  const stale = new Map((data?.stale ?? []).map((s) => [s.slug, s]));
   if (!checks.length && !missing.length) return null;
   return (
     <section data-testid="prd-final-check" className="rounded-[10px] border border-line-2 bg-surface-2 p-3">
       <h2 className="text-[13px] font-medium">Final check</h2>
       {missing.map((slug) => (
         <p key={slug} className="mt-2 text-small" data-testid="prd-final-check-missing">
-          No final check for {slug}
+          {finalCheckGap(slug, stale.get(slug))}
         </p>
       ))}
       {checks.map((c) => (
@@ -495,6 +496,7 @@ export function PrdFinalCheckPanel({ prdId }: { prdId: string }) {
   );
 }
 
+/** The column beside the text on the reading page. */
 export function PrdSide({ prd, body, hasDiagram, refresh, coverageLine }: {
   prd: Prd; body: string; hasDiagram: boolean; refresh: () => void;
   /** The one line about the coverage call while it loads or when it failed (GRPH-3684). */
@@ -518,6 +520,7 @@ export function PrdSide({ prd, body, hasDiagram, refresh, coverageLine }: {
       </div>
       <SpecsBlock prd={prd} body={body} />
       <PrdFinalCheckPanel prdId={prd.id} />
+      <PrdClosePanel prd={prd} refresh={refresh} />
       <LinkedItemsBlock prd={prd} />
       <LinkedRequestsBlock prd={prd} />
       <DocumentsBlock prd={prd} />
