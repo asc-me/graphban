@@ -3499,3 +3499,27 @@ def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch
         "looked_at": NOW.isoformat(), "failed": False, "behind": 2,
         "conflict": False, "conflict_count": 0, "target_commit": "abc123", "reason": "",
     }
+
+
+def test_coloured_pytest_output_names_the_same_failing_tests_as_plain(tmp_path):
+    """Real `--color=yes` output, with a parameter id holding ` - `, reads like plain output."""
+    (tmp_path / "test_sample.py").write_text(
+        "import pytest\n\n"
+        "@pytest.mark.parametrize('v', ['a - b', 'c'])\n"
+        "def test_param(v):\n    assert v == 'c'\n\n"
+        "def test_plain():\n    assert 0\n"
+    )
+
+    def run(color: str) -> str:
+        done = subprocess.run(
+            [sys.executable, "-m", "pytest", f"--color={color}", "-q", "--tb=no",
+             "-p", "no:cacheprovider", "test_sample.py"],
+            cwd=tmp_path, capture_output=True, text=True, check=False,
+        )
+        return done.stdout
+
+    coloured, plain = run("yes"), run("no")
+    assert "\x1b[" in coloured
+    expected = ["test_sample.py::test_param[a - b]", "test_sample.py::test_plain"]
+    assert upstream_sync.parse_failing_tests(plain) == expected
+    assert upstream_sync.parse_failing_tests(coloured) == expected
