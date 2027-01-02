@@ -222,3 +222,24 @@ def test_a_review_left_without_a_reviewer_is_counted_stuck_with_the_reason(
     assert until_merge.ci_unattestable(row)
     assert "review branch mismatch" in until_merge.ci_stuck_detail(row)
     assert "gb/never-existed" in until_merge.ci_stuck_detail(row)
+
+
+def test_a_checkout_that_was_not_asked_is_unknown_not_missing(tmp_path, monkeypatch):
+    """A directory that is not a checkout, and a checkout with no remote, are not missing.
+
+    Sabotage: report either as missing. `_ci_attested` then writes a mismatch note and
+    skips the CI split, which is the red the fleet suite hit on a local `git_repo`.
+    """
+    assert until_merge._branch_exists_on_remote_or_local(tmp_path, "gb/absent") == "unknown"
+    repo = _repo(tmp_path)
+    assert until_merge._branch_exists_on_remote_or_local(repo, "gb/absent") == "unknown"
+    assert wt_mod.worktree_folder_branch(tmp_path, "gb/absent") == ""
+
+    row = {"id": "GRPH-1", "branch": "gb/x", "status": "review"}
+    planner = _Planner()
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *_a: ("green", "a" * 40, ""))
+    monkeypatch.setattr(until_merge.observe, "emit", lambda *_a, **_k: None)
+    ready, waiting, blocked = _ci_attested(
+        [row], repo, set(), planner=planner, agent_id="GRPH-P1")
+    assert ready == [row] and waiting == [] and blocked == []
+    assert planner.calls == []

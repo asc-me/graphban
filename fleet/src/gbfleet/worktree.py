@@ -2001,8 +2001,13 @@ def worktree_folder_branch(repo: Path | str, branch: str) -> str:
     folder = name[len(BRANCH_PREFIX):]
     if not folder or "/" in folder or "\\" in folder:
         return ""
+    root = Path(repo)
+    # A directory that is not a checkout has no worktree list. Asking git walks up to a
+    # parent checkout and answers about that repository instead (GRPH-3775).
+    if not root.is_dir() or not (root / ".git").exists():
+        return ""
     try:
-        out = _git(repo, "worktree", "list", "--porcelain", check=False)
+        out = _git(root, "worktree", "list", "--porcelain", check=False)
     except (OSError, subprocess.SubprocessError, GitError):
         return ""
     current = ""

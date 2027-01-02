@@ -1163,27 +1163,29 @@ def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
 
     A branch only on the remote exists: the review reads it through `branch_ref`. A branch
     on neither, with the remote answering, is missing. A repo that is not a checkout, git
-    that raises, or a remote that could not be asked is `unknown`, never missing: an absent
-    answer is not evidence the branch never existed.
+    that raises, a checkout with no remote, or a remote that could not be asked is
+    `unknown`, never missing: an absent answer is not evidence the branch never existed.
     """
     if not branch:
         return "missing"
     try:
         root = Path(repo)
-        if not root.is_dir():
-            return "unknown"
-        # A directory that is not the top of a git checkout is not evidence of absence
-        # (GRPH-3775): `branch_exists` is false and `remote_for` sees no remote on any
-        # directory that exists, which would report every branch as missing.
-        top = wt_mod._git(root, "rev-parse", "--show-toplevel", check=False).strip()
-        if not top or Path(top).resolve() != root.resolve():
+        # Not the top of a checkout. Do not ask git: it walks up to a parent checkout,
+        # and `branch_exists` plus a remote that was never configured then report every
+        # branch missing (GRPH-3775). A linked worktree's `.git` is a file, so either
+        # kind counts. Comparing `rev-parse --show-toplevel` is the same question asked
+        # as a subprocess, which a rate-limited host must not spend, and a path spelling
+        # git prints on Windows does not match `Path.resolve`.
+        if not root.is_dir() or not (root / ".git").exists():
             return "unknown"
         if wt_mod.branch_exists(root, branch):
             return "exists"
         named = wt_mod.remote_name(root, branch)
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
         return "unknown"
-    if not named.known:
+    # No remote was asked. `remote_name` calls that a known absence so a cut can reuse
+    # the name; here it is not an answer that the branch a reviewer would read is gone.
+    if not named.known or not named.remote:
         return "unknown"
     return "exists" if named.exists else "missing"
 
