@@ -1275,6 +1275,8 @@ def _decide_link(db: Session, user: User, link_id: str, accept: bool,
             raise HTTPException(409, project_links_svc.filing_state(link))
         raise HTTPException(
             403, "only an owner of a project that has not yet agreed can answer a link request")
+    if not accept and link.consent != "requested":
+        raise HTTPException(409, project_links_svc.filing_state(link))
     try:
         decided = project_links_svc.decide(
             db, link, user_id=user.id, accept=accept,
