@@ -352,6 +352,9 @@ setup -> quotas | existing
 setup -> rule_proposals | existing
 slice_pull -> governance | existing
 spec_alignment -> prds | existing
+spec_causes -> agent_instructions | the trail reads the instructions kept for the attempt (GRPH-3732)
+spec_causes -> audit_export | merged tickets and their merge times come from the merge receipts (GRPH-3732)
+spec_causes -> stack | a part's graph id is the map's own id (GRPH-3732)
 spec_evidence -> stack | existing
 spec_evidence -> rules | a rule check reads which rules are on and at what level (GRPH-3462)
 spec_evidence -> scans | a scan check reads whether a category is clean at head (GRPH-3462)
@@ -367,6 +370,7 @@ spec_pull -> prds | existing
 spec_pull -> spec_ids | existing
 specs -> spec_pull | existing
 specs -> sync_storage | existing
+stack -> spec_causes | a replaced map keeps the range each new part first appeared in (GRPH-3732)
 stack -> fleet | existing
 stack -> instance_update | existing
 stack -> linear | existing

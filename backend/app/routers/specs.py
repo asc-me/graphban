@@ -23,6 +23,7 @@ from app.services import diagram_edit as diagram_svc
 from app.services import documents as docs_svc
 from app.services import prds as prd_svc
 from app.services import spec_checks as checks_svc
+from app.services import spec_causes as causes_svc
 from app.services import spec_evidence as evidence_svc
 from app.services import spec_reviews as reviews_svc
 from app.services import specs as specs_svc
@@ -302,6 +303,17 @@ def spec_match(project_id: str, db: Session = Depends(get_db),
     `no_map`, `map_stale` or `incomplete`; only `measured` carries counts. Reports only."""
     _require_access(db, who, project_id, write=False)
     return evidence_svc.match(db, project_id)
+
+
+@router.get("/causes")
+def spec_causes(project_id: str, db: Session = Depends(get_db),
+                who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """The trail behind each gap the live specs have with the Stack map (GRPH-3732): the
+    ticket that added the part, its PRD section at the version built from, and the
+    instructions its agent received. `counts.with_missing_step` is how many trails name a
+    step the ledger could not prove. Calls no model and no network; reading writes nothing."""
+    _require_access(db, who, project_id, write=False)
+    return causes_svc.summary(db, project_id)
 
 
 @router.get("/labels")
