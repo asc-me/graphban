@@ -147,7 +147,8 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
     return card
 
 
-def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False) -> dict:
+def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False,
+               source_texts: dict | None = None) -> dict:
     """A valid story for release `version`, from `draft` and the records in `facts`.
 
     `facts` maps each ticket in the release to `{"model", "send_backs", "prd"}`. Raises
@@ -180,6 +181,10 @@ def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bo
     large = sum(1 for c in cards if c["large"])
     if large > MAX_LARGE:
         raise StoryInvalid(f"{large} large cards; at most {MAX_LARGE} can be large")
+    if source_texts is not None:
+        from app.services import release_story_rules as rules
+
+        rules.require(cards, source_texts, rules.record_numbers(facts))
     cards.sort(key=lambda c: (_band(c), c["order"]))
     by_group = {g: sum(1 for c in cards if c["group"] == g) for g in GROUPS}
     return {"format_version": FORMAT_VERSION, "release": version,
