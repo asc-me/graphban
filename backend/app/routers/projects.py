@@ -285,12 +285,13 @@ def list_project_links(
     if db.get(Project, project_id) is None:
         raise HTTPException(404, "project not found")
     rows = project_links_svc.list_merged(db, project_id, user_id=user.id)
-    # Only the signed-in owner of the linked project answers a request (GRPH-3496).
+    # Only a signed-in owner of a project that has yet to agree answers (GRPH-3496, GRPH-3740).
     owner = authz.project_role(db, user.id, project_id) == "owner"
     for row in rows:
         row["can_answer"] = bool(
-            owner and row["direction"] == "in" and row["removed_at"] is None
-            and (row["consent"] == "requested" or row["made_before_owners_asked"]))
+            owner and row["removed_at"] is None
+            and (project_id in row["waiting_for_project_ids"]
+                 or (row["direction"] == "in" and row["made_before_owners_asked"])))
     return {"results": rows}
 
 
@@ -1327,23 +1328,27 @@ def send_back_link_contract(
 def _decide_link(db: Session, user: User, link_id: str, accept: bool,
                  forward_actions: list[str] | None = None,
                  back_actions: list[str] | None = None):
-    """Only a signed-in person who owns the linked project answers (GRPH-3496).
+    """Only a signed-in owner of a project that has yet to agree answers (GRPH-3496, GRPH-3740).
 
-    A person who cannot read either end gets 404. An admin, a writer or the owner of
-    the asking project gets 403. API keys never reach this route: it takes a person's
+    A link goes live once an owner of each project has agreed; either owner's decline
+    ends the request. A person who cannot read either end gets 404. An admin or a writer,
+    or an owner of a project that has already agreed, gets 403. API keys never reach this route: it takes a person's
     sign-in only.
     """
     link = _link_for_person(db, user, link_id)
-    if authz.project_role(db, user.id, link.to_project_id) != "owner":
-        raise HTTPException(403, "only the owner of the linked project can answer a link request")
-    if link.removed_at is not None or not (
-        link.consent == "requested" or (accept and link.made_before_owners_asked)
-    ):
-        raise HTTPException(409, project_links_svc.filing_state(link))
+    sides = project_links_svc.answering_sides(db, link, user.id)
+    if not sides:
+        if link.removed_at is not None or link.consent != "requested":
+            raise HTTPException(409, project_links_svc.filing_state(link))
+        raise HTTPException(
+            403, "only an owner of a project that has not yet agreed can answer a link request")
+    if not accept and link.consent != "requested":
+        raise Refused(409, project_links_svc.filing_state(link),
+                      rule_id="project_links.actions_link_gone")
     try:
         decided = project_links_svc.decide(
             db, link, user_id=user.id, accept=accept,
-            forward_actions=forward_actions, back_actions=back_actions)
+            forward_actions=forward_actions, back_actions=back_actions, sides=sides)
     except ValueError as e:
         raise HTTPException(422, str(e)) from e
     if decided:

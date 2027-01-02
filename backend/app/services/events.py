@@ -153,6 +153,15 @@ def record_project_link(db: Session, link, *, surface: str, project_ids,
                               "back": list(link.turned_off_back or [])}
     if action == "create_project_link" and link.agreed_by_user_id:
         meta["agreed_by_user_id"] = link.agreed_by_user_id
+    if action in ("create_project_link", "request_project_link", "accept_project_link"):
+        meta["from_agreed_by_user_id"] = link.from_agreed_by_user_id
+        waiting = []
+        if link.consent == "requested":
+            if link.agreed_at is None:
+                waiting.append(link.to_project_id)
+            if link.from_agreed_at is None:
+                waiting.append(link.from_project_id)
+        meta["waiting_for_project_ids"] = waiting
     if action == "remove_project_link":
         meta["removed_by_agent_id"] = link.removed_by_agent_id
         meta["removed_by_key_id"] = link.removed_by_key_id
