@@ -561,6 +561,19 @@ def test_a_checkout_with_no_git_identity_fails_with_a_plain_reason(tmp_path, mon
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+    # A CI host's passwd/hostname gives `git var` an auto-detected identity when no
+    # config is set, while this laptop's fails. Make the auto-detect succeed unless
+    # the code explicitly asks git to refuse it, so the test fails on every host.
+    real_git = contribute._git
+
+    def git_with_host_autodetect(path, *args, env=None, timeout=120.0):
+        if "var" in args and "user.useConfigOnly=true" not in args:
+            return subprocess.CompletedProcess(
+                ["git", *args], 0,
+                stdout="Runner <runner@host.invalid> 1700000000 +0000\n", stderr="")
+        return real_git(path, *args, env=env, timeout=timeout)
+
+    monkeypatch.setattr(contribute, "_git", git_with_host_autodetect)
 
     with pytest.raises(contribute.ContributeError) as exc:
         contribute.build_preview(

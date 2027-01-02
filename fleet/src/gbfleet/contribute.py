@@ -581,11 +581,12 @@ def _commit_env(repo_path: Path | str, env: dict) -> dict:
 
     `git var` gives the identity Git would use here (environment, repository config or
     global config); when none is set the contribution fails with a plain reason instead
-    of borrowing someone else's name.
+    of borrowing someone else's name. `user.useConfigOnly=true` makes Git reject the
+    username/hostname identity it otherwise auto-detects, which differs between hosts.
     """
     out = dict(env)
     for role, var in (("AUTHOR", "GIT_AUTHOR_IDENT"), ("COMMITTER", "GIT_COMMITTER_IDENT")):
-        done = _git(repo_path, "var", var, env=env)
+        done = _git(repo_path, "-c", "user.useConfigOnly=true", "var", var, env=env)
         line = next(
             (text.strip() for text in (done.stdout or "").splitlines() if text.strip()), "")
         who = re.match(r"^(.*?)\s*<([^<>]+)>\s+\d+\s+[+-]\d{4}$", line)
