@@ -106,6 +106,38 @@ def test_confirming_and_removing_are_their_own_calls(client, auth, proj, db, mon
     assert "security" not in got["cards"][0] and got["cards"][0]["security_removed_by"]
 
 
+def test_saving_a_card_keeps_the_order_a_person_set(client, auth, proj, db, monkeypatch):
+    key, url = _draft(db, proj, monkeypatch)
+    mine = {**_quiet_card(key), "group": "New", "title": "Ready", "order": 7}
+    got = client.put(url + "/card", json={"card": mine}, headers=auth)
+    assert got.status_code == 200, got.text
+    assert got.json()["cards"][0]["order"] == 7
+
+
+def test_package_offer_names_why_there_is_no_approved_page(client, auth, proj, db, monkeypatch):
+    url = f"/api/projects/{proj}/releases/{VERSION}/draft"
+    assert client.get(url + "/package", headers=auth).json() == {
+        "packaged": False, "reason": "no_draft", "cards": []}
+    _draft(db, proj, monkeypatch)
+    assert client.get(url + "/package", headers=auth).json()["reason"] == "not_approved"
+    row = db.query(ReleaseStoryDraft).one()
+    row.state = "failed"
+    db.commit()
+    assert client.get(url + "/package", headers=auth).json()["reason"] == "failed"
+    from datetime import datetime, timezone
+
+    row.state = "running"
+    row.heartbeat_at = datetime.now(timezone.utc)
+    db.commit()
+    assert client.get(url + "/package", headers=auth).json()["reason"] == "no_answer"
+    row.state = "ready"
+    db.commit()
+    client.post(url + "/approve", headers=auth)
+    got = client.get(url + "/package", headers=auth).json()
+    assert got["packaged"] is True and len(got["cards"]) == 1
+    assert client.post(url + "/out", headers=auth).json()["out"] is True
+
+
 def test_saving_runs_edit_card_and_approving_runs_require_approvable(client, auth, proj, db,
                                                                       monkeypatch):
     key, url = _draft(db, proj, monkeypatch)

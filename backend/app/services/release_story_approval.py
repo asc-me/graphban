@@ -80,7 +80,8 @@ def edit_card(db: Session, project_id: str, version: str, card: dict) -> Release
             checked[k] = old[k]
     texts, records = _context(db, row)
     changes = {k: checked[k] for k in ("title", "what_changed", "how_it_helps", "picture",
-                                       "sources", "group", "large", "try_it") if k in checked}
+                                       "sources", "group", "large", "try_it", "order")
+               if k in checked}
     new = rules.edit_card(dict(old), changes, texts, records)
     row.cards = [new if c.get("ticket") == ticket else c for c in cards]
     row.edited = sorted({*(row.edited or []), ticket})
@@ -138,6 +139,34 @@ def package(db: Session, project_id: str, version: str) -> list[dict]:
     if not is_approved(row):
         raise NotApproved(f"the story for {version} is not approved")
     return [dict(c) for c in row.approved_cards]
+
+
+# Why the second step goes on without a story. The script prints the matching sentence.
+NO_STORY = {
+    "no_draft": "there is no draft",
+    "failed": "the draft failed",
+    "not_approved": "the draft was not approved",
+    "no_answer": "the draft got no answer",
+}
+
+
+def package_offer(db: Session, project_id: str, version: str) -> dict:
+    """What the second step may package: the approved page, or why it goes on without one.
+
+    Never raises for a missing, failed, running or unapproved draft: a release is never
+    blocked by this page. The approved path is `package()`, so a caller that skips this
+    still cannot take an unapproved draft."""
+    try:
+        row = runs.get_draft(db, project_id, version)
+    except errors.NotFound:
+        return {"packaged": False, "reason": "no_draft", "cards": []}
+    if row.state == "running":
+        return {"packaged": False, "reason": "no_answer", "cards": []}
+    if row.state == "failed":
+        return {"packaged": False, "reason": "failed", "cards": []}
+    if not is_approved(row):
+        return {"packaged": False, "reason": "not_approved", "cards": []}
+    return {"packaged": True, "reason": None, "cards": package(db, project_id, version)}
 
 
 def mark_out(db: Session, project_id: str, version: str) -> ReleaseStoryDraft:

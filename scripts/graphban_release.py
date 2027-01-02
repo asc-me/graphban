@@ -1860,12 +1860,63 @@ def draft_story(version: str, commits: list[str], *, call=_draft_call, sleep=tim
 
 
 def draft_step(repo: pathlib.Path, version: str, *, git_run=None, draft=None) -> str:
-    """The first release step after the version is stamped: ask for the story draft."""
+    """The first release step after the version is stamped: ask for the story draft.
+
+    Stops after the draft. Packaging is the second step (`publish`), and this step never
+    waits for a person to approve."""
     try:
         commits = release_commits(repo, version, "HEAD", git_run=git_run)
     except Exception:  # noqa: BLE001 - no commit list: the draft is asked for without one
         commits = []
-    return draft(version, commits)
+    state = draft(version, commits)
+    print("First step stops after the draft. Approve the page, then publish.")
+    return state
+
+
+STORY_FILE = "release-story.json"
+NO_STORY = {
+    "no_draft": "there is no draft",
+    "failed": "the draft failed",
+    "not_approved": "the draft was not approved",
+    "no_answer": "the draft got no answer",
+}
+
+
+def package_story(version: str, *, call=_draft_call, out=print) -> list | None:
+    """The approved page for the second step, or None to go on without a story.
+
+    Calls Graphban's package route, which itself calls `release_story_approval.package`.
+    Never raises: a failed draft, an unapproved draft, no draft, or no answer from the
+    server lets the release go on with plain notes, and says which."""
+    try:
+        got = call("GET", f"/releases/{version}/draft/package", None)
+    except RuntimeError as e:
+        out(f"Release story: no answer from the server ({e}); going on with plain notes.")
+        return None
+    if got.get("packaged") and isinstance(got.get("cards"), list):
+        out(f"Release story: packaging the approved page ({len(got['cards'])} cards).")
+        return list(got["cards"])
+    reason = str(got.get("reason") or "not_approved")
+    why = NO_STORY.get(reason, reason)
+    out(f"Release story: {why}; going on with plain notes.")
+    return None
+
+
+def mark_story_out(version: str, *, call=_draft_call) -> None:
+    """Tell Graphban the release has gone out. A failure here does not undo the publish."""
+    try:
+        call("POST", f"/releases/{version}/draft/out", {})
+    except RuntimeError as e:
+        print(f"WARNING: could not mark the release story as out ({e})", file=sys.stderr)
+
+
+def write_story(out: pathlib.Path, version: str, cards: list) -> pathlib.Path:
+    """Write the approved page next to the tarball. Packing it inside is GRPH-3765."""
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / STORY_FILE
+    path.write_text(json.dumps({"format_version": 1, "release": version, "cards": cards},
+                               indent=2) + "\n", encoding="utf-8")
+    return path
 
 
 def cmd_stamp(repo: pathlib.Path, version: str | None, *, today: dt.date,
@@ -2074,7 +2125,8 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
                 scan=scan_release_tree, items=server_item_states,
                 lock_now=time.time, record=None, full_pass=None,
                 prior_passes: dict[str, str] | None = None,
-                override_reason: str = "", override_by: str = "") -> int:
+                override_reason: str = "", override_by: str = "",
+                package=None, gone_out=None) -> int:
     """Tag + pack + GitHub Release. Does not merge and does not apply.
 
     `full_pass` is the GRPH-3613 check (`check_full_pass`); `main` always passes it. None
@@ -2143,7 +2195,8 @@ def cmd_publish(repo: pathlib.Path, version: str | None, *,
                               where=where, api_only=api_only, dry_run=dry_run, run=run,
                               pack=pack, gh_run=gh_run, scan=scan, items=items,
                               record=record, full_pass=full_pass, prior_passes=prior_passes,
-                              override_reason=override_reason, override_by=override_by)
+                              override_reason=override_reason, override_by=override_by,
+                              package=package, gone_out=gone_out)
     finally:
         if mine:
             release_lock(repo, mine, git_run=run)
@@ -2154,7 +2207,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
                    rules: dict[str, bool], where: str, api_only: bool, dry_run: bool,
                    run, pack, gh_run, scan, items, record=None, full_pass=None,
                    prior_passes: dict[str, str] | None = None,
-                   override_reason: str = "", override_by: str = "") -> int:
+                   override_reason: str = "", override_by: str = "",
+                   package=None, gone_out=None) -> int:
     """`cmd_publish` under the release lock: the remaining rules, then pack and release.
 
     The tag check runs here, not before the lock, so two sessions cannot both see the tag
@@ -2253,6 +2307,9 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     if override_line:
         notes = notes.rstrip() + "\n\n" + override_line + "\n"
 
+    # Second step: package only an approved page. Never wait, never refuse the release.
+    story_cards = package(version) if package is not None else None
+
     if dry_run:
         print(f"would pack {ref} ({short}) as {want}")
         if existing:
@@ -2291,6 +2348,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     if not tarball.is_file():
         return _fail(f"pack did not write {tarball} — refusing to publish a "
                      "source-zip-only GitHub Release")
+    if story_cards is not None:
+        write_story(out, version, story_cards)
 
     if isinstance(existing, dict):
         up = gh_run(["release", "upload", version, str(tarball), "--clobber"])
@@ -2336,6 +2395,8 @@ def _publish_ruled(repo: pathlib.Path, version: str, *, ref: str, sha: str, shor
     print(f"asset {want}")
     print("Not marked latest. /releases/latest is unchanged.")
     print("Do not apply from this script.")
+    if gone_out is not None:
+        gone_out(version)
     return 0
 
 
@@ -4950,6 +5011,8 @@ def main(argv: list[str] | None = None) -> int:
             prior_passes=prior,
             override_reason=args.override_reason,
             override_by=args.override_by,
+            package=package_story,
+            gone_out=mark_story_out,
         )
     if args.cmd == "promote":
         return cmd_promote_many(repo, args.version, override=args.override,

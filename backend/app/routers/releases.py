@@ -159,6 +159,29 @@ def _person_act(fn):
         raise HTTPException(422, str(e))
 
 
+@router.get("/releases/{version}/draft/package")
+def draft_package(project_id: str, version: str, db: Session = Depends(get_db),
+                  principal=Depends(get_user_or_agent_key)):
+    """The approved page for the release script's second step, or why it packages none.
+
+    Always 200: a missing, failed, running or unapproved draft is a reason, not a refusal,
+    because a release is never blocked by this page. An access key that can write the
+    project may read it; approving stays a person's act."""
+    _draft_check(principal, project_id, db)
+    return approval_svc.package_offer(db, project_id, version)
+
+
+@router.post("/releases/{version}/draft/out")
+def draft_out(project_id: str, version: str, db: Session = Depends(get_db),
+              principal=Depends(get_user_or_agent_key)):
+    """The release has gone out: later edits leave the approved page as it was."""
+    _draft_check(principal, project_id, db)
+    try:
+        return runs_svc.draft_dict(approval_svc.mark_out(db, project_id, version))
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+
+
 @router.post("/releases/{version}/draft/approve")
 def draft_approve(project_id: str, version: str, db: Session = Depends(get_db),
                   principal=Depends(get_user_or_agent_key)):
