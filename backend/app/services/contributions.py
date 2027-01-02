@@ -887,7 +887,7 @@ def file_update_problem(
             "v": 1, "repo": normalized_repo, "target": reported_target,
             "branch": reported_branch, "rh": report_hash, "added": owned,
         })
-        changed = _changed_tickets(db, project_id, conflicts[:MAX_LISTED_PROBLEMS])
+        changed = _changed_tickets(db, project_id, touchpoints[:MAX_LISTED_PROBLEMS])
         description = _problem_description(
             repo=normalized_repo, target_repo=reported_target,
             target_branch=reported_branch, target_commit=commit,
@@ -910,7 +910,7 @@ def file_update_problem(
         "v": 1, "repo": normalized_repo, "target": reported_target,
         "branch": reported_branch, "rh": report_hash, "added": touchpoints,
     })
-    changed = _changed_tickets(db, project_id, conflicts[:MAX_LISTED_PROBLEMS])
+    changed = _changed_tickets(db, project_id, touchpoints[:MAX_LISTED_PROBLEMS])
     description = _problem_description(
         repo=normalized_repo, target_repo=reported_target,
         target_branch=reported_branch, target_commit=commit,

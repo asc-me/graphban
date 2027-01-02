@@ -805,6 +805,41 @@ def test_an_update_problem_files_one_ticket_and_a_newer_commit_updates_it(db):
     assert third["created"] is True and third["item"] != first["item"]
 
 
+def test_test_only_reports_show_prior_tickets_for_the_current_failing_file(db):
+    from app.models import utcnow
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    sync = items_svc.create_item(
+        db, title="Sync change", project_id="core", repo=REPO,
+        touchpoints=["tests/test_sync.py"])
+    merge = items_svc.create_item(
+        db, title="Merge change", project_id="core", repo=REPO,
+        touchpoints=["tests/test_merge.py"])
+    for ticket in (sync, merge):
+        ticket.status = "done"
+        ticket.done_at = utcnow()
+    db.commit()
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, failing_tests=["tests/test_sync.py::test_one"],
+    )
+    assert first["created"]
+    item = db.get(Item, first["id"])
+    assert sync.key in item.description
+    assert merge.key not in item.description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, failing_tests=["tests/test_merge.py::test_two"],
+    )
+    assert second["updated"] and second["id"] == first["id"]
+    assert merge.key in item.description
+    assert sync.key not in item.description
+
+
 def test_an_update_problem_needs_a_stored_target_and_a_problem(db):
     _ensure_line(db)
     contrib.set_contribution(
