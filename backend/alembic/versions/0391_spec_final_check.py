@@ -3,16 +3,16 @@
 Adds `spec_change_verdicts` so an earlier match can be reused, and `spec_final_checks`
 so close reads a stored result rather than a list the client sends. Reversible.
 
-Revision ID: 0390
-Revises: 0389
+Revision ID: 0391
+Revises: 0390
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0390"
-down_revision: Union[str, None] = "0389"
+revision: str = "0391"
+down_revision: Union[str, None] = "0390"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
