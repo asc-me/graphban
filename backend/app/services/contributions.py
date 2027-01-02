@@ -176,6 +176,124 @@ def list_for_project(db: Session, project_id: str) -> list[dict]:
     return [view(row.repo, row) for row in rows]
 
 
+#: Whether the target repository has a ticket (GRPH-3565, P170). A second fact on the
+#: ticket, never its status: merging here leaves it `done` and `not_sent`.
+CONTRIBUTION_STATES = (
+    "not_sent",
+    "proposed",
+    "changes_requested",
+    "accepted",
+    "declined",
+)
+DEFAULT_CONTRIBUTION_STATE = "not_sent"
+#: Methods whose finished work is sent to a target by PR. `own` sends nowhere and
+#: `follow` tracks the target without sending.
+SENDING_METHODS = ("fork", "shared")
+
+
+def ready_groups(db: Session, project_id: str) -> list[dict]:
+    """Finished tickets the target does not have yet, grouped by PRD or line.
+
+    A ticket is ready when it is `done` here, `not_sent`, and builds in a repository whose
+    contribution method sends work to a target (`fork` or `shared`). Not done, already
+    sent (any other state), or building in an `own` or `follow` repository is not on the
+    page. Tickets with neither a PRD nor a line stay in one ungrouped bucket, so nothing
+    finished disappears.
+    """
+    from app.models import Line, Prd
+    from app.services import items as items_svc
+
+    rows = db.scalars(
+        select(Item)
+        .where(
+            Item.project_id == project_id,
+            Item.status == "done",
+            Item.contribution_state == DEFAULT_CONTRIBUTION_STATE,
+        )
+        .order_by(Item.number, Item.id)
+    ).all()
+    if not rows:
+        return []
+
+    project_repos = items_svc.project_repos(db, rows)
+    settings = db.scalars(
+        select(RepoContribution).where(RepoContribution.project_id == project_id)
+    ).all()
+    methods = {setting.repo: setting.method for setting in settings}
+
+    ready: list[Item] = []
+    repos: dict[str, str] = {}
+    for item in rows:
+        repo = items_svc.item_repo(db, item, project_repos)
+        if not repo:
+            continue
+        try:
+            key = _key(repo)
+        except Validation:
+            continue
+        if methods.get(key, DEFAULT_METHOD) not in SENDING_METHODS:
+            continue
+        ready.append(item)
+        repos[item.id] = key
+    if not ready:
+        return []
+
+    prd_ids = {item.prd_id for item in ready if item.prd_id}
+    line_ids = {item.line_id for item in ready if item.line_id}
+    prds = {
+        row.id: row
+        for row in db.scalars(
+            select(Prd).where(Prd.project_id == project_id, Prd.id.in_(prd_ids))
+        ).all()
+    } if prd_ids else {}
+    lines = {
+        row.id: row
+        for row in db.scalars(select(Line).where(Line.id.in_(line_ids))).all()
+    } if line_ids else {}
+
+    groups: dict[tuple[str, str], dict] = {}
+    for item in ready:
+        if item.prd_id:
+            prd = prds.get(item.prd_id)
+            group_key = ("prd", item.prd_id)
+            meta = {
+                "kind": "prd",
+                "id": prd.key if prd is not None else item.prd_key,
+                "title": prd.title if prd is not None else "Unknown PRD",
+            }
+        elif item.line_id:
+            line = lines.get(item.line_id)
+            group_key = ("line", item.line_id)
+            meta = {
+                "kind": "line",
+                "id": line.key if line is not None else item.line_key,
+                "title": line.title if line is not None else "Unknown line",
+            }
+        else:
+            group_key = ("none", "")
+            meta = {"kind": "none", "id": None, "title": "No PRD or line"}
+        group = groups.get(group_key)
+        if group is None:
+            group = {**meta, "items": []}
+            groups[group_key] = group
+        group["items"].append({
+            "id": item.key,
+            "title": item.title,
+            "status": item.status,
+            "contribution_state": item.contribution_state,
+            "prd_id": item.prd_key,
+            "line_id": item.line_key,
+            "repo": repos[item.id],
+        })
+
+    def order(entry: tuple[tuple[str, str], dict]):
+        key, group = entry
+        rank = {"prd": 0, "line": 1, "none": 2}[key[0]]
+        return (rank, group.get("id") or "", group["title"].lower())
+
+    return [group for _, group in sorted(groups.items(), key=order)]
+
+
 def set_contribution(
     db: Session,
     project_id: str,

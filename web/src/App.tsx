@@ -7,6 +7,7 @@ import { useAuth } from "@/features/auth/AuthContext";
 import { LoginPage } from "@/features/auth/LoginPage";
 import { ResetPasswordPage } from "@/features/auth/ResetPasswordPage";
 import { ActivityView } from "@/features/activity/ActivityView";
+import { ContributionsView } from "@/features/contributions/ContributionsView";
 import { CodeGraphView } from "@/features/code/CodeGraphView";
 import { RulesView } from "@/features/rules/RulesView";
 import { StackView } from "@/features/stack/StackView";
@@ -106,6 +107,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["impact", <ImpactView />],
   ["flow", <FlowView />],
   ["activity", <ActivityView />],
+  ["contributions", <ContributionsView />],
   ["live", <LiveView />],
   ["runs", <RunsView />],
   ["runs/:runId", <RunDetailView />],

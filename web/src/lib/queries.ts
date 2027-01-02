@@ -87,6 +87,7 @@ export const keys = {
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
   contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
+  contributionReady: (projectId: string) => ["contribution-ready", projectId] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -1815,6 +1816,15 @@ export function useContribution(projectId: string, repo: string) {
     queryFn: () => api.contributions(projectId, repo),
     enabled: !!projectId && !!repo,
     select: (data): ContributionSetting | undefined => data.contributions[0],
+  });
+}
+
+/** Finished `not_sent` tickets grouped by PRD or line (GRPH-3565, P170). */
+export function useContributionReady(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributionReady(projectId),
+    queryFn: () => api.contributionReady(projectId),
+    enabled: !!projectId,
   });
 }
 

@@ -820,6 +820,12 @@ class Item(Base):
     title: Mapped[str] = mapped_column(String)
     description: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String, default="backlog")
+    #: Whether the target repository has this ticket (GRPH-3565, P170). A second fact on
+    #: the ticket, never its status: `not_sent`, `proposed`, `changes_requested`,
+    #: `accepted` or `declined` (services/contributions.CONTRIBUTION_STATES). Merging here
+    #: leaves a ticket `done` and `not_sent` until a contribution is sent.
+    contribution_state: Mapped[str] = mapped_column(
+        String, default="not_sent", server_default="not_sent", nullable=False)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     touchpoints: Mapped[list] = mapped_column(JSON, default=list)  # files/globs/modules the item affects
     #: The one area of the project this item belongs to (GRPH-3486), by name. Suggested from the

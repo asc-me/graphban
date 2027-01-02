@@ -1251,3 +1251,115 @@ def test_the_update_problem_and_sent_files_routes(client, auth, db):
     assert second.status_code == 200, second.text
     assert second.json()["created"] is False
     assert second.json()["item"] == first.json()["item"]
+
+
+# ---- What is ready (GRPH-3565, P170) -----------------------------------------------------
+
+def _state_migration():
+    versions = _BACKEND / "alembic" / "versions"
+    migration, = versions.glob("*_item_contribution_state.py")
+    spec = importlib.util.spec_from_file_location("mig_item_contribution_state", migration)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_a_merged_ticket_reads_done_and_not_sent(db):
+    from app.models import utcnow
+
+    item = items_svc.create_item(db, title="Merged here", project_id="core")
+    item.status = "done"
+    item.done_at = utcnow()
+    db.commit()
+    out = items_svc.item_dict(item)
+    assert out["status"] == "done"
+    assert out["contribution_state"] == "not_sent"
+
+
+def test_ready_lists_only_done_not_sent_tickets_in_sending_repositories(db):
+    from app.models import utcnow
+    from app.services import prds as prds_svc
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    other_repo = "github.com/acme/other"
+    own_repo = "github.com/acme/own"
+    shared_repo = "github.com/acme/shared"
+    line = _ensure_line(db)
+    prd = prds_svc.create_prd(db, title="Target work", project_id="core")
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    contrib.set_contribution(db, "core", other_repo, method="follow", target_repo=TARGET)
+    contrib.set_contribution(db, "core", own_repo, method="own")
+    contrib.set_contribution(
+        db, "core", shared_repo, method="shared", target_branch="integration")
+
+    def finished(**kwargs):
+        title = kwargs.pop("title")
+        item = items_svc.create_item(db, title=title, project_id="core", **kwargs)
+        item.status = "done"
+        item.done_at = utcnow()
+        db.commit()
+        return item
+
+    by_prd = finished(title="PRD ticket", prd_id=prd.id)
+    by_line = finished(title="Line ticket", line_id=line.id, kind="fix")
+    by_shared = finished(title="Shared ticket", repo=shared_repo)
+    follow = finished(title="Follow ticket", repo=other_repo)
+    own = finished(title="Own ticket", repo=own_repo)
+    not_done = items_svc.create_item(db, title="Not done", project_id="core", prd_id=prd.id)
+    proposed = finished(title="Proposed ticket", prd_id=prd.id)
+    proposed.contribution_state = "proposed"
+    db.commit()
+    accepted = finished(title="Accepted ticket", prd_id=prd.id)
+    accepted.contribution_state = "accepted"
+    db.commit()
+
+    groups = contrib.ready_groups(db, "core")
+    prd_group, = [g for g in groups if g["kind"] == "prd"]
+    assert prd_group["id"] == prd.key
+    assert prd_group["title"] == "Target work"
+    assert [it["id"] for it in prd_group["items"]] == [by_prd.key]
+    line_group, = [g for g in groups if g["kind"] == "line"]
+    assert line_group["id"] == line.key
+    assert [it["id"] for it in line_group["items"]] == [by_line.key]
+    none_group, = [g for g in groups if g["kind"] == "none"]
+    assert none_group["id"] is None
+    assert by_shared.key in {it["id"] for it in none_group["items"]}
+    listed = {it["id"] for g in groups for it in g["items"]}
+    assert {by_prd.key, by_line.key, by_shared.key} <= listed
+    assert not {follow.key, own.key, not_done.key, proposed.key, accepted.key} & listed
+    assert all(it["contribution_state"] == "not_sent"
+               for g in groups for it in g["items"])
+
+
+def test_item_contribution_state_migration_upgrade_and_downgrade_round_trip():
+    eng = create_engine("sqlite://")
+    with eng.begin() as conn:
+        conn.execute(text("CREATE TABLE items (id VARCHAR PRIMARY KEY)"))
+    mod = _state_migration()
+    _run(eng, mod.upgrade)
+    cols = {c["name"] for c in inspect(eng).get_columns("items")}
+    assert "contribution_state" in cols
+    _run(eng, mod.downgrade)
+    assert "contribution_state" not in {c["name"] for c in inspect(eng).get_columns("items")}
+
+
+def test_the_ready_contributions_route(client, auth, db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+    item = items_svc.create_item(db, title="Ready ticket", project_id="core")
+    item.status = "done"
+    item.done_at = utcnow()
+    db.commit()
+    r = client.get("/api/projects/core/contributions/ready", headers=auth)
+    assert r.status_code == 200, r.text
+    groups = r.json()["groups"]
+    items = {it["id"]: it for g in groups for it in g["items"]}
+    assert item.key in items
+    assert items[item.key]["contribution_state"] == "not_sent"
+    assert groups[0]["kind"] == "none"
