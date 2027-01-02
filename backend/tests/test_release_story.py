@@ -99,3 +99,27 @@ def test_ticket_facts_cover_each_ticket_in_the_release(client, auth, proj, db):
     db.expire_all()
     release = db.query(Release).one()
     assert rs.ticket_facts(db, release) == {t: {"model": None, "send_backs": 0, "prd": None}}
+
+
+def test_reading_unknown_template_drops_only_the_picture():
+    d = _draft()
+    d["release"] = "2027.01.2"
+    d["cards"][0]["picture"] = {"template": "hologram", "values": {}}
+    with pytest.raises(rs.StoryInvalid):
+        rs.make_story("2027.01.2", FACTS, d)
+    story = rs.read_story(d, FACTS)
+    assert story is not None and len(story["cards"]) == 3
+    card = next(c for c in story["cards"] if c["ticket"] == "GRPH-1")
+    assert card["picture"] is None and card["title"] == "A"
+
+
+def test_reading_unknown_format_version_or_invalid_file_is_no_story():
+    d = _draft()
+    d["release"] = "2027.01.2"
+    assert rs.read_story(copy.deepcopy(d), FACTS) is not None
+    d["format_version"] = 2
+    assert rs.read_story(d, FACTS) is None
+    d["format_version"] = 1
+    d["cards"].pop()
+    assert rs.read_story(d, FACTS) is None
+    assert rs.read_story("nope", FACTS) is None
