@@ -869,6 +869,7 @@ export function useSpecCauseActions(projectId: string) {
   return {
     decide: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; decision: "confirmed" | "rejected" }) => api.specCauseDecide(projectId, gapOf(v.gap), v.decision), onSuccess: done }),
     file: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; local?: boolean }) => api.specCauseFile(projectId, gapOf(v.gap), v.local), onSuccess: done }),
+    filePrd: useMutation({ mutationFn: (v: { gap: { kind: string; key: string } }) => api.specCauseFilePrd(projectId, gapOf(v.gap)), onSuccess: done }),
     report: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; title: string; detail: string }) => api.specCauseReport(projectId, gapOf(v.gap), v.title, v.detail), onSuccess: done }),
   };
 }
