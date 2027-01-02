@@ -1477,31 +1477,37 @@ def _names_a_test(found: str) -> bool:
 def parse_failing_tests(detail: str) -> list[str]:
     """Test names from a failed test command's output, in order, deduplicated.
 
-    Reads pytest's `FAILED <node>[ - reason]` / `ERROR <node>` summary lines and unittest's
-    `FAIL: <name>` lines. Anything else stays unnamed; the caller names the command failure
-    as the fallback material rather than guessing test names.
+    Read pytest summaries and verbose failures, and unittest's `FAIL:` and `ERROR:` lines.
+    Pytest uses `] - ` between a parameterized node and its reason. That sequence inside
+    an ID is ambiguous in the output, so the first occurrence ends the name.
+    The caller names the failed command when there are no recognized tests.
     """
-    names: list[str] = []
+    import re
+
+    names: dict[str, None] = {}
     for raw in str(detail or "").splitlines():
         line = raw.strip()
-        for prefix in ("FAILED ", "ERROR "):
-            if line.startswith(prefix):
-                found = line[len(prefix):].split(" - ", 1)[0].strip()
-                if prefix == "ERROR " and not _names_a_test(found):
-                    break
-                if found and found not in names:
-                    names.append(found)
-                break
+        if line.startswith(("FAIL: ", "ERROR: ")):
+            found = line.partition(": ")[2].strip()
+        elif line.startswith(("FAILED ", "ERROR ")):
+            summary = line.partition(" ")[2]
+            found = summary.partition(" - ")[0]
+            if "[" in found:
+                end = summary.find("] - ", found.index("["))
+                found = summary[:end + 1] if end >= 0 else summary
+            found = found.strip()
+            if not _names_a_test(found):
+                continue
         else:
-            if line.startswith("FAIL: "):
-                found = line[len("FAIL: "):].strip()
-                if found and found not in names:
-                    names.append(found)
-            elif " FAILED" in line and not line.startswith("<"):
-                found = line.split(" FAILED", 1)[0].strip()
-                if found and found not in names:
-                    names.append(found)
-    return names
+            verbose = re.fullmatch(
+                r"(.+::.+) FAILED(?: \(.*\)| - .+)?(?:\s+\[\s*\d+%\])?", line
+            )
+            if not verbose or not _names_a_test(verbose[1]):
+                continue
+            found = verbose[1]
+        if found:
+            names[found] = None
+    return list(names)
 
 
 def _report_update_problem(client, *, repo: str, look: TargetLook,

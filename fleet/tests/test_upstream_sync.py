@@ -2934,6 +2934,79 @@ def test_a_squash_conflict_with_no_sent_record_files_a_maintenance_ticket(
     assert problems[0]["conflict_files"] == ["unsent.txt"]
 
 
+@pytest.mark.parametrize(("output", "expected"), [
+    pytest.param(
+        """@pytest.mark.parametrize("value", [1,2,3,4], ids=["red - one","red - two","a] b","x FAILED y"])
+____________________________ test_color[x FAILED y] ____________________________
+FAILED tests/test_a.py::test_color[red - one] - assert 1 == 0
+FAILED tests/test_a.py::test_color[red - two] - assert 2 == 0
+FAILED tests/test_a.py::test_color[a] b] - assert 3 == 0
+FAILED tests/test_a.py::test_color[x FAILED y] - assert 4 == 0
+ERROR tests/test_a.py::test_setup[red - one] - ValueError: bad input
+FAILED tests/test_a.py::test_color[red - one]""",
+        [
+            "tests/test_a.py::test_color[red - one]",
+            "tests/test_a.py::test_color[red - two]",
+            "tests/test_a.py::test_color[a] b]",
+            "tests/test_a.py::test_color[x FAILED y]",
+            "tests/test_a.py::test_setup[red - one]",
+        ],
+        id="pytest-summary",
+    ),
+    pytest.param(
+        """test_color.py::test_color[red - one] FAILED                              [ 16%]
+test_color.py::test_color[a] b] FAILED                                   [ 50%]
+test_color.py::test_color[x FAILED y] FAILED                             [ 66%]
+test_color.py::test_plain FAILED
+test_color.py::test_known FAILED (unexpected pass)                        [100%]
+test_color.py::test_message FAILED to connect
+FAILED test_color.py::test_color[x FAILED y] - assert 4 == 0""",
+        [
+            "test_color.py::test_color[red - one]",
+            "test_color.py::test_color[a] b]",
+            "test_color.py::test_color[x FAILED y]",
+            "test_color.py::test_plain",
+            "test_color.py::test_known",
+        ],
+        id="pytest-verbose",
+    ),
+    pytest.param(
+        """ERROR: test_err (test_u.U.test_err)
+FAIL: test_fail (test_u.U.test_fail)
+FAILED (failures=1, errors=1)""",
+        ["test_err (test_u.U.test_err)", "test_fail (test_u.U.test_fail)"],
+        id="unittest",
+    ),
+    pytest.param(
+        "ERROR could not connect to db\nFAILED (failures=3, errors=1)",
+        ["`exit 1` failed (exit 1)"],
+        id="command-fallback",
+    ),
+])
+def test_update_problem_reports_exact_test_names(
+        monkeypatch, tmp_path, output, expected):
+    fork, target, origin = _update_repos(tmp_path)
+    _FakeUpdatePRs(origin).install(monkeypatch)
+    problems: list[dict] = []
+
+    class Client:
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-10", "created": True}
+
+    monkeypatch.setattr(upstream_sync, "run_update_tests", lambda *args, **kwargs: {
+        "ran": True, "passed": False, "returncode": 1, "output": output, "detail": output,
+    })
+    outcome = upstream_sync.clean_update(
+        Client(), repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=_clean_look(monkeypatch, fork, target=target), test_command="exit 1",
+        log=lambda _line: None,
+    )
+    assert outcome.status == upstream_sync.UPDATE_TESTS_FAILED
+    assert len(problems) == 1
+    assert problems[0]["failing_tests"] == expected
+
+
 def test_a_failing_test_command_files_one_ticket_naming_each_failing_test(
         monkeypatch, tmp_path):
     fork, _target, origin = _update_repos(tmp_path)
