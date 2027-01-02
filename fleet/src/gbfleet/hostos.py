@@ -1402,6 +1402,12 @@ class ProcessTree:
             # Windows twin of `WouldSignalOurselves`. Skipping the courtesy leaves
             # `kill()`, which is the guaranteed path, to do the stopping.
             return
+        if self.process.poll() is not None:
+            # GRPH-3750. A child that led its own group and has already exited no
+            # longer leads one, and its pid may be reused. Windows then sends the
+            # event to the whole console, the same way as the case above. There is
+            # nothing left to stop, so send nothing.
+            return
         try:
             os.kill(self.pid, signal.CTRL_BREAK_EVENT)
         except (OSError, ProcessLookupError):
