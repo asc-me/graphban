@@ -12,11 +12,15 @@ from __future__ import annotations
 import subprocess
 from pathlib import Path
 
+import pytest
+
 from gbfleet import propose as propose_mod
 from gbfleet import until as until_mod
 from gbfleet import until_merge
 from gbfleet import worktree as wt_mod
+from gbfleet.supervisor import Limits
 from gbfleet.until import _ci_attested
+from tests.test_until import KEY, _clients, _factory
 
 PR_URL = "https://github.com/o/r/pull/900"
 
@@ -243,3 +247,80 @@ def test_a_checkout_that_was_not_asked_is_unknown_not_missing(tmp_path, monkeypa
         [row], repo, set(), planner=planner, agent_id="GRPH-P1")
     assert ready == [row] and waiting == [] and blocked == []
     assert planner.calls == []
+
+
+def test_a_late_push_reopens_review_under_the_same_branch_name(tmp_path, monkeypatch):
+    repo = _repo(tmp_path, remote=True)
+    row = {"id": "GRPH-3775", "status": "review", "branch": "gb/later"}
+    planner = _Planner()
+    logged = set()
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *_: ("green", "a" * 40, ""))
+
+    assert _ci_attested([row], repo, logged, planner=planner) == ([], [row], [])
+    assert until_merge.ci_unattestable(row)
+    evidence = list(row["evidence"])
+    _git(repo, "push", "-q", "origin", "main:refs/heads/gb/later")
+
+    assert _ci_attested([row], repo, logged, planner=planner) == ([row], [], [])
+    assert not until_merge.ci_unattestable(row)
+    assert row["evidence"] == evidence
+
+    # The same note becomes relevant again if the branch disappears.
+    _git(repo, "push", "-q", "origin", "--delete", "gb/later")
+    assert _ci_attested([row], repo, logged, planner=planner) == ([], [row], [])
+    assert until_merge.ci_unattestable(row)
+
+
+@pytest.mark.parametrize("head_kind", ["same", "descendant", "remote-only"])
+def test_review_resumes_when_the_pr_matches_or_descends_from_the_ticket(
+    tmp_path, monkeypatch, head_kind,
+):
+    repo = _repo(tmp_path, remote=head_kind == "remote-only")
+    ticket = "gb/ticket"
+    ticket_sha = _branch(repo, ticket, push=head_kind == "remote-only")
+    other = "gb/other"
+    row = _pr_row(ticket, other)
+    _wire_pr(monkeypatch, other, _branch(repo, other))
+    planner = _Planner()
+    asked = []
+
+    def verdict(_, branch):
+        asked.append(branch)
+        return "green", _git(repo, "rev-parse", wt_mod.branch_ref(repo, branch)), ""
+
+    monkeypatch.setattr(until_merge, "ci_verdict", verdict)
+    _ci_attested([row], repo, set(), planner=planner)
+    assert until_merge.ci_unattestable(row)
+    evidence = list(row["evidence"])
+
+    branch = ticket if head_kind == "same" else "gb/descendant"
+    head = ticket_sha if branch == ticket else _branch(repo, branch, ticket)
+    if head_kind == "remote-only":
+        _git(repo, "branch", "-D", ticket)
+    _wire_pr(monkeypatch, branch, head)
+    assert _ci_attested([row], repo, set(), planner=planner) == ([row], [], [])
+    assert asked[-1] == branch
+    assert not until_merge.ci_unattestable(row)
+    assert row["branch"] == ticket
+    assert row["evidence"] == evidence
+
+
+def test_a_fresh_drain_rechecks_a_stuck_note_before_filtering_reviewers(
+    tmp_path, monkeypatch, scripts, state,
+):
+    repo = _repo(tmp_path, remote=True)
+    row = {"id": "GRPH-3775", "status": "review", "branch": "gb/later",
+           "claimed_by": "GRPH-A1", "review_claimed_by": ""}
+    assert _ci_attested([row], repo, set(), planner=_Planner()) == ([], [row], [])
+    sha = _branch(repo, row["branch"], push=True)
+    monkeypatch.setattr(until_merge, "ci_verdict", lambda *_: ("green", sha, ""))
+    workspace = tmp_path / "ws"
+    roles = []
+    planner, supervisor = _clients(workspace, review=[row], minted_roles=roles)
+    result = until_mod.run(
+        repo, _factory(scripts, "works_then_exits"),
+        planner, supervisor, api_key=KEY, server="http://gb.invalid", adapter="fake",
+        state=state, workspace=workspace, poll=0, sleep=lambda _: None, empty_ticks=3,
+        limits=Limits(max_workers=1),
+    )
+    assert roles, result.detail

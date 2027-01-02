@@ -596,7 +596,7 @@ def ci_unattestable(row: dict) -> bool:
     Silence from CI past the cooldown does not change on its own, so another reviewer would
     only be refused the same way. Only that wording counts: a CI run that FAILED is a bounce
     a reviewer can make, so it keeps its reviewer. A branch mismatch note naming the row's
-    current branch is the same dead end until a person corrects the branch or the PR.
+    current branch holds review while the disagreement persists.
     """
     if branch_mismatch_note(row):
         return True
@@ -1124,6 +1124,17 @@ def _note_pr_wait(logged: set, item: str, reason: str, *, head: str = "") -> Non
     observe.emit("review_waits_on_pr", **fields)
 
 
+def _review_branch_tip(repo: Path, branch: str) -> str:
+    """Compare PR heads against the ticket branch even in a clone with only main."""
+    tip = _tip(repo, branch)
+    if tip or not (Path(repo) / ".git").exists():
+        return tip
+    try:
+        return _tip(repo, wt_mod.branch_ref(repo, branch))
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError):
+        return ""
+
+
 def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     """The row's recorded PR heads another branch than `item.branch` and does not carry it (GRPH-1881).
 
@@ -1144,7 +1155,7 @@ def _linked_pr_is_superseded(repo: Path, row: dict, branch: str) -> bool:
     pr_branch = str(pr.get("headRefName") or "").strip()
     if not pr_branch or pr_branch == branch:
         return False
-    item_head = _tip(repo, branch)
+    item_head = _review_branch_tip(repo, branch)
     pr_head = str(pr.get("headRefOid") or "").strip()
     if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
         return False
@@ -1191,7 +1202,7 @@ def _branch_exists_on_remote_or_local(repo: Path, branch: str) -> str:
 
 
 def branch_mismatch_note(row: dict) -> str:
-    """The newest branch-mismatch note naming this row's CURRENT branch, or "".
+    """The newest unresolved branch-mismatch note naming this row's CURRENT branch, or "".
 
     A newer drain PR receipt naming the current branch supersedes an older mismatch note:
     that is the new PR the drain opened for a rebuilt item's branch, and the disagreement
@@ -1212,6 +1223,8 @@ def branch_mismatch_note(row: dict) -> str:
         named = re.search(r"item\.branch `([^`]+)`", detail)
         if branch and named and named.group(1) != branch:
             continue
+        if detail == row.get("_resolved_branch_mismatch"):
+            return ""
         return detail
     return ""
 
@@ -1375,6 +1388,9 @@ def reconcile_review_branch(repo: Path, row: dict, *, planner=None, agent_id: st
     item = str(row.get("id") or "").strip()
     if not item or not item_branch:
         return False
+    # Evidence is append-only. Ignore a resolved note on this row, but check it again
+    # on the next pass: the same branch can disappear or diverge a second time.
+    row.pop("_resolved_branch_mismatch", None)
     try:
         folder_branch = wt_mod.worktree_folder_branch(repo, item_branch)
     except (OSError, subprocess.SubprocessError, wt_mod.GitError):
@@ -1384,6 +1400,9 @@ def reconcile_review_branch(repo: Path, row: dict, *, planner=None, agent_id: st
     if state == "unknown" and not folder_named:
         return False
     absent = state == "missing" or folder_named
+    note = branch_mismatch_note(row)
+    if not absent and " is not on the remote" in note:
+        row["_resolved_branch_mismatch"] = note
     url = _recorded_pr_url(row)
     if not url:
         if absent:
@@ -1413,12 +1432,13 @@ def reconcile_review_branch(repo: Path, row: dict, *, planner=None, agent_id: st
         _note_missing_branch_on_ticket(
             planner, agent_id, row, item_branch, url, pr_branch if open_pr else "", logged)
         return False
-    if not pr_branch or pr_branch == item_branch:
+    if not pr_branch or not open_pr:
         return False
-    if not open_pr:
-        return False
-    item_head = _tip(repo, item_branch)
-    if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
+    item_head = _review_branch_tip(repo, item_branch) if pr_branch != item_branch else ""
+    if pr_branch == item_branch or (
+            item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head)):
+        if note:
+            row["_resolved_branch_mismatch"] = note
         return False
     _note_branch_mismatch_on_ticket(
         planner, agent_id, row, item_branch, item_head, pr_branch, pr_head, url, logged)
@@ -1827,7 +1847,7 @@ def review_ci_branch(repo: Path, row: dict, logged: set | None = None) -> tuple[
     pr_head = str(pr.get("headRefOid") or "").strip()
     if not pr_branch or pr_branch == item_branch:
         return item_branch, ""
-    item_head = _tip(repo, item_branch)
+    item_head = _review_branch_tip(repo, item_branch)
     if item_head and pr_head and wt_mod.is_ancestor(repo, item_head, pr_head):
         return pr_branch, pr_head
     _note_branch_mismatch(logged, row, item_branch, item_head, pr_branch, pr_head)

@@ -131,6 +131,7 @@ from .until_merge import (
     verified_merges_path, _attested_here, _tip, _names_token, _url_text_names_item,
     _pr_text_names_item, _pr_label, _merge_sha, _merged_line, _merged_pr_of, _in_base_reason,
     _already_in_base, _settle_exited, _adopt_ci_waits, _REFUSED_AT_DONE, _attests_suite, _latest_refusal,
+    branch_mismatch_note, reconcile_review_branch,
     ci_unattestable, ci_run_in_progress, _name_ci_stuck, ci_stuck_detail, _done_refusals,
     _pr_missing_is_the_only_refusal, _is_pr_url, _linked_pr, _recorded_pr_url, _stamp_link,
     _record_pr, _NO_CHANGE_PHRASES, _evidence_text, _no_change_needed, _no_commits_between,
@@ -2697,6 +2698,12 @@ def _loop(
             # It waits, named with the reason, and is not unsigned work a reviewer can move.
             withheld = _review_refused_rows(planner, rows, review_refused)
             rows = [r for r in rows if str(r["id"]) not in withheld]
+            # GRPH-3775: a fresh listing still carries the note after a late push or a
+            # repaired PR. Recheck before the stuck filter can keep it out of _ci_attested.
+            for r in rows:
+                if branch_mismatch_note(r):
+                    reconcile_review_branch(
+                        repo, r, planner=planner, agent_id=agent_id, logged=ci_logged)
             # GRPH-1409: a row whose newest refusal is a post-cooldown `pr_ci_not_green` cannot
             # be cleared by another reviewer, so it is taken out of what can spawn one.
             ci_stuck = [r for r in rows if ci_unattestable(r)]
