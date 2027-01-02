@@ -41,10 +41,22 @@ def _git_repo(tmp_path: Path, files: dict[str, str]) -> Path:
     _git(repo, "init", "-q")
     _git(repo, "config", "user.email", "image-context@example.com")
     _git(repo, "config", "user.name", "Image Context")
+    _track(repo, files)
+    return repo
+
+
+def _track(repo: Path, files: dict[str, str]) -> None:
     for rel, text in files.items():
         _write(repo / rel, text)
     _git(repo, "add", "--", *files)
-    return repo
+
+
+def _track_link(repo: Path, rel: str, target: str) -> None:
+    """Track a symlink at `rel`. `target` is what the link holds, relative to its folder."""
+    link = repo / rel
+    link.parent.mkdir(parents=True, exist_ok=True)
+    os.symlink(target, link)
+    _git(repo, "add", "--", rel)
 
 
 def _run(mode: str, repo: Path, extra_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
@@ -85,8 +97,15 @@ def _fake_pnpm(tmp_path: Path) -> Path:
                     for p in root.rglob("*")
                     if p.is_file()
                 )
+                links = sorted(
+                    str(p.relative_to(root))
+                    for p in root.rglob("*")
+                    if p.is_symlink()
+                )
                 with log.open("a", encoding="utf-8") as out:
-                    out.write(json.dumps({{"phase": phase, "files": files}}) + "\\n")
+                    out.write(
+                        json.dumps({{"phase": phase, "files": files, "links": links}}) + "\\n"
+                    )
 
 
             cmd = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -130,10 +149,26 @@ def _fake_pnpm(tmp_path: Path) -> Path:
     return path
 
 
+# What the web image's serve stage copies beside the built bundle.
+WEB_SERVE_FILES = (
+    "Caddyfile",
+    "https.on.caddy",
+    "https.off.caddy",
+    "redirect.on.caddy",
+    "redirect.off.caddy",
+    "docker-entrypoint.sh",
+)
+
+
 def _web_fixture(tmp_path: Path, main_ts: str) -> Path:
+    # The repository's own Dockerfile and .dockerignore, so the fixture is held to the same
+    # COPY lines and the same exclusions as the real folder.
     return _git_repo(
         tmp_path,
         {
+            "web/Dockerfile": (REPO / "web" / "Dockerfile").read_text(encoding="utf-8"),
+            "web/.dockerignore": (REPO / "web" / ".dockerignore").read_text(encoding="utf-8"),
+            **{f"web/{name}": "fixture\n" for name in WEB_SERVE_FILES},
             "web/package.json": '{"name": "web-fixture", "scripts": {"build": "true"}}\n',
             "web/pnpm-lock.yaml": "lockfileVersion: '9.0'\n",
             "web/src/main.ts": main_ts,
@@ -141,6 +176,18 @@ def _web_fixture(tmp_path: Path, main_ts: str) -> Path:
             "scripts/app_pages.json": '{"outside": true}\n',
         },
     )
+
+
+def _run_web(tmp_path: Path, repo: Path) -> tuple[subprocess.CompletedProcess[str], list[dict]]:
+    log = tmp_path / "pnpm-log.jsonl"
+    fake = _fake_pnpm(tmp_path)
+    proc = _run("web", repo, {"IMAGE_CONTEXT_PNPM": str(fake), "FAKE_PNPM_LOG": str(log)})
+    phases = (
+        [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+        if log.exists()
+        else []
+    )
+    return proc, phases
 
 
 def test_web_check_builds_from_only_tracked_web_files(tmp_path: Path) -> None:
@@ -178,6 +225,137 @@ def test_web_check_fails_when_a_file_needs_something_outside_web(tmp_path: Path)
     combined = proc.stdout + proc.stderr
     assert "fake build" in combined and "app_pages.json" in combined
     assert "is not in the context" in combined
+
+
+def test_web_check_fails_when_a_tracked_link_points_outside_web(tmp_path: Path) -> None:
+    """The false green: the import stays inside `web/`, and the file it names is a tracked
+    symlink to `scripts/`. Docker copies the link, not the file behind it, so the image has
+    a dangling link and the build fails. A copy that follows the link puts the outside file
+    into the context and passes.
+    """
+    repo = _web_fixture(
+        tmp_path,
+        'import pages from "./features/appPages.json";\nexport default pages;\n',
+    )
+    _track_link(repo, "web/src/features/appPages.json", "../../../scripts/app_pages.json")
+    # The link resolves in the checkout, which is why every other suite passes.
+    assert (repo / "web/src/features/appPages.json").read_text(encoding="utf-8") == (
+        '{"outside": true}\n'
+    )
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode != 0, proc.stdout
+    combined = proc.stdout + proc.stderr
+    assert "fake build: src/main.ts needs ./features/appPages.json" in combined
+    assert "is not in the context" in combined
+    build = phases[-1]
+    assert build["phase"] == "build"
+    # Staged as the link it is, and never as a copy of the outside file.
+    assert "src/features/appPages.json" in build["links"]
+    assert "src/features/appPages.json" not in build["files"]
+
+
+def test_web_check_keeps_a_tracked_link_that_stays_inside_web(tmp_path: Path) -> None:
+    repo = _web_fixture(tmp_path, 'import "./alias";\n')
+    _track_link(repo, "web/src/alias.ts", "dep.ts")
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "src/alias.ts" in phases[-1]["links"]
+
+
+def test_web_check_leaves_out_what_dockerignore_leaves_out(tmp_path: Path) -> None:
+    """`web/.dockerignore` keeps `dist` out of the build context, tracked or not. A source
+    file that needs a tracked file under it builds from the checkout and not on a server.
+    """
+    repo = _web_fixture(tmp_path, 'import "../dist/generated";\n')
+    _track(repo, {"web/dist/generated.ts": "export const generated = 1;\n"})
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode != 0, proc.stdout
+    assert "fake build: src/main.ts needs ../dist/generated" in proc.stdout + proc.stderr
+    assert "dist/generated.ts" not in phases[-1]["files"]
+
+
+def test_web_check_reads_dockerignore_the_way_docker_does(tmp_path: Path) -> None:
+    repo = _web_fixture(tmp_path, 'import "./dep";\n')
+    _track(
+        repo,
+        {
+            "web/.dockerignore": """
+                # a comment, then a folder, an exception inside it, and two wildcards
+                node_modules
+                /gen/
+                !gen/keep.ts
+                *.log
+                **/*.snap
+            """,
+            "web/gen/drop.ts": "export {};\n",
+            "web/gen/deep/drop.ts": "export {};\n",
+            "web/gen/keep.ts": "export {};\n",
+            "web/root.log": "left out\n",
+            # Patterns are anchored at the context root: these two stay.
+            "web/src/nested.log": "kept\n",
+            "web/src/gen/inner.ts": "export {};\n",
+            "web/src/deep/view.snap": "left out\n",
+            "web/top.snap": "left out\n",
+        },
+    )
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    built = set(phases[-1]["files"])
+    assert {"gen/keep.ts", "src/nested.log", "src/gen/inner.ts", "src/dep.ts"} <= built
+    assert not built & {
+        "gen/drop.ts",
+        "gen/deep/drop.ts",
+        "root.log",
+        "src/deep/view.snap",
+        "top.snap",
+    }
+
+
+def test_web_check_fails_when_the_dockerfile_copies_a_file_the_context_lacks(
+    tmp_path: Path,
+) -> None:
+    """`pnpm build` never reads the Caddyfile, but the image's serve stage copies it. Moved
+    out of `web/`, the bundle still builds and the image does not.
+    """
+    repo = _web_fixture(tmp_path, 'import "./dep";\n')
+    _git(repo, "mv", "web/Caddyfile", "Caddyfile")
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode != 0, proc.stdout
+    assert "web/Dockerfile copies Caddyfile, which is not in the build context" in proc.stderr
+    assert phases == []
+
+
+def test_web_check_fails_when_the_dockerfile_copies_something_it_does_not_stage(
+    tmp_path: Path,
+) -> None:
+    """The stages are written out in the script. A Dockerfile that copies something else
+    must fail the check, or the check goes on modelling an image that no longer exists.
+    """
+    repo = _web_fixture(tmp_path, 'import "./dep";\n')
+    dockerfile = repo / "web" / "Dockerfile"
+    dockerfile.write_text(
+        dockerfile.read_text(encoding="utf-8").replace(
+            "COPY . .\n", "COPY src ./src\nCOPY index.html ./\n"
+        ),
+        encoding="utf-8",
+    )
+
+    proc, phases = _run_web(tmp_path, repo)
+
+    assert proc.returncode != 0, proc.stdout
+    assert "web/Dockerfile's COPY lines are not the ones this check stages" in proc.stderr
+    assert "> COPY src ./src" in proc.stderr
+    assert phases == []
 
 
 def _serve_source(startup_reads: tuple[str, ...]) -> str:
@@ -234,6 +412,12 @@ def _backend_fixture(
     return _git_repo(
         tmp_path,
         {
+            # The repository's own Dockerfile and .dockerignore: the fixture is held to the
+            # COPY lines the real image is built from.
+            "backend/Dockerfile": (REPO / "backend" / "Dockerfile").read_text(encoding="utf-8"),
+            "backend/.dockerignore": (REPO / "backend" / ".dockerignore").read_text(
+                encoding="utf-8"
+            ),
             "backend/pyproject.toml": "[project]\nname = 'fixture'\nversion = '0.1'\n",
             "backend/alembic.ini": "[alembic]\nscript_location = alembic\n",
             "backend/alembic/env.py": "",
@@ -287,6 +471,58 @@ def test_backend_check_fails_when_startup_reads_scripts_the_image_leaves_out(tmp
     assert "FileNotFoundError" in combined
     assert "scripts/gban_skills.json" in combined
     assert "backend health answered" not in combined
+
+
+def test_backend_check_fails_when_startup_reads_a_link_into_scripts(tmp_path: Path) -> None:
+    """A tracked link under `app/` that points at `scripts/` resolves in the checkout and in
+    the build context. The image copies `app/` with the link as a link, and has no
+    `scripts/` beside it. A copy that follows the link turns it into a real file and the
+    server starts.
+    """
+    repo = _backend_fixture(tmp_path, startup_reads=("app/skills.json",))
+    _track_link(repo, "backend/app/skills.json", "../scripts/gban_skills.json")
+    assert (repo / "backend/app/skills.json").read_text(encoding="utf-8").startswith("{")
+
+    proc = _run("backend", repo, {"IMAGE_CONTEXT_PYTHON": sys.executable})
+
+    assert proc.returncode != 0, proc.stdout
+    combined = proc.stdout + proc.stderr
+    assert "did not answer /health" in combined
+    assert "FileNotFoundError" in combined
+    assert "app/skills.json" in combined
+    assert "backend health answered" not in combined
+
+
+def test_backend_check_fails_when_the_dockerfile_copies_something_it_does_not_stage(
+    tmp_path: Path,
+) -> None:
+    repo = _backend_fixture(tmp_path)
+    dockerfile = repo / "backend" / "Dockerfile"
+    dockerfile.write_text(
+        dockerfile.read_text(encoding="utf-8").replace("COPY alembic ./alembic\n", ""),
+        encoding="utf-8",
+    )
+
+    proc = _run("backend", repo, {"IMAGE_CONTEXT_PYTHON": sys.executable})
+
+    assert proc.returncode != 0, proc.stdout
+    assert "backend/Dockerfile's COPY lines are not the ones this check stages" in proc.stderr
+    assert "< COPY alembic ./alembic" in proc.stderr
+    assert "backend start" not in proc.stdout
+
+
+def test_backend_check_fails_when_the_dockerfile_copies_a_file_the_context_lacks(
+    tmp_path: Path,
+) -> None:
+    repo = _backend_fixture(tmp_path)
+    _git(repo, "mv", "backend/alembic.ini", "alembic.ini")
+
+    proc = _run("backend", repo, {"IMAGE_CONTEXT_PYTHON": sys.executable})
+
+    assert proc.returncode != 0, proc.stdout
+    assert (
+        "backend/Dockerfile copies alembic.ini, which is not in the build context" in proc.stderr
+    )
 
 
 def test_backend_check_fails_when_a_tracked_file_is_missing_from_the_worktree(tmp_path: Path) -> None:
