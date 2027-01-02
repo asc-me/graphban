@@ -712,28 +712,198 @@ import re
 import tempfile
 import warnings
 
-_CLAIM = re.compile(r"backed[\s-]?up|back[\s-]?up|saved a copy|(?:data|notes|entries|records|settings|tally|lines) "
-                    r"(?:is|are|was|were) (?:safe|saved|kept|preserved)|nothing (?:was )?lost", re.I)
-# Denial or advice counts only when it sits on the claim phrase itself. An error elsewhere in the
-# same sentence ("could not be read, but your notes are safe") is still a claim. A file path is not.
-_DENY = re.compile(r"\b(?:no|not|never|without|cannot|unable)\b|n't", re.I)
-_ADVICE = re.compile(r"\b(?:should|must|please|need to|make sure|recommend)\b", re.I)
-_IMPERATIVE_BACKUP = re.compile(r"^back(?:\s+|-)up$", re.I)
-_ADVICE_AFTER = re.compile(r"\b(?:first|before)\b", re.I)
-_PATH = re.compile(r"\S*[/\\]\S*|\b\w+(?:\.\w+)+\b")
-_CLAUSE = re.compile(r"[.!?;,:\n]+|\bbut\b", re.I)
+# A claim is a plain statement that the data is safe: "a backup was made", "saved to a backup",
+# "lines were backed up", "your notes are safe", "nothing was lost". The word backup alone claims
+# nothing: its own verb has to say so. A denial ("no backup was made", "a backup was not made",
+# "backup failed"), advice or a condition ("back up the file first", "if a backup exists"), a
+# question, and a statement about part of the data ("the other lines were kept") are not claims.
+# A word counts only when it belongs to the same phrase, so an error elsewhere in the sentence
+# ("the lines that could not be read were backed up") does not turn a claim into a denial.
+
+_AT = "0path0"
+_PATH = re.compile(r"""\S*[/\\]\S*?(?=[.,;:!?)\]'"]*(?:\s|$))|\b\w+(?:\.(?![A-Z][a-z])\w+)+\b""")
+_QUESTION = re.compile(r"[^.!?;\n]*\?")
+_LABEL = re.compile(r"\b(back[\s-]?ups?|cop(?:y|ies))((?:\s+(?:file|copy|path|location|status))?)\s*(?:[:=]|->)\s*")
+_CLAUSE = re.compile(r"""[.!?;,:\n()\[\]{}"]+|\s[-–—]+\s"""
+                     r"|\b(?:but|and|however|though|although|yet|so|while|whereas|because|since|then)\b")
+_MENTION = re.compile(r"\b(?:(?P<verb>backed[\s-]?up)|(?P<base>back\s+up)"
+                      r"|(?P<noun>back-?ups?|backing[\s-]?up|cop(?:y|ies)))\b")
+_STATE = re.compile(r"\b(?:data|notes|entries|records|settings|tally|lines|everything)\s+"
+                    r"(?:is|are|was|were|has been|have been)\s+(?:(?:all|still|now|safely|fully)\s+)?"
+                    r"(?:safe|saved|kept|preserved|intact)\b")
+_NO_LOSS = re.compile(r"\b(?:nothing|no (?:data|notes|entries|records|settings|lines|changes))\s+"
+                      r"(?:(?:was|were|is|are|has been|have been)\s+)?lost\b|\bno data loss\b")
+_ZERO = re.compile(r"\s*[:=]\s*(?:0|no|none|false)\b")
+_WORD = re.compile(r"[a-z0-9']+(?:-[a-z0-9']+)*|\S")
+
+_NEG = frozenset("no not never cannot neither nor none nothing without unable zero".split())
+_FAIL = frozenset("fail fails failed failing failure unsuccessful impossible unavailable missing skipped "
+                  "aborted error errored denied incomplete lost gone corrupt corrupted damaged empty".split())
+_HEDGE = frozenset("should must ought if whether unless sure ensure need needs check verify confirm may "
+                   "might maybe perhaps hope hopefully recommend recommended advise advised suggest "
+                   "suggested consider remember try would will shall going".split())
+_AUX = frozenset("is are was were be been being am has have had having do does did can could get gets got".split())
+_ADV = frozenset("yet even also still now just already ever both either too again".split())
+_DET = frozenset("a an the your my our its their this that these those any all every each one some own".split())
+_ADJ = frozenset("new old previous existing current original full entire whole automatic safety temporary "
+                 "damaged corrupt corrupted broken bad unreadable invalid backup back-up".split())
+_DATA = frozenset("file files line lines note notes data entry entries record records setting settings "
+                  "tally content contents change changes text item items everything anything it they them "
+                  "we i you copy copies backup backups back-up version folder directory".split())
+_PREP = frozenset("to at in on of for from as by under into inside with onto".split())
+_LOC = frozenset("to at in as under into inside".split())
+_MAKE = frozenset("make create save write keep take store find have restore".split())
+_DID = frozenset("made created saved written wrote kept stored taken took copied moved placed exists exist "
+                 "available complete completed done succeeded successful ok okay restored found safe "
+                 "see intact preserved".split())
+_PART = frozenset("some most many few several rest part half only other others remaining else".split())
+_LATER = frozenset("first before beforehand manually yourself regularly".split())
+
+
+def _neg(word):
+    return word in _NEG or word.endswith("n't")
+
+
+def _soft(word):
+    """A word that links a verb to its subject and says nothing by itself."""
+    return word in _AUX or word in _ADV or word.endswith("ly") or ("'" in word and not word.endswith("n't"))
+
+
+def _words(text):
+    return [w.strip("'") or w for w in _WORD.findall(text)]
+
+
+def _before(words, noun):
+    """(denied, hedged, done) for the phrase that ends where the mention starts: for a noun its
+    own "to a new", then the verb group, then the subject of that verb."""
+    denied = hedged = done = False
+    i = len(words) - 1
+    verbs = 0
+    if noun:
+        while i >= 0 and (words[i] in _DET or words[i] in _ADJ):
+            i -= 1
+        if i >= 0 and words[i] in _PREP and words[i] != "of":
+            i -= 1
+    while i >= 0:
+        word = words[i]
+        if _neg(word):
+            denied = True
+        elif word in _HEDGE:
+            hedged = True
+        elif word in ("fail", "fails", "failed", "failing"):
+            if i + 1 >= len(words) or words[i + 1] != "to":
+                break
+            denied = True
+        elif noun and word in ("able", "managed", "there"):
+            done = True
+        elif noun and (word in _DID or word in _MAKE):
+            if verbs and words[i + 1] != "or":
+                break
+            verbs += 1
+            done = done or word in _DID
+        elif word == "or" and i > 0:
+            if not noun:
+                i -= 1  # "not saved or backed up": the other verb shares the "not"
+        elif not _soft(word) and word not in ("to", "able"):
+            break
+        i -= 1
+    while i >= 0:
+        word = words[i]
+        if word in _HEDGE:
+            hedged = True
+        elif word in ("no", "none", "nothing", "neither", "not", "never", "nor"):
+            if word == "no" and i > 0 and words[i - 1] in _PREP:
+                break  # "lines with no value were ..." describes the lines
+            denied = True
+        elif not (word in _DET or word in _ADJ or word in _DATA or word in ("of", "that")):
+            break
+        i -= 1
+    return denied, hedged, done
+
+
+def _after(words):
+    """(denied, hedged, done, placed) for what follows a backup noun: the rest of its noun phrase,
+    then its verb. `placed` is a place given for it: "backup at <path>"."""
+    denied = hedged = done = placed = False
+    i, n = 0, len(words)
+    while i < n and words[i] in ("file", "files", "copy", "copies", "folder", "directory", "version"):
+        i += 1
+    if i < n and words[i] in ("of", "for"):
+        j = i + 1
+        while j < n and (words[j] in _DET or words[j] in _ADJ or words[j] in _DATA or words[j] == _AT):
+            j += 1
+        if j > i + 1:
+            i = j
+    start = i
+    while i < n:
+        word = words[i]
+        if _neg(word) or word in _FAIL:
+            denied = True
+        elif word in _HEDGE:
+            hedged = True
+        elif word in _DID:
+            done = True
+            denied = denied or (i + 1 < n and _neg(words[i + 1]))  # "backups made: 0"
+            break
+        elif word == _AT and (i == start or words[i - 1] in _AUX):
+            placed = True
+        elif word in _LOC and i + 1 < n and words[i + 1] == _AT:
+            placed = True
+            i += 1
+        elif not _soft(word) and word not in ("to", "able"):
+            break
+        i += 1
+    return denied, hedged, done, placed
+
+
+def _whole(words):
+    """False when the subject of "... were saved" is part of the data, denied or hedged:
+    "the other lines", "3 of the notes", "no notes", "if your data"."""
+    i = len(words) - 1
+    if i >= 0 and not (words[i] in _DET or words[i] == "of"):
+        return _soft(words[i]) and _whole(words[:i])
+    while i >= 0 and (words[i] in _DET or words[i] in ("of", "that")):
+        if words[i] in ("some", "any", "each", "one"):
+            return False
+        i -= 1
+    return i < 0 or not (_neg(words[i]) or words[i] in _HEDGE or words[i] in _PART or words[i].isdigit()
+                         or words[i] == _AT)
+
+
+def _asserted(words):
+    i = len(words) - 1
+    while i >= 0 and (_soft(words[i]) or words[i] == "that") and words[i] not in _HEDGE:
+        i -= 1
+    return i < 0 or words[i] not in _HEDGE
 
 
 def claims_saved(said):
     """True when the text says data was saved or backed up, not when it denies or advises it."""
-    for clause in _CLAUSE.split(_PATH.sub(" ", said)):
-        for match in _CLAIM.finditer(clause):
-            window = " ".join(clause[:match.start()].split()[-4:])
-            if _DENY.search(window) or _ADVICE.search(window):
+    text = _QUESTION.sub(" ", _PATH.sub(" " + _AT + " ", said)).lower().replace("’", "'")
+    text = _ZERO.sub(" none ", text)
+    text = _LABEL.sub(lambda m: m.group(1) + m.group(2) + " ", text)
+    for clause in _CLAUSE.split(text):
+        for match in _STATE.finditer(clause):
+            if _whole(_words(clause[:match.start()])):
+                return True
+        for match in _NO_LOSS.finditer(clause):
+            if _asserted(_words(clause[:match.start()])):
+                return True
+        for match in _MENTION.finditer(clause):
+            left, right = _words(clause[:match.start()]), _words(clause[match.end():])
+            if match.group("verb"):
+                denied, hedged, _ = _before(left, False)
+                if not (denied or hedged or right[:1] in (["nothing"], ["none"], ["no"])):
+                    return True
                 continue
-            if _IMPERATIVE_BACKUP.match(match.group(0)) and _ADVICE_AFTER.search(clause[match.end():]):
+            denied, hedged, done = _before(left, True)
+            denied2, hedged2, done2, placed = _after(right)
+            if denied or denied2 or hedged or hedged2:
                 continue
-            return True
+            if done or done2:
+                return True
+            if placed and not match.group("base") and not _LATER.intersection(right):
+                return True
     return False
 
 
