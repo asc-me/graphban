@@ -12,6 +12,7 @@ spam | existing
 [links]
 agent_chat -> items | existing
 agent_instructions -> playbooks | skill versions come from the playbook pack, read-only (GRPH-3731)
+release_story_draft -> fleet | acceptance clauses are read with the one parser (GRPH-3755)
 agent_chat -> memory | existing
 agent_chat -> platform | existing
 alerts -> delegation | existing
