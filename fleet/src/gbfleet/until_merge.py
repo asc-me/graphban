@@ -1255,6 +1255,60 @@ def _publish_if_local_only(repo: Path, branch: str, base: str, item: str, planne
     return f"branch {branch} was never pushed and the push failed: {why}"
 
 
+def _push_review_head(repo: Path, branch: str, base: str, item: str, head: str) -> str:
+    """Push `head`, the head under review, when the remote lacks it (GRPH-3623).
+
+    "" when the remote holds it, this call put it there, or every commit the remote
+    lacks is another item's. Anything else is why it is unpushed, naming `head`: a
+    remote that did not answer (with the lookup's reason), no remote to push to, or a
+    branch that is not pushed because it also carries another item's commits.
+    Never forced.
+    """
+    from .supervisor import _carries_another_item
+
+    try:
+        remote = wt_mod.remote_name(repo, branch)
+        # A failed lookup is not "the remote holds the old head". Saying nothing here
+        # makes `_ci_attested` wait for CI on that head (GRPH-3623).
+        if not remote.known:
+            why = (remote.reason or "ls-remote failed").strip()
+            named = remote.remote or "the remote"
+            return f"{named} lookup failed: {why}; the head under review is {head}"
+        # No remote is not "published" either: the rework is local and no CI can
+        # answer it. Say so rather than wait on the older head.
+        if not remote.remote:
+            return ("this repository has no remote (or several and no `origin`) to push "
+                    f"{branch} to; the head under review is {head}")
+        if remote.exists:
+            if not _tip(repo, f"{remote.sha}^{{commit}}"):
+                _fetch_remote_branch(repo, remote.remote, branch)
+            if _same_tip(remote.sha, head) or wt_mod.is_ancestor(repo, head, remote.sha):
+                return ""
+        else:
+            return f"branch {branch} is not on the remote"
+        tip = _tip(repo, branch)
+        if not tip or not (_same_tip(tip, head) or wt_mod.is_ancestor(repo, head, tip)):
+            return f"this clone's {branch} does not hold it"
+        # A batch's first branch also carries the later items' commits (GRPH-1407). Those
+        # are not this item's to publish, and not what it is under review for. A commit
+        # the remote lacks that is this item's (or names no item) is: say it is unpushed.
+        if mixed := _carries_another_item(repo, branch, base, [item]):
+            # A remote tip this clone could not fetch is no range to read: use the base.
+            since = remote.sha if _tip(repo, f"{remote.sha}^{{commit}}") else base
+            lacking = wt_mod.attributed_commits(repo, branch, since, [item])
+            if any(not ids or item in ids for _sha, ids in lacking):
+                return f"{branch} is not pushed: {mixed}; the head under review is {head}"
+            return ""
+        pushed = wt_mod.push_branch(repo, branch, base)
+    except (OSError, subprocess.SubprocessError, wt_mod.GitError) as exc:
+        return f"the push could not be tried: {exc}"
+    if pushed.ok:
+        observe.emit("review_head_pushed", item=item, commit=tip,
+                     detail=f"{item}: pushed {branch} at {tip[:12]}, the head under review")
+        return ""
+    return pushed.reason or "the push failed"
+
+
 def _record_moved(planner, item: str, branch: str, moved, repo: Path, logged: set) -> None:
     """Point `item`'s branch at the name its tip was moved to (GRPH-2479). Never fatal."""
     reason = (f"{branch} on {moved.remote} carries another item's commits (the push was "
@@ -1675,6 +1729,22 @@ def _unpushed_tip_past(repo: Path | None, branch: str, head: str,
     if tip and not _same_tip(tip, head) and wt_mod.is_ancestor(repo, head, tip):
         return tip
     return _recorded_head_past(repo, row, head) if row else ""
+
+
+def _review_head_to_publish(repo: Path, branch: str, head: str, row: dict, base: str) -> str:
+    """A force push can leave local rework beside the PR head, not past it (GRPH-3623).
+
+    Keep the ancestry rule for charging CI verdicts. For publication, also check a
+    divergent local branch with work beyond its base. The remote check and ordinary
+    push in _push_review_head decide whether it is already published or refused.
+    """
+    newer = _unpushed_tip_past(repo, branch, head, row)
+    if newer or not head or not branch or not base:
+        return newer
+    tip = _tip(repo, f"refs/heads/{branch}")
+    if not tip or _same_tip(tip, head) or wt_mod.is_ancestor(repo, tip, head):
+        return ""
+    return tip if wt_mod.commits_beyond_base(repo, branch, base) else ""
 
 
 def _compared_heads(repo: Path | None, branch: str, row: dict) -> str:
@@ -2239,6 +2309,30 @@ def _ci_attested(rows: list[dict], repo: Path, logged: set, *,
                 observe.emit(
                     "statuses_unread", item=item, commit=head,
                     detail=f"{item}: {statuses_note}")
+        # GRPH-3623. A head under review that is not on the remote has no CI to wait for.
+        newer = _review_head_to_publish(repo, branch, head, row, base)
+        if newer and (why := _push_review_head(repo, branch, base, item, newer)):
+            key = ("review_head_unpushed", item, newer)
+            if key not in logged:
+                logged.add(key)
+                detail = f"{item}: the head under review, {newer[:12]}, is unpushed: {why}"
+                if head and not _same_tip(head, newer):
+                    # The verdict read is another head's: not a wait for CI, and not
+                    # charged to this one (GRPH-2920).
+                    detail += (f" — CI's answer at {head[:12]} ({state}) is that head's "
+                               "and is not charged to this item")
+                observe.emit("review_head_unpushed", item=item, commit=newer, detail=detail)
+                if planner is not None:
+                    try:
+                        planner.post_observation(item_id=item, kind="unpushed",
+                                                 branch=branch, reason=why)
+                    except Exception as exc:  # noqa: BLE001 — reported, never fatal
+                        observe.emit("unpushed_note_lost", item=item,
+                                     detail=f"{item}: unpushed note not recorded: {exc}")
+            if observed is not None and item in observed:
+                observed[item] = ("pending", newer)
+            waiting.append(row)
+            continue
         # A rollup already queued or running. The ledger can also turn `unknown`
         # into `pending` when nothing has attested this head; that is not a run.
         github_pending = state == "pending"

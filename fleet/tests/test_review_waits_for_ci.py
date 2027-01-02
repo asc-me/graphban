@@ -73,7 +73,8 @@ def test_a_rate_limited_gh_on_the_host_does_not_reach_the_split(monkeypatch):
     _verdict(monkeypatch, "pending")
     seen = _events(monkeypatch)
     assert _ci_attested([ROW], Path("."), set()) == ([], [ROW], [])
-    assert asked == []
+    # A local `git` read of the branch tip (GRPH-3623) spends no GitHub budget.
+    assert [argv for argv in asked if argv[0] != "git"] == []
     assert [e for e, _ in seen] == ["review_waits_on_ci"]
 
 
