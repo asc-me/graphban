@@ -9,8 +9,10 @@
 # Dockerfile does there:
 #
 #   web      package.json + pnpm lockfile -> pnpm install -> rest of web -> pnpm build
-#   backend  tracked backend/ files -> refusal coverage + manifests -> install/start ->
-#            GET /health answers
+#   backend  tracked backend/ files are the build context. The server starts from only
+#            the destinations backend/Dockerfile COPYs into the image workdir — scripts/
+#            and tests/ stay out of it — then refusal coverage + manifests at app/data,
+#            a non-editable install, and GET /health.
 #
 # Usage: scripts/image_context_check.sh {web|backend} [repo-root]
 #
@@ -114,62 +116,90 @@ if [ "$mode" = "web" ]; then
 fi
 
 # ---- backend ---------------------------------------------------------------------------
-ctx="$tmp/app"
-mkdir -p "$ctx"
+# Build context is backend/ alone: every tracked file, so a missing tracked file fails
+# and the Dockerfile's COPY sources are present. This is not the directory the server
+# starts in. backend/Dockerfile never puts tests/ or scripts/ into the image workdir.
+build="$tmp/context"
+mkdir -p "$build"
 
-# Build context is backend/ alone: copy every tracked file under it, preserving paths.
 while IFS= read -r -d '' rel; do
-  copy_one "$rel" "$ctx" "${rel#backend/}"
+  copy_one "$rel" "$build" "${rel#backend/}"
 done < <(git -C "$root" ls-files -z -- backend)
 
 # The paths backend/Dockerfile COPYs must all be in the build context.
 for f in pyproject.toml alembic.ini uv.lock \
          scripts/refusal_ratchet.py scripts/lock_constraints.py \
          scripts/gban_skills.json scripts/gban_playbooks.json; do
-  if [ ! -s "$ctx/$f" ]; then
+  if [ ! -s "$build/$f" ]; then
     echo "image-context: backend/Dockerfile needs backend/$f, but the context has no non-empty file" >&2
     exit 1
   fi
 done
 for d in app alembic; do
-  if [ ! -d "$ctx/$d" ]; then
+  if [ ! -d "$build/$d" ]; then
     echo "image-context: backend/Dockerfile needs backend/$d/, but the context has no such directory" >&2
     exit 1
   fi
 done
 
+do_install=0
 if [ -n "${IMAGE_CONTEXT_PYTHON:-}" ]; then
   py="$IMAGE_CONTEXT_PYTHON"
 else
+  do_install=1
   uv_cmd=()
   read -r -a uv_cmd <<< "${IMAGE_CONTEXT_UV:-uv}"
-  echo "image-context: backend install (non-editable, held to uv.lock)"
   "${uv_cmd[@]}" venv --python 3.12 "$tmp/venv"
   py="$tmp/venv/bin/python"
-  "$py" "$ctx/scripts/lock_constraints.py" write "$ctx/uv.lock" "$tmp/constraints.txt"
-  "${uv_cmd[@]}" pip install --python "$py" "$ctx" -c "$tmp/constraints.txt"
-  "$py" "$ctx/scripts/lock_constraints.py" check "$ctx/uv.lock" --strict
 fi
 
+# Image workdir (/app): only the COPY destinations that land there.
+#   COPY pyproject.toml ./
+#   COPY app ./app
+#   COPY alembic ./alembic
+#   COPY alembic.ini ./alembic.ini
+#   COPY uv.lock ./uv.lock
+# scripts/gban_skills.json and scripts/gban_playbooks.json are copied to app/data/, not
+# left at scripts/. The ratchet and the lock helper go outside this directory, the way
+# the Dockerfile copies them under /opt.
+runtime="$tmp/app"
+mkdir -p "$runtime"
+cp -p "$build/pyproject.toml" "$runtime/pyproject.toml"
+cp -a "$build/app" "$runtime/app"
+cp -a "$build/alembic" "$runtime/alembic"
+cp -p "$build/alembic.ini" "$runtime/alembic.ini"
+cp -p "$build/uv.lock" "$runtime/uv.lock"
+
 # backend/Dockerfile's build-time steps, in order: refusal coverage, then the two manifests
-# copied into app/data and asserted non-empty.
+# copied into app/data and asserted non-empty. The ratchet scans <root>/backend/app, and
+# the image symlinks that root's backend at the workdir.
 ratchet="$tmp/ratchet"
 mkdir -p "$ratchet/scripts"
-cp "$ctx/scripts/refusal_ratchet.py" "$ratchet/scripts/refusal_ratchet.py"
-ln -s "$ctx" "$ratchet/backend"
+cp "$build/scripts/refusal_ratchet.py" "$ratchet/scripts/refusal_ratchet.py"
+ln -s "$runtime" "$ratchet/backend"
 "$py" "$ratchet/scripts/refusal_ratchet.py" publish \
-  "$ctx/app/data/refusal_coverage.json" "${GIT_SHA:-unknown}"
-test -s "$ctx/app/data/refusal_coverage.json"
-mkdir -p "$ctx/app/data"
-cp "$ctx/scripts/gban_skills.json" "$ctx/app/data/gban_skills.json"
-cp "$ctx/scripts/gban_playbooks.json" "$ctx/app/data/playbooks.json"
-test -s "$ctx/app/data/gban_skills.json"
-test -s "$ctx/app/data/playbooks.json"
+  "$runtime/app/data/refusal_coverage.json" "${GIT_SHA:-unknown}"
+test -s "$runtime/app/data/refusal_coverage.json"
+mkdir -p "$runtime/app/data"
+cp "$build/scripts/gban_skills.json" "$runtime/app/data/gban_skills.json"
+cp "$build/scripts/gban_playbooks.json" "$runtime/app/data/playbooks.json"
+test -s "$runtime/app/data/gban_skills.json"
+test -s "$runtime/app/data/playbooks.json"
+
+if [ "$do_install" = "1" ]; then
+  echo "image-context: backend install (non-editable, held to uv.lock)"
+  lock="$tmp/lock"
+  mkdir -p "$lock"
+  cp "$build/scripts/lock_constraints.py" "$lock/lock_constraints.py"
+  "$py" "$lock/lock_constraints.py" write "$runtime/uv.lock" "$lock/constraints.txt"
+  "${uv_cmd[@]}" pip install --python "$py" "$runtime" -c "$lock/constraints.txt"
+  "$py" "$lock/lock_constraints.py" check "$runtime/uv.lock" --strict
+fi
 
 port="$("$py" -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
 log="$tmp/server.log"
 echo "image-context: backend start on 127.0.0.1:$port"
-pushd "$ctx" >/dev/null
+pushd "$runtime" >/dev/null
 env \
   DATABASE_URL="sqlite:///$tmp/context.db" \
   HOST=127.0.0.1 \
@@ -190,7 +220,7 @@ env \
   CI_PULL_SECONDS=0 \
   REPO_VISIBILITY_SECONDS=0 \
   REGISTRATION_SEND_SECONDS=0 \
-  PYTHONPATH="$ctx${PYTHONPATH:+:$PYTHONPATH}" \
+  PYTHONPATH="$runtime${PYTHONPATH:+:$PYTHONPATH}" \
   "$py" -m app.serve >"$log" 2>&1 &
 server_pid=$!
 popd >/dev/null

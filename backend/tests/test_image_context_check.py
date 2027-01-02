@@ -180,38 +180,57 @@ def test_web_check_fails_when_a_file_needs_something_outside_web(tmp_path: Path)
     assert "is not in the context" in combined
 
 
-def _backend_fixture(tmp_path: Path) -> Path:
-    refusal = (REPO / "backend" / "scripts" / "refusal_ratchet.py").read_text(encoding="utf-8")
-    server = """
-        import json
-        import os
-        from http.server import BaseHTTPRequestHandler, HTTPServer
-        from pathlib import Path
+def _serve_source(startup_reads: tuple[str, ...]) -> str:
+    """A stand-in `app.serve` that reads the given cwd-relative paths before it listens.
 
-        REQUIRED = Path("app/required.txt").read_text(encoding="utf-8")
-
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                if self.path != "/health":
-                    self.send_response(404)
-                    self.end_headers()
-                    return
-                body = json.dumps({"status": "ok", "required": REQUIRED}).encode()
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def log_message(self, *args):
-                pass
-
-
-        if __name__ == "__main__":
-            HTTPServer((os.environ.get("HOST", "127.0.0.1"),
-                        int(os.environ["PORT"])), Handler).serve_forever()
+    The reads happen at import, so a path the image workdir does not contain crashes the
+    process the same way the real server does, and the check's log carries the traceback.
     """
+    loads = "\n".join(
+        f"LOADED_{i} = Path({path!r}).read_text(encoding='utf-8')"
+        for i, path in enumerate(startup_reads)
+    )
+    names = ", ".join(f"LOADED_{i}" for i in range(len(startup_reads)))
+    return (
+        "import json\n"
+        "import os\n"
+        "from http.server import BaseHTTPRequestHandler, HTTPServer\n"
+        "from pathlib import Path\n"
+        "\n"
+        f"{loads}\n"
+        "\n"
+        "\n"
+        "class Handler(BaseHTTPRequestHandler):\n"
+        "    def do_GET(self):\n"
+        "        if self.path != '/health':\n"
+        "            self.send_response(404)\n"
+        "            self.end_headers()\n"
+        "            return\n"
+        "        body = json.dumps({'status': 'ok', 'loaded': ["
+        f"{names}"
+        "]}).encode()\n"
+        "        self.send_response(200)\n"
+        "        self.send_header('Content-Type', 'application/json')\n"
+        "        self.send_header('Content-Length', str(len(body)))\n"
+        "        self.end_headers()\n"
+        "        self.wfile.write(body)\n"
+        "\n"
+        "    def log_message(self, *args):\n"
+        "        pass\n"
+        "\n"
+        "\n"
+        "if __name__ == '__main__':\n"
+        "    HTTPServer((os.environ.get('HOST', '127.0.0.1'),\n"
+        "                int(os.environ['PORT'])), Handler).serve_forever()\n"
+    )
+
+
+def _backend_fixture(
+    tmp_path: Path,
+    *,
+    startup_reads: tuple[str, ...] = ("app/required.txt", "app/data/gban_skills.json"),
+) -> Path:
+    refusal = (REPO / "backend" / "scripts" / "refusal_ratchet.py").read_text(encoding="utf-8")
     return _git_repo(
         tmp_path,
         {
@@ -222,7 +241,7 @@ def _backend_fixture(tmp_path: Path) -> Path:
             "backend/uv" + ".lock": "version = 1\n",
             "backend/app/__init__.py": "",
             "backend/app/required.txt": "present\n",
-            "backend/app/serve.py": server,
+            "backend/app/serve.py": _serve_source(startup_reads),
             "backend/scripts/refusal_ratchet.py": refusal,
             "backend/scripts/lock_constraints.py": "print('ok')\n",
             "backend/scripts/gban_skills.json": '{"version": "x", "skills": []}\n',
@@ -251,6 +270,23 @@ def test_backend_check_fails_when_a_file_needed_at_startup_is_missing(tmp_path: 
     combined = proc.stdout + proc.stderr
     assert "did not answer /health" in combined
     assert "required.txt" in combined
+
+
+def test_backend_check_fails_when_startup_reads_scripts_the_image_leaves_out(tmp_path: Path) -> None:
+    """The false green: `scripts/gban_skills.json` is in the build context, and the
+    Dockerfile copies it to `app/data/gban_skills.json`. It is not left at `scripts/`
+    in the image workdir. A server that reads the source path must fail here.
+    """
+    repo = _backend_fixture(tmp_path, startup_reads=("scripts/gban_skills.json",))
+
+    proc = _run("backend", repo, {"IMAGE_CONTEXT_PYTHON": sys.executable})
+
+    assert proc.returncode != 0
+    combined = proc.stdout + proc.stderr
+    assert "did not answer /health" in combined
+    assert "FileNotFoundError" in combined
+    assert "scripts/gban_skills.json" in combined
+    assert "backend health answered" not in combined
 
 
 def test_backend_check_fails_when_a_tracked_file_is_missing_from_the_worktree(tmp_path: Path) -> None:
