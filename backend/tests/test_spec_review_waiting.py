@@ -40,7 +40,7 @@ def _waiting(client, auth, pid):
 def _review(client, auth, pid, **extra):
     res = client.post("/api/specs/edit-sign-in/security-review", headers=auth, json={
         "project_id": pid, "commit": "abc123", "sound": ["cookies"],
-        "not_checked": ["rate limits"], **extra})
+        "not_checked": ["rate limits"], "independent": True, **extra})
     assert res.status_code == 200, res.text
     return res.json()
 

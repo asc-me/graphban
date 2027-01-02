@@ -184,7 +184,7 @@ def test_security_review_counts_carry_no_finding_text_spec_name_rule_or_person(d
                                 reason="", actor="user:u1")
     reviews.record_review(
         db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
-        sound=["roles"], not_checked=["rates"], reviewer="SECRET-person",
+        sound=["roles"], not_checked=["rates"], reviewer="SECRET-person", independent=True,
         findings=[{"severity": "high", "summary": "SECRET-finding-text",
                    "details": "SECRET-exploit-detail"}])
     checks.store_change_verdicts(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
@@ -220,3 +220,23 @@ def test_uncomputable_security_review_is_never_sent_as_zeros(db, pid, monkeypatc
     assert got == {"security_review": {"status": "not_computable"}}
     assert "counts" not in got["security_review"]
     assert "0" not in str(got["security_review"])
+
+
+def test_current_counts_only_a_review_that_counts(db, pid):
+    """GRPH-3796: the console is not told a spec has a current review when the only review of
+    its version is not independent. An independent one makes it current."""
+    from app.services import spec_reviews as reviews
+
+    _idea(db, pid, BODY, by="user:u1")
+    _accept(db, pid, by="user:u1")
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                reason="", actor="user:u1")
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"], reviewer="user:u1")
+    counts = ev.design_sent(db, pid, ["security_review"])["security_review"]["counts"]
+    assert (counts["required"], counts["current"]) == (1, 0)
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                          sound=["roles"], not_checked=["rates"], reviewer="user:u2",
+                          independent=True)
+    counts = ev.design_sent(db, pid, ["security_review"])["security_review"]["counts"]
+    assert (counts["required"], counts["current"]) == (1, 1)

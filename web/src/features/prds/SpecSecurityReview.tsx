@@ -26,7 +26,7 @@ export function SpecSecurityReviewView({ review }: { review: ReturnType<typeof u
         Reviewed version {review.spec_version} at commit <code>{review.commit}</code>
         {review.reviewed_at ? ` on ${review.reviewed_at.slice(0, 10)}` : ""}
         {review.model ? ` by ${review.model}` : ""}
-        {review.independent ? " (independent)" : " (not independent)"}
+        {review.independent ? " (independent)" : " (not independent: at enforce a review that shares only the vendor and model still counts; one that shares an agent or access key does not)"}
       </div>
       {stale && (
         <div data-testid="security-review-stale" className="text-small text-amber-500">

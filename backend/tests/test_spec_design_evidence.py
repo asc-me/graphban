@@ -146,7 +146,21 @@ def test_security_review_needed_reviewed_and_turned_off(db, pid, monkeypatch):
     assert ev.design_summary(db, pid)["specs"][0]["todo_count"] == needed["todo_count"]
     reviews.record_review(db, project_id=pid, slug="auth-flow", commit="abc123",
                           sound=["ok"], not_checked=["n"], reviewer="user:u2")
+    # GRPH-3796: a review that is not independent leaves the row, and the row says why.
+    shared = ev.design_evidence(db, pid, "auth-flow")
+    assert shared["security_review"]["status"] == "needed"
+    assert shared["security_review"]["not_independent"] is True
+    assert shared["security_review"]["review"]["status"] == "Reviewed"
+    row = next(t for t in shared["todo"] if t["key"] == "security_review")
+    assert row["action"] == "Get the security review done"
+    assert "not independent" in row["why"]
+    assert needed["security_review"]["not_independent"] is False
+    assert "not independent" not in next(
+        t for t in needed["todo"] if t["key"] == "security_review")["why"]
+    reviews.record_review(db, project_id=pid, slug="auth-flow", commit="abc123",
+                          sound=["ok"], not_checked=["n"], reviewer="user:u3", independent=True)
     reviewed = ev.design_evidence(db, pid, "auth-flow")
+    assert reviewed["security_review"]["not_independent"] is False
     assert reviewed["security_review"]["status"] == "reviewed"
     assert "security_review" not in _keys(reviewed)
     reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=False,
