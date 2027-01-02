@@ -31,8 +31,11 @@ by", "broken by", "regressed by", "introduced by/in" the id, "<id> broke", "regr
 whether or not a file is shared, or its fix changes the same function (a shared `file::symbol`
 touchpoint). A bug that only shares a file, or only mentions the id ("GRPH-1 depends on GRPH-2"),
 is shown as "not known". The F2 miss rate leaves "not known" out of both the rate and `n`, and the cell
-shows its count separately. The nightly pass works stored checks out again with this rule, and
-running it twice changes nothing.
+shows its count separately. The server runs the nightly pass once a day on the background
+leader, and once at startup so an upgrade re-works stored checks under the current rule at
+once. Each pass reads a project's items once, skips bugs outside the 14-day window before
+matching their text, and logs one project's failure without stopping the others. Running it
+twice changes nothing.
 
 ## Preferences
 
