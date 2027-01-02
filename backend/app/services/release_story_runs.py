@@ -139,7 +139,11 @@ def draft_dict(row: ReleaseStoryDraft) -> dict:
             "edited": list(row.edited or []), "error": row.error,
             "stop_requested": bool(row.stop_requested), "started_by": row.started_by,
             "started_at": row.started_at.isoformat() if row.started_at else None,
-            "finished_at": row.finished_at.isoformat() if row.finished_at else None}
+            "finished_at": row.finished_at.isoformat() if row.finished_at else None,
+            "approved": row.approved_cards is not None and row.approved_at is not None,
+            "approved_by": row.approved_by or None,
+            "approved_at": row.approved_at.isoformat() if row.approved_at else None,
+            "out": row.published_at is not None}
 
 
 def _count_done(db: Session, row: ReleaseStoryDraft) -> int:

@@ -3064,3 +3064,83 @@ def test_stamp_asks_for_the_draft_after_stamping(tmp_path, capsys):
     assert rel.cmd_stamp(src, "2099.01.1", today=dt.date(2099, 1, 2),
                          draft=lambda v, c: asked.append(v) or "ready") == 0
     assert asked == ["2099.01.1"]
+    assert "First step stops after the draft" in capsys.readouterr().out
+
+
+def test_the_first_step_stops_after_the_draft_and_does_not_package(tmp_path, capsys):
+    import datetime as dt
+
+    from tests.test_release_cut import make_src  # noqa: PLC0415 - the stamp fixture
+
+    src = make_src(tmp_path)
+    packaged = []
+    assert rel.cmd_stamp(src, "2099.01.1", today=dt.date(2099, 1, 2),
+                         draft=lambda v, c: "ready") == 0
+    assert packaged == []
+    assert not (tmp_path / rel.STORY_FILE).exists()
+    assert "First step stops after the draft" in capsys.readouterr().out
+
+
+def test_publish_packages_only_an_approved_page(tmp_path, capsys):
+    src = make_repo(tmp_path)
+    asked, marked = [], []
+    cards = [{"ticket": "GRPH-1", "title": "Ready", "order": 0}]
+
+    def package(version):
+        asked.append(version)
+        print(f"Release story: packaging the approved page ({len(cards)} cards).")
+        return cards
+
+    rc, packed, gh = publish(src, tmp_path, scan=_never, package=package,
+                             gone_out=marked.append)
+    assert rc == 0, capsys.readouterr().err
+    assert asked == [VER] and packed and gh.created()
+    story = json.loads((tmp_path / "dist" / rel.STORY_FILE).read_text())
+    assert story["release"] == VER and story["cards"] == cards
+    assert marked == [VER]
+
+
+@pytest.mark.parametrize("reason, said", [
+    ("no_draft", "there is no draft"),
+    ("failed", "the draft failed"),
+    ("not_approved", "the draft was not approved"),
+    ("no_answer", "the draft got no answer"),
+])
+def test_publish_goes_on_without_a_story_and_says_which(tmp_path, capsys, reason, said):
+    src = make_repo(tmp_path)
+
+    def package(version):
+        return rel.package_story(version, call=lambda *_: {
+            "packaged": False, "reason": reason, "cards": []})
+
+    rc, packed, gh = publish(src, tmp_path, scan=_never, package=package,
+                             gone_out=lambda _v: None)
+    out = capsys.readouterr().out
+    assert rc == 0 and packed and gh.created()
+    assert said in out and "plain notes" in out
+    assert not (tmp_path / "dist" / rel.STORY_FILE).exists()
+
+
+def test_publish_goes_on_when_the_server_gives_no_answer(tmp_path, capsys):
+    src = make_repo(tmp_path)
+
+    def package(version):
+        def call(*_a, **_k):
+            raise RuntimeError("connection refused")
+        return rel.package_story(version, call=call)
+
+    rc, packed, gh = publish(src, tmp_path, scan=_never, package=package,
+                             gone_out=lambda _v: None)
+    out = capsys.readouterr().out
+    assert rc == 0 and packed and gh.created()
+    assert "no answer from the server" in out and "connection refused" in out
+    assert not (tmp_path / "dist" / rel.STORY_FILE).exists()
+
+
+def test_main_wires_publish_to_package_and_mark_out():
+    import inspect
+
+    src = inspect.getsource(rel.main)
+    assert "package=package_story" in src
+    assert "gone_out=mark_story_out" in src
+    assert "draft=draft_story" in src

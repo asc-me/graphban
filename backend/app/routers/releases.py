@@ -11,6 +11,7 @@ from app.models import User
 from app.schemas import ReleaseDraftCard, ReleaseDraftStart, ReleaseRecord
 from app.security import authz
 from app.security.deps import get_user_or_agent_key
+from app.services import release_story_approval as approval_svc
 from app.services import release_story_runs as runs_svc
 from app.services import releases as releases_svc
 
@@ -128,8 +129,78 @@ def draft_card(project_id: str, version: str, body: ReleaseDraftCard,
                db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
     _draft_check(principal, project_id, db)
     try:
-        return runs_svc.draft_dict(runs_svc.edit_card(db, project_id, version, body.card))
+        return runs_svc.draft_dict(approval_svc.edit_card(db, project_id, version, body.card))
     except errors.NotFound as e:
         raise HTTPException(404, str(e))
     except runs_svc.DraftInvalid as e:
         raise HTTPException(422, str(e))
+
+
+def _person_check(principal, project_id: str, db: Session) -> tuple[str, str | None]:
+    """Approving, confirming and removing a flag: a signed-in owner or admin. An access key
+    never can, whatever it may write."""
+    if not isinstance(principal, User):
+        raise errors.Refused(403, "only a signed-in owner or admin can do this; an access key "
+                             "cannot", rule_id="release_story.needs_owner_or_admin")
+    authz.require_writable(db, principal.id, project_id, "project")
+    role = authz.project_role(db, principal.id, project_id)
+    if role not in ("owner", "admin"):
+        raise errors.Refused(403, "this needs an owner or admin",
+                             rule_id="release_story.needs_owner_or_admin")
+    return principal.id, role
+
+
+def _person_act(fn):
+    try:
+        return runs_svc.draft_dict(fn())
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+    except runs_svc.DraftInvalid as e:
+        raise HTTPException(422, str(e))
+
+
+@router.get("/releases/{version}/draft/package")
+def draft_package(project_id: str, version: str, db: Session = Depends(get_db),
+                  principal=Depends(get_user_or_agent_key)):
+    """The approved page for the release script's second step, or why it packages none.
+
+    Always 200: a missing, failed, running or unapproved draft is a reason, not a refusal,
+    because a release is never blocked by this page. An access key that can write the
+    project may read it; approving stays a person's act."""
+    _draft_check(principal, project_id, db)
+    return approval_svc.package_offer(db, project_id, version)
+
+
+@router.post("/releases/{version}/draft/out")
+def draft_out(project_id: str, version: str, db: Session = Depends(get_db),
+              principal=Depends(get_user_or_agent_key)):
+    """The release has gone out: later edits leave the approved page as it was."""
+    _draft_check(principal, project_id, db)
+    try:
+        return runs_svc.draft_dict(approval_svc.mark_out(db, project_id, version))
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/releases/{version}/draft/approve")
+def draft_approve(project_id: str, version: str, db: Session = Depends(get_db),
+                  principal=Depends(get_user_or_agent_key)):
+    who, _ = _person_check(principal, project_id, db)
+    return _person_act(lambda: approval_svc.approve(db, project_id, version, by=who))
+
+
+@router.post("/releases/{version}/draft/cards/{ticket}/confirm-security")
+def draft_confirm_security(project_id: str, version: str, ticket: str,
+                           db: Session = Depends(get_db),
+                           principal=Depends(get_user_or_agent_key)):
+    _person_check(principal, project_id, db)
+    return _person_act(lambda: approval_svc.confirm_security(db, project_id, version, ticket))
+
+
+@router.post("/releases/{version}/draft/cards/{ticket}/remove-security")
+def draft_remove_security(project_id: str, version: str, ticket: str,
+                          db: Session = Depends(get_db),
+                          principal=Depends(get_user_or_agent_key)):
+    who, role = _person_check(principal, project_id, db)
+    return _person_act(lambda: approval_svc.remove_security_flag(
+        db, project_id, version, ticket, by=who, role=role))

@@ -352,10 +352,11 @@ def approval_blockers(cards: list[dict], texts: dict) -> list[str]:
 
 def edit_card(card: dict, changes: dict, texts: dict,
               records: set[float] | frozenset = frozenset()) -> dict:
-    """Apply a person's edit (title, text, picture, sources, group) and run the checks again, so
-    an old reason never decides. A changed title, text or picture voids the confirmation."""
+    """Apply a person's edit (title, text, picture, sources, group, order) and run the checks
+    again, so an old reason never decides. A changed title, text or picture voids the
+    confirmation."""
     for k in ("title", "what_changed", "how_it_helps", "picture", "sources", "group", "large",
-              "try_it"):
+              "try_it", "order"):
         if k in changes:
             card[k] = changes[k]
     if card.get("group") == story_svc.UNDER_THE_HOOD:
