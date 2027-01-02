@@ -223,33 +223,140 @@ def trail(db: Session, project_id: str, kind: str, key: str) -> dict:
     return out
 
 
-def gaps(db: Session, project_id: str) -> list[tuple[str, str]]:
-    """The gaps on the Evidence tab: parts and connections the live specs do not draw, and
-    connections and stores whose label is missing or contradicted."""
+# ── deciding the possible cause (GRPH-3734) ─────────────────────────────────
+
+PRD_GAP_LEFT_OUT = "prd_gap_left_out"
+PRD_GAP_LOST_IN_SPLIT = "prd_gap_lost_in_split"
+PROMPT_ISSUE = "prompt_issue"
+NONE = "none"
+UNKNOWN_CAUSE = "unknown"
+
+CAUSE_LABELS = {
+    PRD_GAP_LEFT_OUT: "PRD gap: left out",
+    PRD_GAP_LOST_IN_SPLIT: "PRD gap: lost when it was split into tickets",
+    PROMPT_ISSUE: "Prompt issue",
+    NONE: "None. The trail says the agent was told",
+}
+
+# What a label gap should have carried: the tokens the diagram format defines.
+# Bare words such as "auth" match author/authentication prose and would read as a
+# clean trail (D1). These tokens do not.
+LABEL_WORDS = ("%% boundary", "%% data", "%% link", "auth=", "transit=", "security label")
+
+
+def mentions(text: str | None, terms) -> bool:
+    """True when `text` cites any of `terms` (a spec id or slug, or a label token)."""
+    low = (text or "").lower()
+    return any(t and t.lower() in low for t in terms or [])
+
+
+def decide(section_mentions: bool, rule_asks: bool, tickets_mention: bool,
+           instructions_mention: bool) -> str:
+    """The table, as one pure function over recorded facts (no model, D3).
+
+    The PRD column counts as "mentions it" when the section does or a rule in force asks.
+    When no ticket mentions it the instructions are "not needed" (nothing reached them to
+    pass on). A combination the table does not name gives `none`: nothing in the trail shows
+    the agent was not told."""
+    asked = section_mentions or rule_asks
+    if not tickets_mention:
+        return PRD_GAP_LOST_IN_SPLIT if asked else PRD_GAP_LEFT_OUT
+    if asked and not instructions_mention:
+        return PROMPT_ISSUE
+    return NONE
+
+
+def spec_terms(db: Session, project_id: str) -> list[str]:
+    """The live specs' ids and slugs: what a part or connection gap should have carried."""
     from app.services import spec_evidence as ev
 
-    m = ev.match(db, project_id)
-    out: list[tuple[str, str]] = []
+    out: list[str] = []
+    for s in ev.live_specs(db, project_id):
+        for k in ("slug", "id", "spec_id"):
+            v = s.get(k)
+            if isinstance(v, str) and v and v not in out:
+                out.append(v)
+    return out
+
+
+def needed_terms(db: Session, project_id: str, need: str, *,
+                 specs: list[str] | None = None) -> list[str]:
+    """What the work should have carried for one gap: the live specs' ids and slugs for a
+    part or connection, the diagram format's label tokens for a label."""
+    if need == "label":
+        return list(LABEL_WORDS)
+    return list(specs) if specs is not None else spec_terms(db, project_id)
+
+
+def rules_ask(rul: dict | None, terms: list[str]) -> bool:
+    """True when a rule on a live spec cites what the work should have carried."""
+    for r in (rul or {}).get("rules") or []:
+        if mentions(r.get("rule"), terms) or mentions(r.get("check"), terms):
+            return True
+    return False
+
+
+def _prd_tickets_text(db: Session, item: Item) -> list[str]:
+    rows = db.scalars(select(Item).where(Item.project_id == item.project_id,
+                                         Item.prd_id == item.prd_id)).all()
+    return [f"{r.title or ''}\n{r.description or ''}" for r in rows]
+
+
+def cause_of(db: Session, t: dict, terms: list[str], *, rule_asks: bool = False) -> dict:
+    """The possible cause for one trail. D1: a trail with a missing step, or without a single
+    ticket, is `unknown` and names what is missing. Only ever "possible" (D2)."""
+    if t["status"] != TRACED or t["missing"]:
+        why = t["missing"] or [f"trail: it ends at {t['status']}"]
+        return {"cause": UNKNOWN_CAUSE, "label": "Unknown", "possible": True, "missing": why}
+    item = db.get(Item, t["tickets"][0]["id"])
+    tickets = any(mentions(x, terms) for x in _prd_tickets_text(db, item))
+    c = decide(mentions(t["prd_section"]["text"], terms), rule_asks, tickets,
+               mentions(t["instructions"]["text"], terms))
+    return {"cause": c, "label": CAUSE_LABELS[c], "possible": True, "missing": []}
+
+
+def gap_needs(db: Session, project_id: str, mat=None, lab=None) -> dict[tuple[str, str], str]:
+    """`(kind, key)` -> `spec` or `label`: which thing the work should have carried."""
+    from app.services import spec_evidence as ev
+
+    m = ev.match(db, project_id) if mat is None else mat
+    need: dict[tuple[str, str], str] = {}
     if m.get("status") == ev.MEASURED:
-        out = [(PART, n) for n in m["components"]["recorded_not_drawn"]]
+        for n in m["components"]["recorded_not_drawn"]:
+            need[(PART, n)] = "spec"
         for label in m["connections"]["recorded_not_drawn"]:
             a, _, b = label.partition(" > ")
-            out.append((CONNECTION, connection_key(a, b)))
-    # A missing or contradicted label starts from the connection or store that lacks it.
-    lab = ev.labels(db, project_id)
+            need[(CONNECTION, connection_key(a, b))] = "spec"
+    lab = ev.labels(db, project_id) if lab is None else lab
     for c in lab.get("crossings") or []:
         if c.get("stack") and (not c["labelled"] or c["contradicted"]):
-            out.append((CONNECTION, c["stack"]))
+            need.setdefault((CONNECTION, c["stack"]), "label")
     for st in lab.get("stores") or []:
         if st.get("stack") and not st["labelled"]:
-            out.append((PART, st["stack"]))
-    return sorted(set(out))
+            need.setdefault((PART, st["stack"]), "label")
+    return need
 
 
-def summary(db: Session, project_id: str) -> dict:
-    """Every gap's trail and the counts the Specs page shows. `with_missing_step` is how many
-    trails name a missing step, so recording that has stopped working is noticed."""
-    trails = [trail(db, project_id, k, key) for k, key in gaps(db, project_id)]
+def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
+    """Every gap's trail, its possible cause, and the counts the Specs page shows.
+    `with_missing_step` is how many trails name a missing step, so recording that has stopped
+    working is noticed. `causes` counts each possible cause; nothing here refuses (D4).
+    `mat`, `lab` and `rul` are the project-wide results when the caller already computed them."""
+    from app.services import spec_evidence as ev
+
+    needs = gap_needs(db, project_id, mat, lab)
+    specs = spec_terms(db, project_id)
+    rul = ev.rule_checks(db, project_id) if rul is None else rul
+    trails = []
+    for k, key in sorted(needs):
+        t = trail(db, project_id, k, key)
+        terms = needed_terms(db, project_id, needs[(k, key)], specs=specs)
+        t["possible_cause"] = cause_of(db, t, terms, rule_asks=rules_ask(rul, terms))
+        trails.append(t)
+    by: dict[str, int] = {}
+    for t in trails:
+        c = t["possible_cause"]["cause"]
+        by[c] = by.get(c, 0) + 1
     return {
         "trails": trails,
         "counts": {
@@ -257,5 +364,6 @@ def summary(db: Session, project_id: str) -> dict:
             "with_missing_step": sum(bool(t["missing"]) for t in trails),
             "ambiguous": sum(t["status"] == AMBIGUOUS for t in trails),
             "no_ticket": sum(t["status"] == NO_TICKET for t in trails),
+            "causes": by,
         },
     }
