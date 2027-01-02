@@ -372,31 +372,28 @@ def _reasons(card, texts=TEXTS):
     return out.get("reasons") or []
 
 
-def test_each_rule_marks_a_card_that_breaks_only_that_rule():
+def test_a_card_that_breaks_no_rule_is_not_marked():
     ok = dict(what_changed="Search takes 100 ms, measured by CI on the runner",
               sources=[_src("what_changed")])
     assert _reasons(_card(**ok)) == []
-    # source names nothing
-    r = _reasons(_card(how_it_helps="Quicker"))
-    assert len(r) == 1 and "names no source" in r[0]
-    # source does not exist
-    r = _reasons(_card(how_it_helps="Quicker", sources=[_src("how_it_helps", "GRPH-99")]))
-    assert len(r) == 1 and "not a ticket in this release" in r[0]
-    # number in text only in no source
-    r = _reasons(_card(what_changed="Now 42 pages", sources=[_src("what_changed")]))
-    assert len(r) == 1 and "42" in r[0] and "picture" not in r[0]
-    # number in picture in no source
-    r = _reasons(_card(picture={"template": "before_after_bars",
-                               "values": {"before": 600, "after": 77}},
-                      sources=[_src("what_changed")]))
-    assert len(r) == 1 and "picture's number 77" in r[0]
-    # measurement without who/on what
-    r = _reasons(_card(what_changed="Takes 100 ms", sources=[_src("what_changed")]))
-    assert len(r) == 1 and "measured" in r[0]
-    # before/after picture missing a value
-    r = _reasons(_card(picture={"template": "before_after_bars", "values": {"before": 600}},
-                      sources=[_src("what_changed")], what_changed="Faster"))
-    assert len(r) == 1 and "after value" in r[0]
+
+
+@pytest.mark.parametrize("card_kw, needle, extra", [
+    (dict(how_it_helps="Quicker"), "names no source", None),
+    (dict(how_it_helps="Quicker", sources=[_src("how_it_helps", "GRPH-99")]),
+     "not a ticket in this release", None),
+    (dict(what_changed="Now 42 pages", sources=[_src("what_changed")]), "42", "picture"),
+    (dict(picture={"template": "before_after_bars", "values": {"before": 600, "after": 77}},
+          sources=[_src("what_changed")]), "picture's number 77", None),
+    (dict(what_changed="Takes 100 ms", sources=[_src("what_changed")]), "measured", None),
+    (dict(picture={"template": "before_after_bars", "values": {"before": 600}},
+          sources=[_src("what_changed")], what_changed="Faster"), "after value", None),
+])
+def test_each_rule_marks_a_card_that_breaks_only_that_rule(card_kw, needle, extra):
+    r = _reasons(_card(**card_kw))
+    assert len(r) == 1 and needle in r[0]
+    if extra:
+        assert extra not in r[0]
 
 
 def test_try_it_out_must_point_to_a_real_page_and_a_command_is_fine():
@@ -410,3 +407,87 @@ def test_security_rule_marks_only_the_security_reason():
     bad = _sec(how_it_helps="Anyone could read another project's data by guessing the key")
     r = _reasons(bad, SEC)
     assert len(r) == 1 and "problem description" in r[0]
+
+
+def _draft_entries(n):
+    return [{"ticket": f"T-{i}", "title": f"Title {i}"} for i in range(n)]
+
+
+def _draft_good(tickets):
+    return {"cards": [{"ticket": t, "group": "New", "title": f"AI {t}", "what_changed": "x",
+                       "how_it_helps": "y", "large": False,
+                       "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": t},
+                                   {"claim": "what_changed", "kind": "ticket", "ref": t}]}
+                      for t in tickets]}
+
+
+class _DraftClock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def _tickets_in(prompt):
+    import re
+    return re.findall(r"<<<TICKET (\S+) ", prompt)
+
+
+def _draft_facts(entries):
+    return {e["ticket"]: {"model": None, "send_backs": 0, "prd": None} for e in entries}
+
+
+def _assert_nine_neighbours_drafted(cards):
+    for i in range(1, 10):
+        assert cards[f"T-{i}"]["title"] == f"AI T-{i}"
+        assert not cards[f"T-{i}"].get("reasons")
+        assert cards[f"T-{i}"]["group"] == "New"
+
+
+def test_draft_cards_marks_unknown_try_it_page_and_keeps_the_other_nine():
+    """A model card with a page the app does not list is marked; the batch is not retried."""
+    from app.services import release_story_draft as rsd
+
+    es, calls = _draft_entries(10), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _draft_good(_tickets_in(prompt))
+        r["cards"][0]["try_it"] = "no-such-page-anywhere"
+        return r
+
+    out = rsd.draft_cards(es, _draft_facts(es), ask, clock=_DraftClock())
+    assert len(calls) == 1
+    assert out["state"] == "ready"
+    cards = {c["ticket"]: c for c in out["cards"]}
+    assert cards["T-0"]["title"] == "AI T-0"
+    assert cards["T-0"]["try_it"] == "no-such-page-anywhere"
+    reasons = cards["T-0"].get("reasons") or []
+    assert len(reasons) == 1 and "try it out" in reasons[0]
+    _assert_nine_neighbours_drafted(cards)
+
+
+def test_draft_cards_marks_how_it_helps_with_no_source_and_keeps_the_other_nine():
+    """A model card whose how-it-helps names no source is marked; neighbours stay drafted."""
+    from app.services import release_story_draft as rsd
+
+    es, calls = _draft_entries(10), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _draft_good(_tickets_in(prompt))
+        r["cards"][0]["how_it_helps"] = "Quicker"
+        r["cards"][0]["sources"] = [s for s in r["cards"][0]["sources"]
+                                    if s["claim"] != "how_it_helps"]
+        return r
+
+    out = rsd.draft_cards(es, _draft_facts(es), ask, clock=_DraftClock())
+    assert len(calls) == 1
+    assert out["state"] == "ready"
+    cards = {c["ticket"]: c for c in out["cards"]}
+    assert cards["T-0"]["title"] == "AI T-0"
+    assert cards["T-0"]["how_it_helps"] == "Quicker"
+    reasons = cards["T-0"].get("reasons") or []
+    assert len(reasons) == 1 and "names no source" in reasons[0]
+    _assert_nine_neighbours_drafted(cards)
