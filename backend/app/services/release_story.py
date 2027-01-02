@@ -100,15 +100,9 @@ def _try_it(raw, ticket: str, reading: bool) -> str | None:
     text = _text(raw, f"{ticket}: place to try it") or None
     if text is None:
         return None
-    import importlib.util
-    from pathlib import Path
-    path = Path(__file__).resolve().parents[3] / "scripts" / "app_pages.py"
-    if not path.exists():  # a server image without the build scripts cannot check
-        return text
-    spec = importlib.util.spec_from_file_location("app_pages", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    why = mod.check_try_it(text)
+    from app.services import app_pages
+
+    why = app_pages.check_try_it(text)
     if why:
         if reading:
             return None

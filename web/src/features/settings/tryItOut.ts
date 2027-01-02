@@ -1,7 +1,7 @@
 /** "Try it out" on a story card (GRPH-3769): when the button shows, and where it goes.
- * The pages a story may name are the app's own list, `scripts/app_pages.json`, the same file the
- * release build checks a story against. */
-import pagesFile from "../../../../scripts/app_pages.json";
+ * The pages a story may name are the app's own list, `appPages.json`, an equal copy of the list the
+ * server checks a story against (`backend/app/services/app_pages.py`). */
+import pagesFile from "./appPages.json";
 import { projectPath, settingsPath } from "@/lib/routes";
 
 interface PageRule { path: string; roles?: string[]; hosted_only?: boolean; self_host_only?: boolean }

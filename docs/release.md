@@ -589,9 +589,9 @@ an unknown template.
 ### Try it out
 
 A card's `try_it` is a page of the app (`page:rules`, or the bare path) or `command: <text>`. The
-pages a story may name are `scripts/app_pages.json` (with the roles a page needs and whether it
+pages a story may name are `backend/app/services/app_pages.py`, with an equal copy in `web/src/features/settings/appPages.json` (with the roles a page needs and whether it
 exists only hosted or only self-hosted); making a story refuses a page not on that list
-(`release_story._try_it`, checked by `scripts/app_pages.py`). Reading keeps the card and drops an
+(`release_story._try_it`, checked there, never skipped). Reading keeps the card and drops an
 unknown place. On the page the button shows only when the running version is the story's release or
 later; before that the card says "Available after installing". It opens the page in the project the
 reader is in; a reader without the role, or a page switched off on this server, sees the reason in
