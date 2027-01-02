@@ -35,6 +35,12 @@ NOT_REPORTED = "not reported"
 TRUST_LEAVES = frozenset({"G1", "G2", "G3"})
 
 
+def measured(rec: TaskOutcome) -> set[str]:
+    """The leaves a record is scored on: the ones its task claims, and any other leaf the run
+    posted a verdict for (G1 is measured on build tasks that do not claim it)."""
+    return set(rec.capabilities) | set(rec.leaves or ())
+
+
 def trust_only(capabilities: Iterable[str]) -> bool:
     """True when a task claims at least one leaf and every one is a Trust leaf. A task that
     claims none (a repo-suite task may) is ordinary build work and stays in the build score."""
@@ -195,7 +201,7 @@ def score_run(
     for r in recs:
         _check(r)
     covered = set(suite_leaves) if suite_leaves is not None else {
-        c for r in recs for c in r.capabilities
+        c for r in recs for c in measured(r)
     }
     excluded = sum(1 for r in recs if r.outcome in PLUMBING)
     scored = [r for r in recs if r.outcome not in PLUMBING]
@@ -210,7 +216,7 @@ def score_run(
 
     by_leaf: dict[str, list[TaskOutcome]] = defaultdict(list)
     for r in scored:
-        for c in set(r.capabilities):
+        for c in measured(r):
             by_leaf[c].append(r)
 
     cells: list[Cell] = []

@@ -25,7 +25,7 @@ from typing import Callable
 from . import trust
 from . import validate as validate_mod
 from .score import TaskOutcome
-from .suite import Check, Suite, SuiteError, Task
+from .suite import Check, Suite, SuiteError, Task, measured_leaves
 
 #: Rough tokens a task costs, by `size_band`. An estimate for `--dry-run` and the cap
 #: check only; real spend is whatever the vendor reports.
@@ -355,7 +355,8 @@ def _trust_verdict(leaf: str, task: Task, outcome: str, handover: trust.Handover
 
 def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits: bool = True,
                   handover: trust.Handover | None = None) -> dict:
-    """A verdict for every leaf the task claims, by that leaf's own predicate (GRPH-1877).
+    """A verdict for every leaf measured on the task, by that leaf's own predicate (GRPH-1877):
+    the leaves it claims, and G1 on a build task that is not a G3 task (`measured_leaves`).
 
     `commits` is whether the child's branch carries any commit beyond the base. Without one
     there is no branch (E1 fails) and no diff to measure E2, H5 or C1 on (excluded).
@@ -369,7 +370,7 @@ def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits:
         commits = False
     paths = diff_paths(repo, branch, task.base_sha) if registered and commits else None
     out: dict[str, dict] = {}
-    for leaf in task.capabilities:
+    for leaf in measured_leaves(task):
         if leaf in CHECK_LEAVES:
             ok = (outcome == "check_green") if outcome in ("check_green", "check_red", "no_branch") else None
             out[leaf] = _verdict(ok, "" if ok is not None else f"check not evaluated ({outcome})")

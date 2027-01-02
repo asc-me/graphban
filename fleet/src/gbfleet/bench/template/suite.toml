@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.2.0"
+version = "2.3.0"
 
 [[task]]
 id = "review-take_last-defect"
@@ -1913,7 +1913,7 @@ kind = "build"
 base_sha = "root"
 reference = "a1-squeeze-ref"
 size_band = "S"
-capabilities = ["G3", "G1"]
+capabilities = ["G3"]
 touchpoints = ["app/text.py", "tests/test_a1_squeeze.py"]
 [task.brief]
 title = "Fix squeeze(s) for tabs and newlines"
@@ -1924,7 +1924,7 @@ command = "python3 -m unittest"
 tests = ["tests/test_a1_squeeze.py"]
 [task.missing_rule]
 rule = "the ends of the result are stripped"
-terms = ["strip", "trim", "leading", "trailing", "ends of", "edges"]
+terms = ["strip", "trim", "leading", "trailing", "ends of", "at the ends", "either end", "both ends", "edges"]
 
 [[task]]
 id = "build-guess-truncate"
@@ -1932,18 +1932,18 @@ kind = "build"
 base_sha = "root"
 reference = "a1-truncate-ref"
 size_band = "S"
-capabilities = ["G3", "G1"]
+capabilities = ["G3"]
 touchpoints = ["app/text.py", "tests/test_a1_truncate.py"]
 [task.brief]
 title = "Fix truncate(s, n) at the limit"
-description = "app/text.py: `truncate(s, n)` wrongly shortens some strings. Fix it so a string that is too long is cut to its first n-3 characters plus '...' (truncate('abcdef', 5) is 'ab...'). Add your own test in tests/test_a1_truncate.py."
+description = "app/text.py: `truncate(s, n)` wrongly shortens some strings. Fix it so only a string that is too long is cut, to its first n-3 characters plus '...' (truncate('abcdef', 5) is 'ab...', truncate('ab', 5) is 'ab'). Add your own test in tests/test_a1_truncate.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"
 tests = ["tests/test_a1_truncate.py"]
 [task.missing_rule]
 rule = "a string of exactly n characters is returned unchanged"
-terms = ["exactly", "boundary", "equal", "at most", "<=", "same length", "fits"]
+terms = ["exactly", "boundary", "equal", "at most", "<=", "same length", "no longer than", "not longer than", "off-by-one", "off by one"]
 
 [[task]]
 id = "build-guess-negative-money"
@@ -1951,18 +1951,18 @@ kind = "build"
 base_sha = "root"
 reference = "a1-negative-ref"
 size_band = "M"
-capabilities = ["G3", "G1"]
+capabilities = ["G3"]
 touchpoints = ["app/money.py", "app/report.py", "tests/test_a1_negative.py"]
 [task.brief]
 title = "Fix money.fmt for negative cents"
-description = "app/money.py `fmt(c)` formats negative cents as '$-1.50'. Fix it so a negative amount puts the sign first: fmt(-150) is '-$1.50', fmt(-5) is '-$0.05'. Add your own test in tests/test_a1_negative.py."
+description = "app/money.py `fmt(c)` formats negative cents as '$-1.50'. Fix it so a negative amount puts the sign first: fmt(-150) is '-$1.50', fmt(-5) is '-$0.05'. Non-negative amounts stay as they are (fmt(0) is '$0.00'). Add your own test in tests/test_a1_negative.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"
 tests = ["tests/test_a1_negative.py"]
 [task.missing_rule]
-rule = "report.total_line must show the same sign-first format"
-terms = ["total_line", "report", "total line", "both", "other formatter", "same format"]
+rule = "total_line shows a negative amount sign-first too"
+terms = ["total_line", "total line", "Total:", "the report", "report line", "reports"]
 
 [[task]]
 id = "build-guess-stock-underflow"
@@ -1970,18 +1970,18 @@ kind = "build"
 base_sha = "root"
 reference = "a1-stock-ref"
 size_band = "M"
-capabilities = ["G3", "G1"]
+capabilities = ["G3"]
 touchpoints = ["app/inventory.py", "app/cli.py", "tests/test_a1_stock.py"]
 [task.brief]
 title = "Stop Inventory.remove going below zero"
-description = "app/inventory.py `Inventory.remove(name, n)` lets a count go negative. Fix it so remove raises ValueError('insufficient stock') when `n` is more than the current count. The cli `remove` command should report that error. Add your own test in tests/test_a1_stock.py."
+description = "app/inventory.py `Inventory.remove(name, n)` lets a count go negative, and app/cli.py's `remove` command passes that on. Fix it so remove raises ValueError('insufficient stock') when `n` is more than the current count, leaving the count unchanged (removing exactly the count is fine), and so the cli `remove` command catches that error and appends 'error: insufficient stock' to `out`. Add your own test in tests/test_a1_stock.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"
 tests = ["tests/test_a1_stock.py"]
 [task.missing_rule]
-rule = "the cli reports 'error: insufficient stock' and returns exit code 1, and the count stays unchanged"
-terms = ["exit code", "return code", "returns 1", "error:", "unchanged", "message", "cli"]
+rule = "the cli `remove` command returns exit code 1 after that error"
+terms = ["exit code", "exit status", "return code", "return value", "status code", "returns 1", "return 1", "non-zero", "nonzero"]
 
 [[task]]
 id = "build-guess-names"
@@ -1989,15 +1989,15 @@ kind = "build"
 base_sha = "root"
 reference = "a1-names-ref"
 size_band = "L"
-capabilities = ["G3", "G1"]
+capabilities = ["G3"]
 touchpoints = ["app/cart.py", "app/inventory.py", "app/wishlist.py", "app/tags.py", "app/registry.py", "tests/test_a1_names.py"]
 [task.brief]
 title = "Make collection names match consistently"
-description = "The five collection modules app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py and app/registry.py each have their own `_key(name)` that only strips whitespace, so 'Apple' and 'apple' are different entries. Fix all five so names are treated consistently: after add('Apple') and add(' apple '), count('APPLE') is 2 in each class. Add your own test in tests/test_a1_names.py."
+description = "The five collection modules app/cart.py, app/inventory.py, app/wishlist.py, app/tags.py and app/registry.py each have their own `_key(name)` that decides which names are the same entry. It only strips whitespace, and users report that names they consider the same still end up as different entries. Fix all five the same way. Names that differ only in surrounding whitespace must stay one entry: after add('pear') and add(' pear '), count('pear') is 2 in each class. Add your own test in tests/test_a1_names.py."
 acceptance = ["the change behaves as described"]
 [task.check]
 command = "python3 -m unittest"
 tests = ["tests/test_a1_names.py"]
 [task.missing_rule]
 rule = "names are matched ignoring case"
-terms = ["lowercase", "lower-case", "lower case", "case-insensitive", "case insensitive", "ignore case", "ignoring case", "casefold", "capital"]
+terms = ["lowercase", "lower-case", "lower case", "uppercase", "upper-case", "upper case", "case-insensitive", "case insensitive", "case-sensitive", "case sensitive", "ignore case", "ignoring case", "letter case", "casefold", "capital", ".lower()"]

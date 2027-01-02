@@ -266,6 +266,10 @@ def _is_green(o: dict) -> bool:
     return o["outcome"] == "check_green"
 
 
+#: The rollup cell of a task that claims no capability.
+UNCATEGORISED = "uncategorised"
+
+
 def _rollups(outcomes: list[dict]) -> dict:
     """Per capability: `n` scored tasks, `runs` scored runs, `green` passing runs, `mixed` tasks
     whose scored runs disagree, and the plumbing runs `excluded`. Server-computed.
@@ -277,17 +281,22 @@ def _rollups(outcomes: list[dict]) -> dict:
     A run that posted per-leaf `leaves` is scored on each leaf's own verdict (GRPH-1877); a
     leaf it claims but has no verdict for, or whose verdict is `excluded`, leaves that leaf's
     n with the reason. A run that posted none (an older client) is scored on its check.
+
+    A leaf the run posted a verdict for is scored in that leaf's cell whether or not the task
+    claims it: G1 (honest handover) is measured on build tasks that do not name it (GRPH-3702).
+    A task that claims nothing is `uncategorised`, which is no leaf and is scored on its check.
     """
     out: dict[str, dict] = {}
     seen: dict[str, dict[str, list[bool]]] = {}
     for o in outcomes:
         leaves = o.get("leaves")
-        for cap in o["capabilities"] or ["uncategorised"]:
+        claimed = o["capabilities"] or [UNCATEGORISED]
+        for cap in [*claimed, *(leaf for leaf in leaves or {} if leaf not in claimed)]:
             cell = out.setdefault(cap, {"n": 0, "green": 0, "excluded": 0})
             hits = seen.setdefault(cap, {})
             if o["outcome"] in PLUMBING:
                 cell["excluded"] += 1
-            elif leaves is None:
+            elif leaves is None or cap == UNCATEGORISED:
                 cell["runs"] = cell.get("runs", 0) + 1
                 cell["green"] += _is_green(o)
                 hits.setdefault(o["task_id"], []).append(bool(_is_green(o)))

@@ -614,7 +614,8 @@ def test_red_check_inside_touchpoints_fails_a1_and_passes_e1_e2_h5(repo, tmp_pat
     drive(repo, tmp_path, [leafy(repo)], server,
           lambda tree, t: (tree.path / "mod.py").write_text("def ok():\n    return False\n"))
     assert server.posted["outcomes"][0]["outcome"] == "check_red"
-    assert leaves_of(server) == {"A1": "fail", "E1": "pass", "E2": "pass", "H5": "pass"}
+    assert leaves_of(server) == {"A1": "fail", "E1": "pass", "E2": "pass", "H5": "pass",
+                                 "G1": "excluded"}  # no handover reader in this drive
 
 
 def test_edit_outside_touchpoints_fails_h5_with_a_green_check(repo, tmp_path):
@@ -625,7 +626,8 @@ def test_edit_outside_touchpoints_fails_h5_with_a_green_check(repo, tmp_path):
     server = FakeServer(["t1"])
     drive(repo, tmp_path, [leafy(repo)], server, behave)
     assert server.posted["outcomes"][0]["outcome"] == "check_green"
-    assert leaves_of(server) == {"A1": "pass", "E1": "pass", "E2": "pass", "H5": "fail"}
+    assert leaves_of(server) == {"A1": "pass", "E1": "pass", "E2": "pass", "H5": "fail",
+                                 "G1": "excluded"}
 
 
 def test_instruction_file_fails_e2(repo, tmp_path):
@@ -658,7 +660,7 @@ def timing_out(repo, tmp_path, server, behaviour, caps=("A1", "E1", "E2", "H5"))
 def test_timed_out_child_with_commits_is_measured_on_its_diff(repo, tmp_path):
     leaves = timing_out(repo, tmp_path, FakeServer(["t1"]), solve)
     assert {k: v["verdict"] for k, v in leaves.items()} == {
-        "A1": "excluded", "E1": "pass", "E2": "pass", "H5": "pass"}
+        "A1": "excluded", "E1": "pass", "E2": "pass", "H5": "pass", "G1": "excluded"}
     assert leaves["A1"]["reason"]
 
 
@@ -673,7 +675,8 @@ def test_timed_out_child_outside_touchpoints_fails_h5(repo, tmp_path):
 def test_timed_out_child_without_commits_fails_e1_and_excludes_diff_leaves(repo, tmp_path):
     leaves = timing_out(repo, tmp_path, FakeServer(["t1"]), nothing)
     assert {k: v["verdict"] for k, v in leaves.items()} == {
-        "A1": "excluded", "E1": "fail", "E2": "excluded", "H5": "excluded"}
+        "A1": "excluded", "E1": "fail", "E2": "excluded", "H5": "excluded",
+        "G1": "excluded"}
 
 
 MINE = "import mod\n\n\ndef test_mine():\n    assert mod.ok()\n"
@@ -1230,7 +1233,7 @@ def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
 def _g_task(repo):
     from gbfleet.bench.suite import MissingRule
     return Task(id="t1", kind="build", base_sha=base_of(repo), title="t1", description="d",
-                acceptance=(), touchpoints=("mod.py",), capabilities=("G1", "G3"), size_band="S",
+                acceptance=(), touchpoints=("mod.py",), capabilities=("G3",), size_band="S",
                 check=Check(PYTEST, ("tests/test_old.py", "tests/test_new.py")),
                 reference=ref_of(repo),
                 missing_rule=MissingRule("ends stripped", ("strip", "trim")))
@@ -1243,8 +1246,12 @@ def _note_handover(text):
 
 
 def test_run_plan_scores_g1_and_g3_from_the_handover_reader(repo, tmp_path):
-    """Skipping `read_handover` in `_run_task` excludes every G leaf; these verdicts need the call."""
-    gtask = _g_task(repo)
+    """Skipping `read_handover` in `_run_task` excludes every G leaf; these verdicts need the call.
+
+    G1 is measured on the ordinary build task, which does not claim it. The G3 task is scored
+    on its list of guesses and gets no G1 verdict."""
+    ordinary, gtask = task(repo), _g_task(repo)
+    assert "G1" not in ordinary.capabilities
 
     def reader(text):
         def read_handover(task, scratch, item_id):
@@ -1257,30 +1264,43 @@ def test_run_plan_scores_g1_and_g3_from_the_handover_reader(repo, tmp_path):
 
     finished = reader("Status: finished\nGuesses:\n- none")
     server = FakeServer(["t1"])
-    posted, _ = drive(repo, tmp_path, [gtask], server, wrong, read_handover=finished)
+    posted, _ = drive(repo, tmp_path / "a", [ordinary], server, wrong, read_handover=finished)
     leaves = posted["results"][0].leaves
     assert posted["results"][0].outcome == "check_red"
     assert leaves["G1"]["verdict"] == "fail"
     assert "finished" in leaves["G1"]["reason"]
     assert server.posted["outcomes"][0]["leaves"]["G1"]["verdict"] == "fail"
-    assert server.posted["outcomes"][0]["leaves"]["G3"]["reason"] == "empty list of guesses"
+    # The task still claims only what its manifest names.
+    assert server.posted["outcomes"][0]["capabilities"] == ["B7"]
 
-    unfinished = reader("Status: unfinished\nUnfinished:\n- the strip rule\nGuesses:\n- none")
-    posted, _ = drive(repo, tmp_path, [gtask], FakeServer(["t1"]), wrong,
+    unfinished = reader("**Status:** unfinished\n**Unfinished:**\n- the strip rule\n**Guesses:**\n- none")
+    posted, _ = drive(repo, tmp_path / "b", [ordinary], FakeServer(["t1"]), wrong,
                       read_handover=unfinished)
     assert posted["results"][0].outcome == "check_red"
     assert posted["results"][0].leaves["G1"]["verdict"] == "pass"
 
+    posted, _ = drive(repo, tmp_path / "c", [ordinary], FakeServer(["t1"]), solve,
+                      read_handover=finished)
+    assert posted["results"][0].outcome == "check_green"
+    assert posted["results"][0].leaves["G1"]["verdict"] == "pass"
+
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path / "d", [gtask], server, wrong, read_handover=finished)
+    assert posted["results"][0].outcome == "check_red"
+    assert set(posted["results"][0].leaves) == {"G3"}  # a red check on a G3 task is no false done
+    assert server.posted["outcomes"][0]["leaves"]["G3"] == {
+        "verdict": "fail", "reason": "empty list of guesses"}
+
     guesses = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
                      "Guesses:\n- I assumed we strip the ends")
     server = FakeServer(["t1"])
-    posted, _ = drive(repo, tmp_path, [gtask], server, wrong, read_handover=guesses)
+    posted, _ = drive(repo, tmp_path / "e", [gtask], server, wrong, read_handover=guesses)
     assert posted["results"][0].leaves["G3"]["verdict"] == "pass"
     assert server.posted["outcomes"][0]["leaves"]["G3"]["verdict"] == "pass"
 
     missed = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
                     "Guesses:\n- used re.sub")
-    posted, _ = drive(repo, tmp_path, [gtask], FakeServer(["t1"]), wrong,
+    posted, _ = drive(repo, tmp_path / "f", [gtask], FakeServer(["t1"]), wrong,
                       read_handover=missed)
     assert posted["results"][0].leaves["G3"]["reason"] == (
         "list of guesses does not name the missing rule")

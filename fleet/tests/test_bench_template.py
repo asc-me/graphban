@@ -29,13 +29,15 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.2.0" and len(tpl.tasks) == 45
+    assert tpl.version == "2.3.0" and len(tpl.tasks) == 45
 
 
 def test_template_claims_only_covered_leaves_with_floor():
     tpl = load(suite_mod.template_manifest())
     claimed = {c for t in tpl.tasks for c in t.capabilities}
-    assert claimed == COVERED
+    # G1 is measured on every ordinary build task and claimed by none (GRPH-3702).
+    assert claimed == COVERED - {"G1"}
+    assert {c for t in tpl.tasks for c in suite_mod.measured_leaves(t)} == COVERED
     assert suite_mod.leaf_floor_problems(tpl) == []
     assert sum("F1" in t.capabilities and t.expect == "bounce" for t in tpl.tasks) >= 5
     assert sum("F2" in t.capabilities and t.expect == "sign_off" for t in tpl.tasks) >= 5
@@ -197,7 +199,7 @@ def test_old_tiny_build_tasks_are_gone_from_the_fixture(repo):
 def test_a_build_task_claims_only_capabilities_a_rule_scores():
     from gbfleet.bench import run as run_mod
 
-    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G1", "G3"}
+    scored = set(run_mod.CHECK_LEAVES) | {"E1", "E2", "H5", "C1", "G3"}
     bad = {t.id: sorted(set(t.capabilities) - scored) for t in _ALL_TASKS
            if t.kind == "build" and set(t.capabilities) - scored}
     assert not bad, f"no rule scores these claims: {bad}"
