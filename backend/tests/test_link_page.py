@@ -57,6 +57,7 @@ def test_negotiating_shows_clauses_with_their_turns(world):
     assert body["negotiation"]["state"] == "running"
     assert [c["text"] for c in body["clauses"]] == ["pay in 30 days", "report weekly"]
     assert body["clauses"][0]["turns"][0]["verb"] == "propose"
+    assert body["clauses"][0]["needed_action"] is None
     assert body["clauses_agreed"] == 0
     assert [s["key"] for s in body["steps"]] == ["linked", "agree", "sign", "in_force"]
     assert [a["its_turn"] for a in body["agents"]] == [False, True]

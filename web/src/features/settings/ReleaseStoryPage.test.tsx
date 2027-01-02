@@ -146,3 +146,36 @@ it("never shows another release's notes for an older release", () => {
     expect(page.textContent).not.toContain("LATEST NOTES");
   });
 });
+
+it("titles the page, colours Better blue and offers plain notes as a button", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([card(1, { group: "Better" })]) });
+  expect(await screen.findByTestId("story-title")).toHaveTextContent("What’s new in v");
+  expect(screen.getByText("Better", { selector: "span" }).className).toContain("text-op-accent");
+  expect(screen.getByRole("button", { name: "Plain text notes" })).toBeTruthy();
+});
+
+it("opens a card into a sheet with its facts and returns focus on close", async () => {
+  show({ state: "present", tag: "v", linked: true,
+    story: story([card(7, { prd: "GRPH-P1", model: "sonnet", send_backs: 0, how_it_helps: "saves time" })]) });
+  const opener = await screen.findByRole("button", { name: "Card 7" });
+  opener.focus();
+  await userEvent.click(opener);
+  const sheet = await screen.findByRole("dialog");
+  expect(sheet).toHaveTextContent("saves time");
+  expect(sheet).toHaveTextContent("GRPH-P1");
+  expect(sheet).toHaveTextContent("sonnet");
+  expect(sheet).toHaveTextContent("Passed review the first time");
+  expect(sheet.querySelector("a")?.getAttribute("href")).toBe("/triage?item=GRPH-7");
+  await userEvent.keyboard("{Escape}");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+  await userEvent.click(opener);
+  await userEvent.click(await screen.findByRole("button", { name: "Close" }));
+  await waitFor(() => expect(document.activeElement).toBe(opener));
+});
+
+it("shows the ticket id as text on a server that does not hold it", async () => {
+  show({ state: "present", tag: "v", linked: false, story: story([card(8)]) });
+  await userEvent.click(await screen.findByRole("button", { name: "Card 8" }));
+  expect((await screen.findByRole("dialog")).querySelector("a")).toBeNull();
+});

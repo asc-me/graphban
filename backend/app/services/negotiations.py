@@ -556,9 +556,19 @@ def link_page(db: Session, link: ProjectLink) -> dict:
                 "id": t.id, "round": t.round, "side": t.side, "verb": t.verb,
                 "text": t.text, "reason": t.reason,
                 "at": t.created_at.isoformat() if t.created_at else None})
+        from app.services import negotiation_questions as nq
+
+        def needed(c) -> str | None:
+            if c.state != "needs_person":
+                return None
+            q = nq.question_for(db, neg, c.id)
+            info = (q.decision or {}).get("negotiation") if q is not None else None
+            return info.get("action") if isinstance(info, dict) else None
+
         clause_rows = [{
             "id": c.id, "position": c.position, "text": c.text, "state": c.state,
-            "accepted_by": list(c.accepted_by or []), "turns": by_clause.get(c.id, [])}
+            "accepted_by": list(c.accepted_by or []), "turns": by_clause.get(c.id, []),
+            "needed_action": needed(c)}
             for c in clauses(db, neg.id) if c.state != "dropped"]
         read = contract_signing.read(db, neg.id)
         names = {u.id: u.name for u in db.scalars(select(User).where(
