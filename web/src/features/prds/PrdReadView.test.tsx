@@ -15,6 +15,7 @@ vi.mock("@/lib/api", () => ({
     prdRenumbers: vi.fn(async () => { throw new Error("down"); }),
     specLibrary: vi.fn(async () => { throw new Error("down"); }),
     myMemberships: vi.fn(async () => { throw new Error("down"); }),
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
     prdCoverage: vi.fn(async () => ({
       sections: [{ section: "Build", item_count: 3, done: 1, resolved: 0 }],
     })),

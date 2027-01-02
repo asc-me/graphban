@@ -5400,6 +5400,9 @@ def item_dict(item: Item) -> dict:
         "project_id": item.project_id,
         "title": item.title,
         "status": item.status,
+        # GRPH-3565, P170. Whether the target repository has it; a second fact beside
+        # `status`, never a status. Always present: "not_sent" is the honest default.
+        "contribution_state": item.contribution_state or "not_sent",
         "tags": item.tags,
         # Present only when this item is a backport (GRPH-2622). Null is "not a
         # backport", and that must not ride along as on_stable.

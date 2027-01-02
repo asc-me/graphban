@@ -25,6 +25,8 @@ export const ALL_LINK_ACTIONS: string[] = LINK_ACTIONS.map((a) => a.key);
 
 const NAME = Object.fromEntries(LINK_ACTIONS.map((a) => [a.key, a.name])) as Record<string, string>;
 
+export const linkActionName = (key: string) => NAME[key] ?? key;
+
 /** `actions` with `action` off and everything that needs it off too. */
 export function turnOff(actions: string[], action: string): string[] {
   const on = new Set(actions.filter((a) => a !== action));
@@ -91,7 +93,7 @@ function Switch({
  * and each switch keeps its direction label.
  */
 export function LinkActionsList({
-  value, onChange, forwardLabel, backLabel, asked, heldOff, disabled = false,
+  value, onChange, forwardLabel, backLabel, asked, heldOff, locked, disabled = false,
 }: {
   value: LinkLists;
   onChange: (next: LinkLists) => void;
@@ -100,6 +102,8 @@ export function LinkActionsList({
   backLabel: string;
   asked?: LinkLists;
   heldOff?: { forward?: Record<string, string>; back?: Record<string, string> };
+  /** Switches this person may not change, with the line that says who can (GRPH-3679). */
+  locked?: { forward?: Record<string, string>; back?: Record<string, string> };
   disabled?: boolean;
 }) {
   const sides = [
@@ -133,14 +137,15 @@ export function LinkActionsList({
                   const rule = heldOff?.[side]?.[a.key];
                   const notAsked = !!asked && !asked[side].includes(a.key);
                   const needsOff = !!a.needs && !list.includes(a.needs);
-                  const off = disabled || !!rule || notAsked || needsOff;
+                  const lockedWhy = locked?.[side]?.[a.key];
+                  const off = disabled || !!rule || notAsked || needsOff || !!lockedWhy;
                   const why = rule
                     ? `Held off by the rule ${rule}`
                     : notAsked
                       ? "Not asked for"
                       : needsOff
                         ? `Needs ${NAME[a.needs!]}`
-                        : "";
+                        : lockedWhy ?? "";
                   return (
                     <div key={side} className="min-w-0">
                       <label className="flex items-center gap-2 text-[12px] text-muted">

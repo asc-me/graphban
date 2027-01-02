@@ -317,6 +317,11 @@ export function ProjectLinksPanel() {
             </div>
           </div>
           <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[12px]">
+            {live && (
+              <Link className="text-muted underline" to={projectPath(active?.tag ?? "", `links/${link.id}`)} data-testid="link-open">
+                Open
+              </Link>
+            )}
             <ContractCell link={link} live={live} />
             {ruleCount > 0 && <span className="text-faint" data-testid="link-rule">link rule</span>}
             {live && (

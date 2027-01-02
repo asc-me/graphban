@@ -16,6 +16,7 @@ const reviewed = {
     confirmation: "test" as const, recommendation: "check the role", state: "open" as const,
     item_id: "GRPH-2", fixed_by_item: null, accepted_by: null, accepted_reason: null, accepted_until: null,
   }],
+  final_check: null,
 };
 
 describe("Security review section", () => {
@@ -36,5 +37,23 @@ describe("Security review section", () => {
     expect(screen.getByTestId("security-finding").textContent).toMatch(/high.*delete is open.*confirmed by test/);
     expect(screen.getByTestId("security-decisions").textContent).toMatch(/SSO/);
     expect(screen.queryByTestId("security-review-stale")).toBeNull();
+  });
+
+  it("shows the final check counts and each named rule", () => {
+    render(<SpecSecurityReviewView review={{
+      ...reviewed,
+      final_check: {
+        id: "SFC-1", prd_id: "GRPH-P1", slug: "auth-flow", spec_version: "1.0", commit: "abc",
+        counts: { matches: 1, matches_by_reading: 0, differs: 1, not_verified: 1 },
+        named: { matches: ["sessions expire"], differs: ["only an admin can delete"],
+                 not_verified: ["keys rotate"] },
+        verdicts: [],
+      },
+    }} />);
+    const block = screen.getByTestId("security-final-check");
+    expect(block).toHaveTextContent("1 match, 1 differ, 1 not verified");
+    expect(block).toHaveTextContent("sessions expire");
+    expect(block).toHaveTextContent("only an admin can delete");
+    expect(block).toHaveTextContent("keys rotate");
   });
 });

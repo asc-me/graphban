@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -51,6 +51,7 @@ import type {
   LogExportView,
   BoxHealth,
   UpdateCheck,
+  ReleaseStoryResponse,
   RulePackAvailable,
   RulePackOffer,
   RulePackStatus,
@@ -589,7 +590,67 @@ export interface ProjectLinkView extends ProjectLink {
   direction: "out" | "in";
   /** True only for a signed-in owner of this project when the link waits on this project's owner. */
   can_answer?: boolean;
+  /** What the signed-in person may turn on or off, per direction (GRPH-3666). */
+  actions?: LinkActionState;
 }
+
+/** One side of the link's page (GRPH-3678). */
+export interface LinkPageEnd { id: string; name: string; tag: string; accent: string }
+export interface LinkPageTurn {
+  id: number; round: number; side: "from" | "to" | "person"; verb: string; text: string; reason: string; at: string | null;
+}
+export interface LinkPageClause {
+  id: number; position: number; text: string; state: "open" | "agreed" | "needs_person" | "dropped";
+  accepted_by: string[]; turns: LinkPageTurn[];
+  /** The link action this clause needs, when the agents stopped because it is off. */
+  needed_action?: string | null;
+}
+export interface LinkPageAgent {
+  side: "from" | "to"; project_id: string; model: string; machine: string; doing: string; its_turn: boolean;
+}
+export type LinkPageState =
+  | "waiting_for_owner" | "nothing_to_agree" | "negotiating" | "needs_person" | "no_model" | "no_machine"
+  | "out_of_quota" | "signed_out" | "ready_to_sign" | "in_force" | "linked_no_contract" | "removed" | "declined";
+/** GET /project-links/{id}: everything the link's page shows. */
+export interface LinkPage {
+  link: ProjectLink;
+  state: LinkPageState;
+  now: string;
+  from_project: LinkPageEnd;
+  to_project: LinkPageEnd;
+  steps: { key: string; label: string; done: boolean; current: boolean }[];
+  asked: { forward_actions: string[]; back_actions: string[]; agree_contract: boolean };
+  negotiation: { id: string; state: string; turn_side: "from" | "to" | null; rounds: number; send_back_note: string } | null;
+  agents: LinkPageAgent[];
+  clauses: LinkPageClause[];
+  clauses_agreed: number;
+  signatures: { project_id: string; signed_at: string; by: string }[];
+  not_running: { reason: string; text: string; resume_at: string | null } | null;
+  contract: { id: string; version: number | string; signed: boolean } | null;
+  setup_machine: boolean;
+}
+
+/** GET /project-links/{id}/negotiation: the text to sign and what changed since a signer last saw it (GRPH-3679). */
+export interface LinkNegotiationRead {
+  id: string; link_id: string; state: string; send_back_note: string;
+  clauses: { id: number; position: number; text: string; state: string }[];
+  contract_hash: string;
+  signatures: { project_id: string; user_id: string; signed_at: string; contract_hash: string }[];
+  needs_signature_from: string[];
+  changed_since_signed: {
+    user_id: string; project_id: string; signed_at: string; cleared_reason: string | null;
+    changes: { added?: string[]; removed?: string[]; reworded?: { was: string; now: string }[] } | null;
+  }[];
+}
+export interface LinkAnswerBody {
+  clause_id?: number | null; option?: string; text?: string;
+  turn_on?: { direction: "forward" | "back"; action: string };
+}
+export interface LinkAnswerResult { settled: boolean; picks: { user_id: string; user: string; chosen_side: "from" | "to" }[] }
+export interface LinkActionRow {
+  action: string; words: string; on: boolean; can_turn_on: boolean; can_turn_off: boolean; held_off_by_rule: string | null;
+}
+export type LinkActionState = { forward: LinkActionRow[]; back: LinkActionRow[] };
 
 /** The three things an upstream report can be about (GRPH-P87). */
 export type UpstreamComponent = "grph" | "gbc" | "gbr";
@@ -1011,6 +1072,8 @@ export const api = {
   // `refresh` bypasses the server's one-minute cache (the Check button).
   updateCheck: (refresh = false) =>
     request<UpdateCheck>(`/platform/update-check${refresh ? "?refresh=true" : ""}`),
+  releaseStory: (tag: string) =>
+    request<ReleaseStoryResponse>(`/platform/release-story/${encodeURIComponent(tag)}`),
   /** Stable or Beta. Check, Install and the nightly pass follow it. */
   setUpdateChannel: (channel: "stable" | "beta") =>
     request<{ channel: string }>("/platform/update-channel", {
@@ -1174,6 +1237,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  /** GRPH-3565, P170: finished `not_sent` tickets grouped by PRD or line. */
+  contributionReady: (projectId: string) =>
+    request<{ groups: ContributionReadyGroup[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/ready`,
+    ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>
     request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),
@@ -1817,6 +1885,19 @@ export const api = {
   // why it is the spine of the reviewer view: a section a rebaseline removed does not
   // exist in the governing one, so no other surface can show it was cut.
   closeReport: (id: string) => request<CloseReport>(`/prds/${id}/close-report`),
+  /** The stored final check of a PRD against the reviewed specs it changes (GRPH-3475). */
+  prdFinalCheck: (id: string) =>
+    request<PrdFinalCheck>(`/prds/${encodeURIComponent(id)}/final-check`),
+  /** Whether a PRD can close and what the person closing must decide (GRPH-3475). */
+  closeReadiness: (id: string) =>
+    request<CloseReadiness>(`/prds/${encodeURIComponent(id)}/close-readiness`),
+  /** A person closes a PRD: a disposition per section with nothing delivered, and a decision
+   *  per final-check rule that differs or was not verified. Only a person's session may. */
+  closePrd: (id: string, body: ClosePrdBody) =>
+    request<unknown>(`/prds/${encodeURIComponent(id)}/close`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   /** GRPH-3388: a person says a version a closed PRD produced is live. The server stores only a
    *  true answer, so the page offers "Mark live" and never asks a question it cannot record. */
   answerSpecLive: (id: string, answers: Record<string, boolean>) =>
@@ -2297,6 +2378,23 @@ export const api = {
       `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
       { method: "POST", ...(accept && actions ? { body: JSON.stringify(actions) } : {}) },
     ),
+  linkNegotiation: (linkId: string) =>
+    request<LinkNegotiationRead>(`/project-links/${encodeURIComponent(linkId)}/negotiation`),
+  /** Signs the text whose hash the person was shown; the server refuses when it has changed since (409). */
+  signLinkContract: (linkId: string, contractHash: string) =>
+    request<unknown>(`/project-links/${encodeURIComponent(linkId)}/negotiation/sign`, {
+      method: "POST", body: JSON.stringify({ contract_hash: contractHash }) }),
+  sendBackLinkContract: (linkId: string, note: string) =>
+    request<unknown>(`/project-links/${encodeURIComponent(linkId)}/negotiation/send-back`, {
+      method: "POST", body: JSON.stringify({ note }) }),
+  answerLinkClause: (linkId: string, body: LinkAnswerBody) =>
+    request<LinkAnswerResult>(`/project-links/${encodeURIComponent(linkId)}/negotiation/answer`, {
+      method: "POST", body: JSON.stringify(body) }),
+  putLinkActions: (linkId: string, direction: "forward" | "back", actions: string[]) =>
+    request<{ actions: LinkActionState }>(`/project-links/${encodeURIComponent(linkId)}/actions`, {
+      method: "PUT", body: JSON.stringify({ direction, actions }) }),
+  projectLinkPage: (linkId: string) =>
+    request<LinkPage>(`/project-links/${encodeURIComponent(linkId)}`),
   /** Either end may remove. Items already filed in the target stay. */
   removeProjectLink: (id: string, linkId: string) =>
     request<ProjectLink>(
@@ -3186,4 +3284,54 @@ export type SpecSecurityReview =
       decisions: string[];
       changed_sections: string[];
       findings: SpecSecurityFinding[];
+      final_check: SpecFinalCheck | null;
     };
+
+export interface SpecFinalCheck {
+  id: string;
+  prd_id: string;
+  slug: string;
+  spec_version: string;
+  commit: string;
+  counts: { matches: number; matches_by_reading: number; differs: number; not_verified: number };
+  named: { matches: string[]; differs: string[]; not_verified: string[] };
+  verdicts: { rule: string; verdict: string; label?: string }[];
+  /** `user:<id>` or `agent:<name>`: who recorded this check. */
+  recorded_by?: string;
+}
+
+/** A reviewed spec whose only final check read another version than the PRD approved. */
+export interface StaleFinalCheck {
+  slug: string;
+  version: string;
+  checked_version: string;
+}
+
+export interface PrdFinalCheck {
+  checks: SpecFinalCheck[];
+  missing?: string[];
+  stale?: StaleFinalCheck[];
+}
+
+/** GET /prds/{id}/close-readiness. `unresolved_rules` are the rules the person closing decides. */
+export interface CloseReadiness {
+  can_close: boolean;
+  mode: string | null;
+  blocked_on: string | null;
+  disclosure?: string | null;
+  undispositioned: string[];
+  final_check: SpecFinalCheck[];
+  final_check_missing: string[];
+  final_check_stale: StaleFinalCheck[];
+  unresolved_rules: { rule: string; verdict: string; slug: string }[];
+}
+
+export interface ClosePrdBody {
+  dispositions: {
+    section: string;
+    disposition: "promoted" | "deferred";
+    promote_to?: "item" | "prd";
+    reason?: string;
+  }[];
+  rule_decisions: { rule: string; decision: string }[];
+}

@@ -2,16 +2,16 @@
 
 Adds `spec_cause_decisions`. Reversible.
 
-Revision ID: 0394
-Revises: 0393
+Revision ID: 0396
+Revises: 0395
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0394"
-down_revision: Union[str, None] = "0393"
+revision: str = "0396"
+down_revision: Union[str, None] = "0395"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

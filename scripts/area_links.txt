@@ -13,6 +13,7 @@ spam | existing
 agent_chat -> items | existing
 agent_instructions -> playbooks | skill versions come from the playbook pack, read-only (GRPH-3731)
 spec_causes -> upstream | a confirmed prompt issue is reported to Graphban only as the person read it (GRPH-3736)
+release_story_draft -> fleet | acceptance clauses are read with the one parser (GRPH-3755)
 agent_chat -> memory | existing
 agent_chat -> platform | existing
 alerts -> delegation | existing
@@ -87,6 +88,8 @@ collision -> fleet | existing
 collision -> keys | existing
 collision -> rule_toggles | existing
 collision -> rules | existing
+contributions -> audit_export | ready work needs whether a done ticket merged here (GRPH-3565)
+contributions -> fleet | ready work needs whether a done ticket merged here (GRPH-3565)
 custom_rules -> project_links | existing
 custom_rules -> projects | existing
 custom_rules -> quotas | existing

@@ -27,7 +27,7 @@ import { ApprovalEval } from "./ApprovalEval";
 import { ApprovedIsEarned, GrillProgress } from "./GrillProgress";
 import { useScrollTogether, useScrollTogetherSetting } from "./useScrollTogether";
 import { PrdRequestsPanel } from "./PrdRequests";
-import { RebaselineRequest, VersionHistory, SpecLivePanel } from "./PrdFacts";
+import { PrdFinalCheckPanel, RebaselineRequest, VersionHistory, SpecLivePanel } from "./PrdFacts";
 import { AcceptancePanel } from "./AcceptancePanel";
 import { IntentDiff } from "./IntentDiff";
 import { WatcherOptInBand } from "./WatcherOptInBand";
@@ -328,6 +328,7 @@ export function PrdFacts({ prd }: { prd: import("@/lib/types").Prd }) {
     <>
       <SpecFactsBand status={prd.status} facts={facts} closed={prd.status === "closed"} />
       <PrdSpecsPanel projectId={prd.project_id} facts={facts} body={prd.body} />
+      <PrdFinalCheckPanel prdId={prd.id} />
     </>
   );
 }

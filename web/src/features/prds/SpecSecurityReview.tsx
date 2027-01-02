@@ -42,6 +42,24 @@ export function SpecSecurityReviewView({ review }: { review: ReturnType<typeof u
       <List title="Decisions for the owner" testId="security-decisions" rows={review.decisions} />
       <List title="Checked and found sound" testId="security-sound" rows={review.sound} />
       <List title="Not checked" testId="security-not-checked" rows={review.not_checked} />
+      {review.final_check && (
+        <div data-testid="security-final-check" className="text-small">
+          <h3 className="text-[12px] font-medium">Final check</h3>
+          <p>
+            {review.final_check.counts.matches} match, {review.final_check.counts.differs} differ,{" "}
+            {review.final_check.counts.not_verified} not verified
+          </p>
+          {review.final_check.named.matches.length > 0 && (
+            <p>Match: {review.final_check.named.matches.join("; ")}</p>
+          )}
+          {review.final_check.named.differs.length > 0 && (
+            <p>Differ: {review.final_check.named.differs.join("; ")}</p>
+          )}
+          {review.final_check.named.not_verified.length > 0 && (
+            <p>Not verified: {review.final_check.named.not_verified.join("; ")}</p>
+          )}
+        </div>
+      )}
     </section>
   );
 }

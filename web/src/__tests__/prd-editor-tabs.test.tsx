@@ -59,6 +59,7 @@ vi.mock("@/lib/api", () => ({
     auditCoverage: mocks.auditCoverage,
     items: mocks.items,
     prdAi: mocks.prdAi,
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
   },
 }));
 
