@@ -235,16 +235,65 @@ def find_question(db: Session, neg: ContractNegotiation, clause_id: int) -> Item
     return item
 
 
-def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None = None,
-           text: str | None = None, accept_ruling: int | None = None,
-           turn_on: dict | None = None, defer=None) -> dict:
-    """A person answers the question on a clause. One transaction; a refusal stores nothing.
+def _open_agent_failed(db: Session, neg: ContractNegotiation) -> Item | None:
+    """The open failed-turn question for the negotiation, or None."""
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None:
+        return None
+    for it in _clause_questions(db, [link.from_project_id]):
+        info = (it.decision or {}).get("negotiation")
+        if isinstance(info, dict) and info.get("id") == neg.id \
+                and info.get("cause") == "agent_failed" \
+                and info.get("clause_id") is None:
+            return it
+    return None
+
+
+def close_agent_failed(db: Session, neg_id: str, *, reason: str,
+                       side: str | None = None, round: int | None = None) -> int:
+    """Close open failed-turn questions for a negotiation without storing an answer: the
+    negotiation stopped or a turn was stored. No commit; the caller's transaction carries it."""
+    from app.services import negotiations as ng
+
+    neg = db.get(ContractNegotiation, neg_id)
+    if neg is None:
+        return 0
+    link = db.get(ProjectLink, neg.link_id)
+    if link is None:
+        return 0
+    now = ng._now()
+    closed = 0
+    for it in _clause_questions(db, [link.from_project_id]):
+        info = (it.decision or {}).get("negotiation")
+        if not isinstance(info, dict) or info.get("id") != neg.id \
+                or info.get("cause") != "agent_failed" or info.get("clause_id") is not None:
+            continue
+        if side is not None and info.get("side") != side:
+            continue
+        if round is not None and info.get("round") != round:
+            continue
+        new_info = {**info, "closed": {"reason": reason, "at": int(now.timestamp())}}
+        it.decision = {**(it.decision or {}), "negotiation": new_info}
+        it.status = "done"
+        it.blocker = ""
+        db.flush()
+        closed += 1
+    return closed
+
+
+def answer(db: Session, *, user, neg_id: str, clause_id: int | None = None,
+           option: str | None = None, text: str | None = None,
+           accept_ruling: int | None = None, turn_on: dict | None = None,
+           defer=None) -> dict:
+    """A person answers the question on a clause, or the failed-turn question with no clause.
+    One transaction; a refusal stores nothing.
 
     `option` is one of the question's options (or `from` / `to`), `text` is their own words;
     `accept_ruling` is the arbiter's recommendation, taken as its option or text.
     `turn_on` is `{direction, action}`: the clause's action, turned on as `PUT .../actions`
-    does it. Raises NotOwner (403) when the caller cannot answer, PermissionError (403)
-    when they cannot turn that action on, Validation (422) or NotFound.
+    does it. With no `clause_id`, `option` is `Try again` on the failed-turn question.
+    Raises NotOwner (403) when the caller cannot answer, PermissionError (403) when they
+    cannot turn that action on, Validation (422) or NotFound.
     """
     from app.errors import NotFound
     from app.services import contract_signing, events as events_svc
@@ -260,6 +309,33 @@ def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None
         owned = contract_signing._owned(db, user_id, link)
         if not owned:
             raise NotOwner("only a signed-in owner of a linked project can answer a clause")
+        if clause_id is None:
+            item = _open_agent_failed(db, neg)
+            if item is None:
+                raise Validation("this negotiation has no open failed-turn question")
+            if accept_ruling is not None or turn_on:
+                raise Validation("Try again takes no recommendation or link action")
+            option, text = (option or "").strip(), (text or "").strip()
+            if text or not option:
+                raise Validation("answer the failed-turn question with option 'Try again'")
+            options = list((item.decision or {}).get("options") or [])
+            if options and option not in options:
+                raise Validation(f"{option!r} is not one of the options")
+            now = ng._now()
+            name = getattr(user, "name", "") or ""
+            key = item.key
+            answer_doc = {"choice": option, "text": "", "by": {"user": name or user_id},
+                          "at": int(now.timestamp()), "at_iso": now.isoformat()}
+            item.decision = {**(item.decision or {}), "answer": answer_doc}
+            rulings_svc.settle(db, item, answer_doc, accepted=None, agent=None,
+                               says_same=None)
+            db.flush()
+            items_svc.update_item(db, item.id, defer=defer, status="done", blocker="")
+            db.flush()
+            db.commit()
+            return {"negotiation_id": neg.id, "clause_id": None, "settled": False,
+                    "clause_state": None, "state": neg.state, "turn_side": neg.turn_side,
+                    "question": key, "answered_by": user_id, "picks": []}
         clause = db.get(ContractClause, clause_id)
         if clause is None or clause.negotiation_id != neg.id:
             raise NotFound(f"clause {clause_id} is not in this negotiation")

@@ -340,6 +340,9 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         from app.services import contract_signing
 
         contract_signing.clear(db, neg, "a clause changed")
+        # A turn stored by a still-running agent settles the failed-turn question it left open.
+        nq.close_agent_failed(db, neg.id, reason="the turn was taken", side=side,
+                              round=neg.rounds - 1)
         db.commit()
         return neg
     except Exception:
@@ -355,6 +358,9 @@ def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed") ->
     neg.state, neg.turn_side = "stopped", None
     neg.stopped_at = neg.updated_at = _now()
     neg.stop_reason = reason
+    from app.services import negotiation_questions as nq
+
+    nq.close_agent_failed(db, neg.id, reason="the negotiation stopped")
     return True
 
 

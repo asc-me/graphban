@@ -92,13 +92,31 @@ def _answered(it: Item) -> bool:
     return it.status == "done" or bool((it.decision or {}).get("answer"))
 
 
+def _answered_at(it: Item) -> datetime | None:
+    """When the person answered this question, from the stored answer, never `updated_at`
+    (a later edit to the answered ticket must not move the clock)."""
+    answer = (it.decision or {}).get("answer")
+    if not isinstance(answer, dict):
+        return None
+    iso = answer.get("at_iso")
+    if isinstance(iso, str) and iso:
+        try:
+            return _aware(datetime.fromisoformat(iso))
+        except ValueError:
+            pass
+    at = answer.get("at")
+    if isinstance(at, (int, float)):
+        return datetime.fromtimestamp(at, tz=timezone.utc)
+    return None
+
+
 def failures_on_turn(db: Session, neg_id: str, rnd: int) -> int:
     """Failed starts on the turn that a person has not yet cleared with `Try again`."""
     since = None
     for it in _questions(db, neg_id, rnd):
-        if _answered(it) and it.updated_at is not None:
-            at = _aware(it.updated_at)
-            since = at if since is None or at > since else since
+        at = _answered_at(it)
+        if at is not None and (since is None or at > since):
+            since = at
     rows = db.scalars(select(NegotiationStart).where(
         NegotiationStart.negotiation_id == neg_id, NegotiationStart.round == rnd,
         NegotiationStart.ending.in_(FAILURES)))
@@ -148,7 +166,10 @@ def settle(db: Session, now: datetime | None = None) -> int:
         row.ending, row.ended_at, row.open_slot = ending, now, None
         db.flush()
         n += 1
-        if ending == GAVE_UP and failures_on_turn(db, neg.id, row.round) >= MAX_FAILURES:
+        if ending == TAKEN and neg is not None:
+            nq.close_agent_failed(db, neg.id, reason="the turn was taken",
+                                  side=row.side, round=row.round)
+        elif ending == GAVE_UP and failures_on_turn(db, neg.id, row.round) >= MAX_FAILURES:
             _tell_person(db, neg, row)
     return n
 
@@ -365,6 +386,9 @@ def record_end(db: Session, *, start_id: str, ended: str, detail: str = "",
         row.detail = (detail or "")[:2000]
     row.ended_at, row.open_slot = now, None
     db.flush()
+    if row.ending == TAKEN:
+        nq.close_agent_failed(db, neg.id, reason="the turn was taken",
+                              side=row.side, round=row.round)
     if counted and failures_on_turn(db, neg.id, row.round) >= MAX_FAILURES:
         told = _tell_person(db, neg, row)
     db.commit()
