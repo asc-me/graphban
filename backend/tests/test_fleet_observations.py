@@ -1437,3 +1437,31 @@ def test_a_cut_from_with_commits_beyond_the_base_names_them():
     plain = fleet_svc._observation_receipt(
         "cut_from", branch="gb/obs", base=BASE, url=None, commit=None, reason=None)
     assert plain["detail"].endswith("the base, which carries none of this item's work")
+
+
+def test_a_drain_on_a_later_wave_records_for_an_item_an_earlier_wave_cut(client, auth, db):
+    """GRPH-3741. The drain restarted on wave-2's key; wave-1 built the ticket. Its PR link
+    lands. A hand-labelled wave and another project's key are still refused.
+
+    Sabotage: make `_earlier_wave_of_this_drain` return False and the first post is 404.
+    """
+    proj, hand, _planner1 = _project(client, auth)
+    _worker, item = _item(client, hand, title="earlier-wave")
+    first = client.post("/api/fleet/keys",
+                        json={"project_id": proj, "role": "planner", "wave": "wave-1"},
+                        headers=auth).json()["plaintext"]
+    second = client.post("/api/fleet/keys",
+                         json={"project_id": proj, "role": "planner", "wave": "wave-2"},
+                         headers=auth).json()["plaintext"]
+    minter = _ok(client, first, "register_agent", {"label": "drain-1", "branch": "gb/obs"})
+    _bind(db, proj, item, wave="wave-1", minted_by=minter["agent_id"])
+    got = _post(client, second, item_id=item, kind="pr_opened", branch="gb/obs",
+                url="https://github.com/o/r/pull/5")
+    assert got.status_code == 200, got.text
+    other = client.post("/api/projects", json={"name": "Elsewhere"}, headers=auth).json()["id"]
+    foreign = client.post("/api/fleet/keys",
+                          json={"project_id": other, "role": "planner", "wave": "wave-2"},
+                          headers=auth).json()["plaintext"]
+    refused = _post(client, foreign, item_id=item, kind="pr_opened", branch="gb/obs",
+                    url="https://github.com/o/r/pull/5")
+    assert refused.status_code == 404, refused.text

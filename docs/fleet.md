@@ -964,3 +964,12 @@ A drain also mints a build-only key per builder (`POST /api/fleet/keys` with `bu
 A drain says it can mint those keys with a `review_keys` capability on its registration, next to the version it already reports. The server decides from that capability and never from the version number. The Fleet page names each live drain that did not declare it, with the version it reported, or `unknown` when it reported none. `GET /api/fleet` carries that list as `stale_review_key_drains`; `[]` means it looked and found none.
 
 The key that counts is the one the agent registered on. The item keeps each author's key (`items.author_keys`), so the check still works after that key is renewed or revoked. A renewed key counts as the key it replaced. Every author counts: the builder, and anyone else who asked for the review. Today's other rules stay: an agent cannot review its own work, its parent's or its child's, or work it handed out. The same rule applies when a review is claimed, at sign-off, and when recording that an item's checks passed. An author with no recorded key is shown as "author's key not recorded" and is never reported as a different key.
+
+## A pull request link that could not be recorded (GRPH-3741)
+
+When the server refuses the `pr_opened` post, the drain logs `pr_link_refused` with the
+ticket, the pull request and the server's own reason, and the `review_waits_on_pr` line
+carries the same reason. A ticket that stays in this wait for more than three cycles raises
+one `drain_notice` event naming what is missing. A drain restarted on a later numbered wave
+key (same user, same project) may record links for tickets an earlier wave built; a key of
+another project or a hand-labelled wave is still refused.

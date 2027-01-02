@@ -9591,7 +9591,32 @@ def _key_supervises_seat(api_key, seat, minters: dict) -> bool:
         return True
     key_id = getattr(api_key, "id", None)
     minter_key = minters.get(seat.minted_by) if seat.minted_by else None
-    return bool(key_id and minter_key is not None and minter_key.id == key_id)
+    if key_id and minter_key is not None and minter_key.id == key_id:
+        return True
+    return _earlier_wave_of_this_drain(api_key, seat, minter_key)
+
+
+def _is_wave_label(label: str | None) -> bool:
+    label = (label or "").strip()
+    return label.startswith("wave-") and label[5:].isdigit()
+
+
+def _earlier_wave_of_this_drain(api_key, seat, minter_key) -> bool:
+    """A drain restarted on a new wave key still supervises what its earlier wave built (GRPH-3741).
+
+    Both keys are numbered wave keys of one project and one user, and the seat's wave is
+    numbered too. A key of another project or user, or a hand-labelled wave, still does
+    not match.
+    """
+    key_project = getattr(api_key, "project_id", None)
+    user = getattr(api_key, "user_id", None)
+    if not (key_project and user and minter_key is not None):
+        return False
+    return (_is_wave_label(getattr(api_key, "fleet_wave", None))
+            and _is_wave_label(seat.wave)
+            and _is_wave_label(getattr(minter_key, "fleet_wave", None))
+            and minter_key.user_id == user
+            and minter_key.project_id == key_project)
 
 
 def _wave_cut_item(db: Session, api_key, item: Item) -> bool:
