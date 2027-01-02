@@ -715,14 +715,29 @@ def _stamp_link(row: dict, branch: str, url: str) -> None:
     row["evidence"] = evidence
 
 
+#: GRPH-3741. Why the last `pr_opened` post for an item was refused, and how many cycles
+#: the item has waited on it. Process-local: a restart starts the count again.
+_LINK_REFUSED: dict[str, str] = {}
+_LINK_WAIT_CYCLES: dict[str, int] = {}
+
+#: Cycles in this wait before the drain says so once.
+LINK_WAIT_NOTICE_AFTER = 3
+_LINK_NOTICED: set[str] = set()
+
+
 def _record_pr(planner, item: str, branch: str, url: str) -> bool:
     """Link `url` on the item. False when it did not land — `sign_off` would still refuse."""
     if planner is None or not item or not url:
         return False
     try:
         planner.post_observation(item_id=item, kind="pr_opened", branch=branch, url=url)
-    except Exception:  # noqa: BLE001 — a lost link is a wait, not a spawn
+    except Exception as exc:  # noqa: BLE001 — a lost link is a wait, not a spawn
+        why = str(exc).strip() or type(exc).__name__
+        _LINK_REFUSED[item] = f"PR {url} opened but its link was not recorded: {why}"
+        observe.emit("pr_link_refused", item=item, url=url, detail=f"{item}: {_LINK_REFUSED[item]}")
         return False
+    _LINK_REFUSED.pop(item, None)
+    _LINK_WAIT_CYCLES.pop(item, None)
     return True
 
 
@@ -1346,7 +1361,9 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
                         pass
                 ready.append(row)
                 continue
-            _note_pr_wait(logged, item, got.reason or "PR opened but not recorded on the item")
+            _note_pr_wait(logged, item, _LINK_REFUSED.get(item)
+                          or got.reason or "PR opened but not recorded on the item")
+            _count_link_wait(item, got.url)
             waiting.append(row)
             continue
         if got.skipped:
@@ -4886,3 +4903,18 @@ def trial_cycle_async(planner, repo, *args, **kwargs) -> None:
 from .until_notices import Report
 from .until_review import _hand_exited_to_review, _release_empty_review, review_held
 from .until_review import ledger_ci, head_seen_by_ci
+
+
+def _count_link_wait(item: str, url: str) -> None:
+    """A ticket waiting on an unrecorded PR link for more than three cycles is said once (GRPH-3741)."""
+    if not item:
+        return
+    n = _LINK_WAIT_CYCLES.get(item, 0) + 1
+    _LINK_WAIT_CYCLES[item] = n
+    if n > LINK_WAIT_NOTICE_AFTER and item not in _LINK_NOTICED:
+        _LINK_NOTICED.add(item)
+        observe.emit(
+            "drain_notice", item=item, url=url,
+            detail=(f"{item}: waiting {n} cycles for a reviewer; {url} is open but its link "
+                    f"is not on the item — "
+                    f"{_LINK_REFUSED.get(item) or 'the server did not record it'}"))
