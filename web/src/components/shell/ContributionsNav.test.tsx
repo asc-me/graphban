@@ -159,6 +159,8 @@ describe("Contributions menu entry", () => {
 describe("Contributions command palette entry", () => {
   it("is shown for fork", () => {
     contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    // The positive case preloads the project and contributions caches, so it does not
+    // depend on how fast two async queries settle on a loaded runner.
     renderPalette({ contributions: [setting("fork")] });
     expect(screen.getByRole("option", { name: /Contributions/ })).toBeInTheDocument();
   });
