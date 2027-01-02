@@ -1,3 +1,3 @@
 # Refresh with the version bump whenever the template content changes.
-version = "2.5.0"
-content_hash = "62bff80cc30586ebd13d6db7aa52f2f9aa99c19236938a9eb9800673988bc4c1"
+version = "2.5.1"
+content_hash = "04d7f3492fd4f6c8146a404bffba16bd43da381dd8089cf14e743d05a19a4792"

@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.5.0"
+version = "2.5.1"
 
 [[task]]
 id = "review-take_last-defect"
