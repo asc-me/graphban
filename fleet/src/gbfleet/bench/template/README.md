@@ -1,6 +1,6 @@
 # gbfleet template suite
 
-Version 2.6.0 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
+Version 2.6.1 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
 then refresh `hash.toml`). The tasks run against a small fixture repo that `fixture.py` builds
 deterministically at run time, so a bench run never needs your code.
 

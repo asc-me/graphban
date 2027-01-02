@@ -76,6 +76,32 @@ def test_removing_an_order_link_lowers_only_the_order_number(prd):
     assert lowered, "no link in the reference plan is needed for the order number"
 
 
+def _known_only(plan, ref, rename=False):
+    out = []
+    for t in plan:
+        files = tuple((f if f in ref.graph else "new/" + f.replace("/", "_") + t.id)
+                      if rename else f for f in t.files if rename or f in ref.graph)
+        out.append(dataclasses.replace(t, files=files))
+    return out
+
+
+@pytest.mark.parametrize("rename", [False, True])
+@pytest.mark.parametrize("prd", PRDS)
+def test_files_missing_from_the_graph_do_not_cost_order(prd, rename):
+    ref = ref_of(prd)
+    assert ref.graph
+    plan = _known_only(planner.reference_plan(ref), ref, rename)
+    assert planner.score_plan(plan, ref)["order"] == 1.0
+
+
+@pytest.mark.parametrize("prd", PRDS)
+def test_without_graph_files_removing_all_links_still_lowers_order(prd):
+    ref = ref_of(prd)
+    plan = _known_only(planner.reference_plan(ref), ref)
+    bare = [dataclasses.replace(t, depends_on=()) for t in plan]
+    assert planner.score_plan(bare, ref)["order"] < 1.0
+
+
 @pytest.mark.parametrize("prd", PRDS)
 def test_removing_the_only_ticket_for_a_section_lowers_coverage(prd):
     ref = ref_of(prd)

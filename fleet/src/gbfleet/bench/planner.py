@@ -66,6 +66,12 @@ class Reference:
     sections: tuple[str, ...]
     #: In merge order, earliest first.
     pieces: tuple[Piece, ...]
+    #: Paths that existed when the PRD was written (`graph.txt`); None means every path did.
+    graph: frozenset[str] | None = None
+
+    def existing(self, files) -> set[str]:
+        """The files among `files` a planner could have known the name of."""
+        return set(files) if self.graph is None else {f for f in files if f in self.graph}
 
     @property
     def changed(self) -> frozenset[str]:
@@ -85,10 +91,13 @@ def reference(prd: str, directory: Path | None = None) -> Reference:
     path = (directory or planner_dir()) / prd / "reference.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
+        graph_path = path.with_name("graph.txt")
+        graph = (frozenset(_path(ln) for ln in graph_path.read_text(encoding="utf-8").splitlines()
+                           if ln.strip()) if graph_path.is_file() else None)
         return Reference(
             prd=str(data["prd"]), sections=tuple(data["sections"]),
             pieces=tuple(Piece(p["id"], p["section"], tuple(p["files"]), tuple(p["functions"]))
-                         for p in data["pieces"]))
+                         for p in data["pieces"]), graph=graph)
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise PlanError(f"no planner reference for {prd!r}: {exc}") from exc
 
@@ -193,17 +202,22 @@ def _ancestors(tickets) -> dict[str, set[str]]:
 
 
 def _tickets_of(piece: Piece, tickets, ref: Reference) -> set[str]:
-    """The tickets that do some of a piece of work: the ones naming a file only that piece
-    changed. Going by files that belong to one piece means a ticket split in two is still found,
-    and a wide ticket is not taken for every piece that shares one of its files. A piece with no
-    such file of its own is found by the tickets naming the most of its files."""
-    others = {f for p in ref.pieces if p.id != piece.id for f in p.files}
-    own = set(piece.files) - others
+    """The tickets that do some of a piece of work. Only files that existed when the PRD was
+    written count, since a planner cannot know the names of new ones. First the tickets naming a
+    file only that piece changed (so a split ticket is still found and a wide ticket is not taken
+    for every piece sharing one of its files). With no such file, the tickets for the piece's
+    section naming the most of its existing files; if none name any, the tickets for its section."""
+    mine = ref.existing(piece.files)
+    others = ref.existing(f for p in ref.pieces if p.id != piece.id for f in p.files)
+    own = mine - others
     if own:
         return {t.id for t in tickets if own & set(t.files)}
-    counts = {t.id: len(set(t.files) & set(piece.files)) for t in tickets}
+    in_section = [t for t in tickets if _same_section(t.section, piece.section)]
+    counts = {t.id: len(set(t.files) & mine) for t in in_section}
     best = max(counts.values(), default=0)
-    return {tid for tid, n in counts.items() if n and n == best}
+    if best:
+        return {tid for tid, n in counts.items() if n == best}
+    return {t.id for t in in_section}
 
 
 def _order(tickets, ref: Reference) -> float:
