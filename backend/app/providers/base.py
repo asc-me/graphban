@@ -12,12 +12,14 @@ from __future__ import annotations
 
 import math
 import re
+import time
 from contextlib import contextmanager
-from typing import Protocol, runtime_checkable
+from typing import Callable, Protocol, runtime_checkable
 
 import httpx
 
 from app import errors
+from app.config import settings
 
 #: Key-shaped secrets a provider may echo in an error body. Anchored on known prefixes
 #: rather than entropy, so a model name or a status phrase is left intact (GRPH-3749).
@@ -57,6 +59,153 @@ def _tagged(exc, *, status: int | None, retryable: bool | None = None):
     exc.status = status
     exc.retryable = (status in RETRYABLE_STATUSES) if retryable is None else retryable
     return exc
+
+
+#: The shortest wait a read is ever given. A socket timeout of 0 means "do not block", which
+#: is a different thing from "time is up", so what is left never reaches it. Also the slack
+#: inside which a read timeout counts as the deadline itself.
+_SHORTEST_READ = 0.05
+
+#: The most one socket write is handed. httpcore loops over a buffer with the timeout it was
+#: given once, so a large request body is written in pieces and the clock is read between them.
+_WRITE_PIECE = 16 * 1024
+
+
+class StreamDeadline(httpx.Timeout):
+    """`llm_timeout_seconds` as ONE wall-clock limit on a model call (GRPH-3791).
+
+    httpx gives its timeouts to every socket operation separately. A stream that sent a token
+    just before the limit and then went quiet was given a whole new limit for the next read,
+    and a response whose headers arrived a byte at a time was given one per byte. One call ran
+    to many times `LLM_TIMEOUT_SECONDS`, and the proxy in front answered 504 first.
+
+    Pass this as `timeout=` AND pass `auth=deadline.on_connection()`:
+
+    - as the timeout, it still bounds the connect, and its `read` is what is LEFT of the limit
+      at the moment it is asked, which is what a test double of a stalled read waits for;
+    - on the connection, every read and write of the socket waits only for what is left, from
+      the request's first byte to the body's last, and fails as a timeout once nothing is.
+    """
+
+    def __init__(self, limit: float | None = None, *,
+                 clock: Callable[[], float] = time.monotonic, connect: float = 5.0) -> None:
+        self.limit = float(settings.llm_timeout_seconds if limit is None else limit)
+        self._clock = clock
+        #: When the call must have ended, on `clock`.
+        self.at = clock() + self.limit
+        super().__init__(self.limit, connect=connect)
+
+    def left(self) -> float:
+        """Seconds until the deadline; negative once it has passed."""
+        return self.at - self._clock()
+
+    @property
+    def read(self) -> float:
+        return min(self.limit, max(self.left(), _SHORTEST_READ))
+
+    @read.setter
+    def read(self, _value) -> None:
+        """httpx assigns `read` in its constructor. Here it is derived, so that is dropped."""
+
+    def on_connection(self) -> httpx.Auth:
+        """What carries this deadline to the socket. Pass it as `auth=`.
+
+        `httpx.stream` and `httpx.post` copy the timeout into plain numbers and offer no way
+        to reach the connection. They do run an auth flow over the request, and httpcore
+        reports every connection it opens to the request's `trace` extension (both are
+        documented API). So the auth flow adds the trace, and the trace binds the socket.
+        """
+        return _OnConnection(self)
+
+    def _trace(self, name: str, info: dict) -> None:
+        # `connect_tcp`, `connect_unix_socket` and `start_tls` each complete with the network
+        # stream the connection will use. TLS replaces the stream, so each one is bound.
+        stream = info.get("return_value") if name.endswith(".complete") else None
+        if callable(getattr(stream, "read", None)) and callable(getattr(stream, "write", None)):
+            self._bind(stream)
+
+    def _wait(self, timeout: float | None, expired: type[Exception]) -> float:
+        """How long the next socket operation may take, or `expired` when nothing is left."""
+        left = self.left()
+        if left <= 0:
+            raise expired(f"the {self.limit}s limit for one model call was reached")
+        left = max(left, _SHORTEST_READ)
+        return left if timeout is None else min(timeout, left)
+
+    def _bind(self, stream) -> None:
+        """Make every read and write of this network stream answer to the deadline.
+
+        httpcore takes a timeout once per phase (request, response headers, body) and hands
+        the same number to each socket operation in it. Wrapping the stream is what makes the
+        number fresh for each one. The errors raised are httpx's own timeouts, so a caller
+        sees what it would have seen from a provider that sent nothing at all.
+        """
+        inner_read, inner_write = stream.read, stream.write
+
+        def read(max_bytes, timeout=None):
+            return inner_read(max_bytes, self._wait(timeout, httpx.ReadTimeout))
+
+        def write(buffer, timeout=None):
+            for start in range(0, len(buffer), _WRITE_PIECE):
+                inner_write(buffer[start:start + _WRITE_PIECE],
+                            self._wait(timeout, httpx.WriteTimeout))
+
+        try:
+            stream.read, stream.write = read, write
+        except AttributeError:  # a stream that takes no attributes keeps httpx's timeouts
+            pass
+
+
+class _OnConnection(httpx.Auth):
+    """Adds a deadline's trace to the request. Not authentication: see `on_connection`."""
+
+    def __init__(self, deadline: StreamDeadline) -> None:
+        self._deadline = deadline
+
+    def auth_flow(self, request):
+        request.extensions["trace"] = self._deadline._trace
+        # Passing any `auth` turns off what httpx does with none: basic auth from a
+        # `user:password@` in the URL. Keep it, for an endpoint behind a reverse proxy.
+        user, password = request.url.username, request.url.password
+        if user or password:
+            yield from httpx.BasicAuth(user, password).auth_flow(request)
+        else:
+            yield request
+
+
+def deadline_exceeded(where: str, model: str) -> Exception:
+    """The error a streamed call ends with at its deadline. A partial answer is never ok."""
+    return _tagged(errors.Unavailable(
+        f"{where} exceeded the {settings.llm_timeout_seconds}s total "
+        f"deadline for model {model!r}",
+        hint="the model is generating too slowly (reasoning on?); this one IS worth "
+             "retrying, or raise LLM_TIMEOUT_SECONDS",
+    ), status=None, retryable=True)
+
+
+def deadline_lines(r, deadline: StreamDeadline, *, where: str, model: str):
+    """The response's lines, ending at the deadline whatever the stream does (GRPH-3791).
+
+    Two ways a stream that has started outlives its limit, and both end in
+    `deadline_exceeded`, because an answer cut off part-way is not a timeout to retry blind:
+
+    - it keeps sending. Each line is checked against the clock as it arrives.
+    - it goes quiet. The socket's reads wait only for what is left (`StreamDeadline._bind`),
+      so the stalled one times out AT the deadline, and that timeout is reported as it.
+
+    A test double has no socket. One that models a stalled read asks `deadline.read`.
+    """
+    try:
+        for line in r.iter_lines():
+            if deadline.left() < 0:
+                raise deadline_exceeded(where, model)
+            yield line
+    except httpx.ReadTimeout as e:
+        # Reads are given what is left, so a read that timed out with nothing left IS the
+        # deadline. One that timed out earlier is the provider's silence and stays itself.
+        if deadline.left() <= _SHORTEST_READ:
+            raise deadline_exceeded(where, model) from e
+        raise
 
 
 @contextmanager
