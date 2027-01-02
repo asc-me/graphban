@@ -6,6 +6,7 @@ import { boxIds } from "@/lib/diagram-edit";
 import { useSpecCauseActions, type useSpecCauses, useSpecDesignEvidence, type useSpecDesignSummary, useSpecReview, useSpecStackIds } from "@/lib/queries";
 import { type CauseActions, SpecCauseTags } from "./SpecCause";
 import { api } from "@/lib/api";
+import { ReviewLevelControls } from "./SpecSecurityReview";
 import { useQueryClient } from "@tanstack/react-query";
 
 /** GRPH-3464 (GRPH-P160 S7): the Evidence tab of a live spec. Reports only (D2): nothing here
@@ -215,10 +216,10 @@ type Pending = { text: string; lines: string[]; box?: string }[];
 
 /** The whole tab. `onSave` saves the edited diagram text as a correction; `onReview` records
  *  "still correct" for a commit. Both are absent for a member who cannot edit. */
-export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "", causeActions }: {
+export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview, reviewing, defaultCommit = "", reviewControls, causeActions }: {
   ev: SpecDesignEvidence; canEdit: boolean; stackIds?: { id: string; label: string }[];
   onSave?: (lines: Pending) => Promise<string | void>; onReview?: (commit: string) => Promise<void>;
-  reviewing?: boolean; defaultCommit?: string; causeActions?: CauseActions;
+  reviewing?: boolean; defaultCommit?: string; reviewControls?: React.ReactNode; causeActions?: CauseActions;
 }) {
   const [pending, setPending] = React.useState<Pending>([]);
   const [saved, setSaved] = React.useState("");
@@ -475,6 +476,7 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
             <State tone={sr.tone} say={sr.say} testid="security-review-state" />
             {sr.clears && <Clears text={sr.clears} />}
             {sr.why && <p className="text-small text-muted" data-testid="security-review-why">{sr.why}</p>}
+            {reviewControls}
           </Check>
         );
       })()}
@@ -523,6 +525,7 @@ export function SpecEvidence({ projectId, slug, title, body, specVersion, canWri
   if (!q.data) return <p className="text-muted" data-testid="evidence-loading">Loading the evidence…</p>;
   return (
     <SpecEvidenceView
+      reviewControls={<ReviewLevelControls projectId={projectId} slug={slug} canEdit={canWrite} />}
       ev={q.data} canEdit={canWrite} stackIds={ids.data?.ids ?? []} defaultCommit={q.data.project_head_sha ?? ""}
       reviewing={review.isPending}
       causeActions={{
