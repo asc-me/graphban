@@ -3301,6 +3301,8 @@ export interface SpecEvidenceSecurity {
   status: "needed" | "reviewed" | "turned_off" | "not_required";
   required: boolean;
   needed: boolean;
+  /** Needed although this version has a review: none of its reviews is independent (GRPH-3796). */
+  not_independent?: boolean;
   matched: string[];
   reason: string;
   set_by: string | null;

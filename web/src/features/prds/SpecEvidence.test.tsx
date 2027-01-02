@@ -416,6 +416,20 @@ describe("Evidence tab", () => {
     if (status === "turned_off") expect(screen.getByTestId("security-review-why").textContent).toMatch(/user:owner.*Describes a test page/);
   });
 
+  it("a review that is not independent leaves the review needed and says so", () => {
+    const ev = clear();
+    ev.security_review = { ...ev.security_review!, status: "needed", needed: true, not_independent: true };
+    ev.todo = [{ key: "security_review", action: "Get the security review done", why: "Needed because text: sign-in. The review of this version is not independent, so it does not count: another agent reviews it.", who: "agent", blocking: false }];
+    ev.todo_count = 1;
+    render(<SpecEvidenceView ev={ev} canEdit />);
+    expect(screen.getByTestId("security-review-state").textContent).toMatch(/Needed: the review of this version is not independent/);
+    expect(screen.getByTestId("security-review-state").textContent).not.toMatch(/not done yet/);
+    expect(screen.getByTestId("check-review").textContent).toMatch(/Done when:.*independent reviewer/);
+    const row = screen.getByTestId("todo-row");
+    expect(row.textContent).toMatch(/Get the security review done/);
+    expect(row.textContent).toMatch(/not independent, so it does not count/);
+  });
+
   it("an unreadable match says what clears it", () => {
     const ev = clear(); ev.match = { status: "incomplete", reason: "a line can't be read" };
     render(<SpecEvidenceView ev={ev} canEdit />);
