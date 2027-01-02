@@ -1363,3 +1363,99 @@ def test_the_ready_contributions_route(client, auth, db):
     assert item.key in items
     assert items[item.key]["contribution_state"] == "not_sent"
     assert groups[0]["kind"] == "none"
+
+
+def _ready_fixture(db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(db, "core", REPO, method="fork", target_repo=TARGET)
+
+    def finished(title, evidence=None, **kwargs):
+        item = items_svc.create_item(db, title=title, project_id="core", **kwargs)
+        item.status = "done"
+        item.done_at = utcnow()
+        if evidence is not None:
+            item.evidence = evidence
+        db.commit()
+        return item
+
+    return finished
+
+
+def test_ready_skips_tickets_with_no_work_merged_here(db):
+    finished = _ready_fixture(db)
+    duplicate = finished("Duplicate")
+    duplicate.resolution = {"kind": "duplicate", "of": "x", "reason": "same"}
+    superseded = finished("Superseded")
+    superseded.resolution = {"kind": "superseded", "of": "x", "reason": "re-cut"}
+    moved = finished("Moved")
+    moved.resolution = {"kind": "moved", "reason": "elsewhere"}
+    framing = finished("Framing")
+    framing.resolution = {"kind": "framing", "reason": "section framed"}
+    waiting = finished("Waiting", tags=["wait:decision"])
+    pr_open = finished(
+        "PR open",
+        evidence=[{
+            "kind": "url",
+            "url": "https://github.com/acme/app/pull/101",
+            "detail": "draft PR opened by gbfleet for branch",
+        }],
+    )
+    closed = finished(
+        "PR closed without merging",
+        evidence=[
+            {"kind": "url", "url": "https://github.com/acme/app/pull/102"},
+            {"kind": "note", "url": "https://github.com/acme/app/pull/102",
+             "detail": "forge: pull request #102 closed without merging on GitHub at "
+                       "2026-01-01T00:00:00Z"},
+        ],
+    )
+    db.commit()
+
+    listed = {it["id"] for g in contrib.ready_groups(db, "core") for it in g["items"]}
+    assert not {duplicate.key, superseded.key, moved.key, framing.key, waiting.key,
+                pr_open.key, closed.key} & listed
+
+
+def test_ready_lists_tickets_merged_here_by_receipt_note_or_no_pr(db):
+    finished = _ready_fixture(db)
+    receipt = finished(
+        "Merge receipt",
+        evidence=[{
+            "kind": "url",
+            "url": "https://github.com/acme/app/pull/103",
+            "commit": "abcdef123456",
+            "detail": "merged by gbfleet: squash of #103 landed as abcdef123456",
+        }],
+    )
+    note = finished(
+        "GitHub merged note",
+        evidence=[
+            {"kind": "url", "url": "https://github.com/acme/app/pull/104"},
+            {"kind": "note", "url": "https://github.com/acme/app/pull/104",
+             "detail": "forge: pull request #104 merged on GitHub at 2026-01-01T00:00:00Z"},
+        ],
+    )
+    plain = finished("Done with no PR recorded")
+
+    listed = {it["id"] for g in contrib.ready_groups(db, "core") for it in g["items"]}
+    assert {receipt.key, note.key, plain.key} <= listed
+
+
+def test_ready_groups_prds_in_numeric_order(db):
+    from app.models import Prd
+
+    finished = _ready_fixture(db)
+    for number in (501, 502, 5010):
+        prd = Prd(id=f"prd-{number}", number=number, project_id="core",
+                  title=f"PRD {number}", status="draft", version="v0.1", body="",
+                  linked=[])
+        db.add(prd)
+        db.commit()
+        finished(f"Ticket for {number}", prd_id=prd.id)
+
+    groups = [g for g in contrib.ready_groups(db, "core") if g["kind"] == "prd"]
+    assert [g["id"].rsplit("P", 1)[1] for g in groups] == ["501", "502", "5010"]

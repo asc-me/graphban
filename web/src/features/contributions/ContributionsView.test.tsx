@@ -1,23 +1,45 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen } from "@testing-library/react";
+import { render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import { ContributionsView } from "@/features/contributions/ContributionsView";
 import { ProjectProvider } from "@/features/ProjectContext";
-import type { ContributionReadyGroup } from "@/lib/types";
+import type { ContributionReadyGroup, ContributionSetting } from "@/lib/types";
 
 const ready = vi.fn(async (..._a: unknown[]): Promise<{ groups: ContributionReadyGroup[] }> => ({
   groups: [],
 }));
+const contributions = vi.fn(
+  async (..._a: unknown[]): Promise<{ contributions: ContributionSetting[] }> => ({
+    contributions: [],
+  }),
+);
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
     projects: vi.fn(async () => [{ id: "core", name: "Core", tag: "GRPH" }]),
     contributionReady: (...a: unknown[]) => ready(...a),
+    contributions: (...a: unknown[]) => contributions(...a),
   },
 }));
+
+function setting(method: ContributionSetting["method"]): ContributionSetting {
+  return {
+    repo: "github.com/acme/app",
+    method,
+    target_repo: method === "own" || method === "follow" ? null : "github.com/upstream/project",
+    target_branch: null,
+    auto_merge: false,
+    never_sent_paths: [],
+    target_state: "unknown",
+    target_checked_at: null,
+    target_can_open_pr: null,
+    branches: [],
+    last_look: null,
+  };
+}
 
 function show() {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -42,6 +64,8 @@ const APP = Object.values(
 beforeEach(() => {
   ready.mockReset();
   ready.mockResolvedValue({ groups: [] });
+  contributions.mockReset();
+  contributions.mockResolvedValue({ contributions: [] });
 });
 
 describe("Contributions route", () => {
@@ -100,8 +124,23 @@ describe("ContributionsView", () => {
     expect(ready).toHaveBeenCalledWith("core");
   });
 
-  it("says nothing is ready when the server returns no groups", async () => {
+  it("says nothing is ready when a repository sends work and no groups are ready", async () => {
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
     show();
-    expect(await screen.findByTestId("contributions-empty")).toBeInTheDocument();
+    expect(await screen.findByTestId("contributions-empty")).toHaveTextContent(
+      "Nothing is ready to send.",
+    );
+  });
+
+  it("says no repository sends work when none is fork or shared", async () => {
+    contributions.mockResolvedValue({
+      contributions: [setting("own"), setting("follow")],
+    });
+    show();
+    await waitFor(() =>
+      expect(screen.getByTestId("contributions-empty")).toHaveTextContent(
+        "No repository in this project sends work to another one.",
+      ),
+    );
   });
 });

@@ -1,5 +1,5 @@
 import { useProjectCtx } from "@/features/ProjectContext";
-import { useContributionReady } from "@/lib/queries";
+import { hasSendingRepository, useContributionReady, useContributions } from "@/lib/queries";
 import type { ContributionReadyGroup } from "@/lib/types";
 
 /** What is ready to send to a target: finished tickets still `not_sent`, grouped by PRD or
@@ -20,6 +20,9 @@ function GroupHeading({ group }: { group: ContributionReadyGroup }) {
 export function ContributionsView() {
   const { activeId } = useProjectCtx();
   const { data, isLoading, error } = useContributionReady(activeId);
+  const contributionsQ = useContributions(activeId);
+  const sendsAnywhere = contributionsQ.isSuccess
+    && hasSendingRepository(contributionsQ.data?.contributions);
   const groups = data?.groups ?? [];
   return (
     <div className="p-6 max-w-4xl">
@@ -35,7 +38,9 @@ export function ContributionsView() {
         <p role="alert">Could not load contributions: {(error as Error).message}</p>
       ) : groups.length === 0 ? (
         <p data-testid="contributions-empty" className="text-muted">
-          Nothing is ready to send.
+          {contributionsQ.isSuccess && !sendsAnywhere
+            ? "No repository in this project sends work to another one."
+            : "Nothing is ready to send."}
         </p>
       ) : (
         <div className="space-y-6">

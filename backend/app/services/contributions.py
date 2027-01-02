@@ -201,7 +201,10 @@ def ready_groups(db: Session, project_id: str) -> list[dict]:
     finished disappears.
     """
     from app.models import Line, Prd
+    from app.services import audit_export as audit_svc
+    from app.services import fleet as fleet_svc
     from app.services import items as items_svc
+    from app.services import waits as waits_svc
 
     rows = db.scalars(
         select(Item)
@@ -233,6 +236,12 @@ def ready_groups(db: Session, project_id: str) -> list[dict]:
             continue
         if methods.get(key, DEFAULT_METHOD) not in SENDING_METHODS:
             continue
+        if any(str(tag).lower() in waits_svc.WAIT_TAGS for tag in (item.tags or [])):
+            continue
+        if (item.resolution or {}).get("kind") == "framing":
+            continue
+        if not (fleet_svc.work_on_base(item) or audit_svc.is_merged(item)):
+            continue
         ready.append(item)
         repos[item.id] = key
     if not ready:
@@ -252,6 +261,7 @@ def ready_groups(db: Session, project_id: str) -> list[dict]:
     } if line_ids else {}
 
     groups: dict[tuple[str, str], dict] = {}
+    numbers: dict[tuple[str, str], int] = {}
     for item in ready:
         if item.prd_id:
             prd = prds.get(item.prd_id)
@@ -261,6 +271,7 @@ def ready_groups(db: Session, project_id: str) -> list[dict]:
                 "id": prd.key if prd is not None else item.prd_key,
                 "title": prd.title if prd is not None else "Unknown PRD",
             }
+            numbers[group_key] = prd.number if prd is not None else 0
         elif item.line_id:
             line = lines.get(item.line_id)
             group_key = ("line", item.line_id)
@@ -289,7 +300,9 @@ def ready_groups(db: Session, project_id: str) -> list[dict]:
     def order(entry: tuple[tuple[str, str], dict]):
         key, group = entry
         rank = {"prd": 0, "line": 1, "none": 2}[key[0]]
-        return (rank, group.get("id") or "", group["title"].lower())
+        if key[0] == "prd":
+            return (rank, numbers[key], (group.get("id") or ""), group["title"].lower())
+        return (rank, 0, (group.get("id") or ""), group["title"].lower())
 
     return [group for _, group in sorted(groups.items(), key=order)]
 

@@ -1808,6 +1808,20 @@ export function usePutProjectAreas(projectId: string) {
   });
 }
 
+/** True when any stored repository sends finished work to another repository (GRPH-3565). */
+export function hasSendingRepository(contributions: ContributionSetting[] | undefined): boolean {
+  return (contributions ?? []).some((c) => c.method === "fork" || c.method === "shared");
+}
+
+/** Every stored contribution setting for the project (GRPH-3555, GRPH-3565). */
+export function useContributions(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributions(projectId),
+    queryFn: () => api.contributions(projectId),
+    enabled: !!projectId,
+  });
+}
+
 /** One repository's contribution setting (GRPH-3555, GRPH-3559, P170). A repository with no
  * stored row reads as `own`. */
 export function useContribution(projectId: string, repo: string) {
