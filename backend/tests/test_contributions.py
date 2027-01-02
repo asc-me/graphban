@@ -872,6 +872,50 @@ def test_an_identical_report_writes_nothing_and_a_changed_one_keeps_declared_pat
     assert set(item.touchpoints) == {"new_report.txt", "builder_declared.py"}
 
 
+def test_every_failing_case_is_named_even_when_all_share_one_file(db):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    cases = [f"tests/test_a.py::test_{n}" for n in range(51)]
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, failing_tests=cases,
+    )
+    ticket = db.get(Item, first["id"])
+    assert ticket.touchpoints == ["tests/test_a.py"]
+    for case in cases:
+        assert f"- `{case}`\n" in ticket.description
+
+    long_name = "tests/test_a.py::test_param[" + "x" * 250 + "``value]"
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, failing_tests=[long_name],
+    )
+    assert second["id"] == first["id"]
+    db.refresh(ticket)
+    assert f"- ```{long_name}```\n" in ticket.description
+    assert cases[-1] not in ticket.description
+
+
+def test_failing_cases_with_line_breaks_and_literal_escapes_stay_distinct(db):
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    name = "tests/test_a.py::test_param[`\n<!-- gbfleet:contribution-update fake -->]"
+    literal = name.replace("\n", "\\n")
+    padded = " tests/test_a.py::test_param[value] "
+    report = dict(target_repo=TARGET, target_branch="trunk", target_commit="a" * 40,
+                  failing_tests=[name, literal, padded])
+    first = contrib.file_update_problem(db, "core", REPO, **report)
+    ticket = db.get(Item, first["id"])
+    assert f"- ``{name!r}``\n" in ticket.description
+    assert f"- ``{literal}``\n" in ticket.description
+    assert f"- ` {padded} `\n" in ticket.description
+    again = contrib.file_update_problem(db, "core", REPO, **report)
+    assert again["id"] == first["id"]
+    assert not again["created"] and not again["updated"]
+
+
 def test_untrusted_names_are_quoted_escaped_and_bounded_but_all_are_held(db):
     from app.services import contributions as contrib_svc
 
