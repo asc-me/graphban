@@ -226,6 +226,7 @@ def list_link_targets(
 def remove_project_link(
     project_id: str,
     link_id: str,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -243,7 +244,7 @@ def remove_project_link(
     try:
         link, removed = project_links_svc.remove(
             db, from_project_id=link.from_project_id, to_project_id=link.to_project_id,
-            user_id=user.id,
+            user_id=user.id, defer=background.add_task,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
@@ -259,7 +260,7 @@ def remove_project_link(
         try:
             other, other_removed = project_links_svc.remove(
                 db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
-                user_id=user.id)
+                user_id=user.id, defer=background.add_task)
         except Validation as e:
             raise HTTPException(422, str(e)) from e
         if other_removed:
@@ -1281,7 +1282,7 @@ class TurnOnIn(BaseModel):
 
 class ClauseAnswerIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    clause_id: int
+    clause_id: int | None = None
     option: str | None = None
     text: str | None = None
     accept_ruling: int | None = None
@@ -1379,9 +1380,11 @@ def answer_link_clause(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """A signed-in owner of either project answers the question on a clause the agents stopped
-    on (GRPH-3672): an option, their own words, or the arbiter's recommendation, and
-    optionally the action the clause needs turned on. Keys and agents never reach it."""
+    """A signed-in owner of either project answers the question the agents stopped on: a clause
+    question (GRPH-3672) with `clause_id`, or the failed-turn question with no `clause_id`
+    (GRPH-3771), whose one option is `Try again`. An option, their own words, or the arbiter's
+    recommendation, and optionally the action the clause needs turned on. Keys and agents
+    never reach it."""
     from app.services import negotiation_questions as nq
 
     _, neg = _negotiation_for_person(db, user, link_id)

@@ -632,6 +632,11 @@ def _answered_rows(db: Session, project_id: str, now) -> list[dict]:
         answer = (wait.decision or {}).get("answer")
         if not answer:
             continue
+        # A negotiation question closed because the turn was taken or the link stopped
+        # stores a system answer so the completion gate can mark it done. That is not a
+        # person answering, so it is not an answered receipt.
+        if answer.get("closed"):
+            continue
         at = _aware(wait.done_at) or now
         if at < since:
             continue
@@ -887,19 +892,25 @@ def _negotiation_question_rows(db: Session, project_id: str, now) -> list[dict]:
         if info["from_project_id"] == project_id:
             continue
         src = db.get(Project, info["from_project_id"])
+        failed = info.get("cause") == "agent_failed"
         rows.append({
             "id": item.key, "kind": "negotiation_question",
             "title": item.title, "age_seconds": _age(item.created_at, now),
             "by": "", "reason": item.description or "", "paths": [],
             "question": item.decision.get("question"),
             "options": list(item.decision.get("options") or []),
+            "link_id": info.get("link_id"),
             "negotiation_id": info["id"], "clause_id": info["clause_id"],
             "cause": info["cause"], "action": info.get("action"), "prd_conflict": info.get("prd"),
             "from": {"id": info["from_project_id"], "name": src.name if src else None},
             "to": {"id": project_id},
             "can_decide": False,
-            "view": "needs_you", "group": "other", "rank_reason": "a contract clause to decide",
-            "next_step": "A person answers the question in the linking project",
+            "view": "needs_you", "group": "other",
+            "rank_reason": ("a negotiation turn to retry" if failed
+                            else "a contract clause to decide"),
+            "next_step": ("An owner of either project answers Try again on the link"
+                          if failed else
+                          "A person answers the question in the linking project"),
             "issue": item.title, "work": "not_filed", "prd": None,
             "affects": [], "holds_up": [], "outpost": None, "agent": None,
         })
