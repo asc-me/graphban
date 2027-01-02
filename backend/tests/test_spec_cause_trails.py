@@ -144,4 +144,4 @@ def test_the_causes_route_counts_trails_and_reads_only(client, auth, key, proj, 
     r = client.get(f"/api/specs/causes?project_id={proj}", headers=auth)
     assert r.status_code == 200, r.text
     assert r.json()["counts"] == {"trails": 0, "with_missing_step": 0, "ambiguous": 0,
-                                  "no_ticket": 0, "causes": {}}
+                                  "no_ticket": 0, "causes": {}, "undecided": 0, "rejected": 0}
