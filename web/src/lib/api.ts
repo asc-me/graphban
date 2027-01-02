@@ -1,4 +1,4 @@
-import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
+import type { ArbiterKeyRow, ArbiterSetting, ArbiterStatus, HarnessRecommendations, HarnessReport, ShardClass, LinkOversight, PrdRenumberNotice, CitedBy, CitedByState, AuditExportFormat, ProjectArea, ContributionReadyGroup, ContributionSetting, ContributionWrite, ReviewKeySetting } from "@/lib/types";
 import type { Machine, Session, ConnectedRepos, HarnessOffer, HarnessTestResult, InstancePosture, Credential, CredentialIn, DeciderRoleView, TierScorerView, Onboarding, OnboardingMark, ProjectSetup, SetupConfirm, WaitingOnYou, FleetOverview, FleetPolicy, FleetPresence, FleetProfile, FleetProfileRead, FleetTierMap, LiveBoard, LiveFeed, LiveRooms, LiveStages, RunsFilter, RunsReport, RunDetail, ModelLoads, OrgOverview, ReindexStatus, ScopeDefaults, ScopeDefaultCredential, ShellCounts, CountsInclude } from "@/lib/types";
 /**
  * Typed fetch client. Access token is kept in memory; the refresh token lives in
@@ -591,6 +591,40 @@ export interface ProjectLinkView extends ProjectLink {
   can_answer?: boolean;
 }
 
+/** One side of the link's page (GRPH-3678). */
+export interface LinkPageEnd { id: string; name: string; tag: string; accent: string }
+export interface LinkPageTurn {
+  id: number; round: number; side: "from" | "to" | "person"; verb: string; text: string; reason: string; at: string | null;
+}
+export interface LinkPageClause {
+  id: number; position: number; text: string; state: "open" | "agreed" | "needs_person" | "dropped";
+  accepted_by: string[]; turns: LinkPageTurn[];
+}
+export interface LinkPageAgent {
+  side: "from" | "to"; project_id: string; model: string; machine: string; doing: string; its_turn: boolean;
+}
+export type LinkPageState =
+  | "waiting_for_owner" | "nothing_to_agree" | "negotiating" | "needs_person" | "no_model" | "no_machine"
+  | "out_of_quota" | "signed_out" | "ready_to_sign" | "in_force" | "linked_no_contract" | "removed" | "declined";
+/** GET /project-links/{id}: everything the link's page shows. */
+export interface LinkPage {
+  link: ProjectLink;
+  state: LinkPageState;
+  now: string;
+  from_project: LinkPageEnd;
+  to_project: LinkPageEnd;
+  steps: { key: string; label: string; done: boolean; current: boolean }[];
+  asked: { forward_actions: string[]; back_actions: string[]; agree_contract: boolean };
+  negotiation: { id: string; state: string; turn_side: "from" | "to" | null; rounds: number; send_back_note: string } | null;
+  agents: LinkPageAgent[];
+  clauses: LinkPageClause[];
+  clauses_agreed: number;
+  signatures: { project_id: string; signed_at: string; by: string }[];
+  not_running: { reason: string; text: string; resume_at: string | null } | null;
+  contract: { id: string; version: number | string; signed: boolean } | null;
+  setup_machine: boolean;
+}
+
 /** The three things an upstream report can be about (GRPH-P87). */
 export type UpstreamComponent = "grph" | "gbc" | "gbr";
 
@@ -1174,6 +1208,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(body),
     }),
+  /** GRPH-3565, P170: finished `not_sent` tickets grouped by PRD or line. */
+  contributionReady: (projectId: string) =>
+    request<{ groups: ContributionReadyGroup[] }>(
+      `/projects/${encodeURIComponent(projectId)}/contributions/ready`,
+    ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>
     request<ReviewKeySetting>(`/projects/${encodeURIComponent(projectId)}/review-key`),
@@ -2298,6 +2337,8 @@ export const api = {
       `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
       { method: "POST", ...(accept && actions ? { body: JSON.stringify(actions) } : {}) },
     ),
+  projectLinkPage: (linkId: string) =>
+    request<LinkPage>(`/project-links/${encodeURIComponent(linkId)}`),
   /** Either end may remove. Items already filed in the target stay. */
   removeProjectLink: (id: string, linkId: string) =>
     request<ProjectLink>(

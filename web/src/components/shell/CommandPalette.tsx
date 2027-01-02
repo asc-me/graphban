@@ -23,7 +23,7 @@ import { cn } from "@/lib/cn";
 import { TOUR_NEEDS_PROJECT, requestGuide, requestTour } from "@/features/tour/replay";
 import { PALETTE_ITEM_PARAM } from "@/lib/palette-nav";
 import { projectPath, settingsPath } from "@/lib/routes";
-import { useConfig, useItems, usePrds } from "@/lib/queries";
+import { hasSendingRepository, useConfig, useContributions, useItems, usePrds } from "@/lib/queries";
 import type { Item, PrdSummary } from "@/lib/types";
 
 /** Self-host destinations — same routes the rail serves, in palette order. */
@@ -45,6 +45,12 @@ const DESTINATIONS = [
   { label: "Harness", path: "/harness", icon: <Gauge size={14} /> },
   { label: "Settings", path: settingsPath(), icon: <Settings size={14} /> },
 ] as const;
+
+const CONTRIBUTIONS_DESTINATION = {
+  label: "Contributions",
+  path: "/contributions",
+  icon: <GitFork size={14} />,
+} as const;
 
 export const COMMAND_PALETTE_PLACEHOLDER = "Jump to a page, item, or PRD…";
 
@@ -74,9 +80,13 @@ function buildRows(
   prds: PrdSummary[],
   resolvePath: (flat: string) => string,
   hasProject: boolean,
+  showContributions: boolean,
 ): { goto: GotoRow[]; help: TourRow[]; items: ItemRow[]; prds: PrdRow[] } {
   const q = query.trim();
-  const goto = DESTINATIONS.filter((d) => !q || matchesQuery(d.label, q)).map((d) => ({
+  const destinations = showContributions
+    ? [...DESTINATIONS.slice(0, -1), CONTRIBUTIONS_DESTINATION, DESTINATIONS[DESTINATIONS.length - 1]]
+    : DESTINATIONS;
+  const goto = destinations.filter((d) => !q || matchesQuery(d.label, q)).map((d) => ({
     kind: "goto" as const,
     id: `goto:${d.path}`,
     label: d.label,
@@ -128,6 +138,9 @@ export function CommandPalette({
   const hosted = config?.hosted_mode ?? false;
   const { data: items = [], isLoading: itemsLoading } = useItems(activeId);
   const { data: prds = [], isLoading: prdsLoading } = usePrds(activeId);
+  const contributionsQ = useContributions(activeId);
+  const showContributions = contributionsQ.isSuccess
+    && hasSendingRepository(contributionsQ.data?.contributions);
 
   const [query, setQuery] = React.useState("");
   const [activeIndex, setActiveIndex] = React.useState(0);
@@ -139,7 +152,7 @@ export function CommandPalette({
     [hosted, active?.tag],
   );
 
-  const groups = buildRows(query, items, prds, resolvePath, !!activeId);
+  const groups = buildRows(query, items, prds, resolvePath, !!activeId, showContributions);
   const flat: PaletteRow[] = [...groups.goto, ...groups.help, ...groups.items, ...groups.prds];
 
   React.useEffect(() => {
