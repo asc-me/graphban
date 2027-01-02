@@ -5,15 +5,15 @@ for every file sent to a target. An update reads them to tell whether the target
 of a conflicting file is exactly the version sent. Reversible.
 
 Revision ID: 0387
-Revises: 0387
+Revises: 0388
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0388"
-down_revision: Union[str, None] = "0387"
+revision: str = "0389"
+down_revision: Union[str, None] = "0388"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
