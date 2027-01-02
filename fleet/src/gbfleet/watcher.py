@@ -54,7 +54,7 @@ import time
 from pathlib import Path
 from typing import Callable, Protocol
 
-from . import upstream_sync
+from . import contribute, upstream_sync
 from .client import (
     ArbiterKeyUnsupported,
     Graphban,
@@ -2612,7 +2612,14 @@ def target_report_cycle(client: Graphban, *, repo: Path | str,
                         counts_directory: Path | str | None = None,
                         project_id: str = "", log: Callable[[str], None] = print) -> dict | None:
     """Report readability. For `--on target-moved`, report only the reads taken during
-    the throttled noticing pass (GRPH-3561). A failed report does not prevent a look."""
+    the throttled noticing pass (GRPH-3561). A failed report does not prevent a look.
+    Also prepares any contribution picks waiting on this checkout (GRPH-3566)."""
+    def prepare_contributions() -> None:
+        try:
+            contribute.prepare_pending(client, repo=repo, project_id=project_id, log=log)
+        except Exception as exc:  # noqa: BLE001 — a preparation fault never stops the cycle
+            log(f"watcher: its contribution preparation did not run ({exc})")
+
     if event != TARGET_MOVED:
         return report_target_reads(client, repo=repo, project_id=project_id,
                                    directory=counts_directory, log=log)
@@ -2641,6 +2648,7 @@ def target_report_cycle(client: Graphban, *, repo: Path | str,
                                      on_look=report_look)
     except Exception as exc:  # noqa: BLE001 — one failed notice costs nothing
         log(f"watcher: its target notice did not report ({exc})")
+    prepare_contributions()
     return saved
 
 
