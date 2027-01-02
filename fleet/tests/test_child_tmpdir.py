@@ -72,6 +72,41 @@ def test_a_checkout_with_unpushed_work_is_kept_and_reported(tmp_path: Path, monk
     assert events[0][0] == "child_tmp_kept"
 
 
+def test_a_detached_head_with_an_unpushed_commit_is_kept(tmp_path: Path, monkeypatch):
+    """A commit that exists only on a detached HEAD is work on no remote."""
+    events = _events(monkeypatch)
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, capture_output=True)
+    (seed / "base").write_text("base")
+    _git(seed, "add", "base")
+    _git(seed, "commit", "-qm", "base")
+    _git(seed, "push", "-q", "origin", "HEAD")
+
+    kept = tmp_path / "kept"
+    kept.mkdir()
+    subprocess.run(["git", "clone", "-q", str(origin), str(kept / "c")], check=True,
+                   capture_output=True)
+    repo = kept / "c"
+    _git(repo, "checkout", "-q", "--detach", "HEAD")
+    (repo / "local").write_text("local")
+    _git(repo, "add", "local")
+    _git(repo, "commit", "-qm", "unpublished")
+    assert sp.clear_child_tmp(_child(kept)) is False
+    assert (repo / "local").exists()
+    assert events[0][0] == "child_tmp_kept"
+
+    # Detached at the commit origin already has is not unpublished work.
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    subprocess.run(["git", "clone", "-q", str(origin), str(gone / "c")], check=True,
+                   capture_output=True)
+    _git(gone / "c", "checkout", "-q", "--detach", "HEAD")
+    assert sp.clear_child_tmp(_child(gone)) is True
+    assert not gone.exists()
+
+
 def test_a_pushed_clean_checkout_is_removed(tmp_path: Path):
     origin = tmp_path / "origin.git"
     subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)

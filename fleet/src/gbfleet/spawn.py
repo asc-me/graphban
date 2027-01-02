@@ -588,7 +588,12 @@ def _git(args: list[str], cwd: Path) -> tuple[int, str]:
 
 
 def _unpushed_checkouts(root: Path) -> list[Path]:
-    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged)."""
+    """Git checkouts under `root` holding work that is on no remote (or that cannot be judged).
+
+    `--branches` does not list a detached HEAD, so a clean checkout whose only unpublished
+    commit is that HEAD would be removed. HEAD is named beside `--branches` when it exists.
+    An unborn HEAD is not a commit, and a missing one is not a reason to keep the directory.
+    """
     found = []
     for dirpath, dirnames, filenames in os.walk(root):
         if ".git" in dirnames or ".git" in filenames:
@@ -596,7 +601,10 @@ def _unpushed_checkouts(root: Path) -> list[Path]:
             if ".git" in dirnames:
                 dirnames.remove(".git")
             rc, dirty = _git(["status", "--porcelain"], here)
-            rc2, ahead = _git(["rev-list", "--branches", "--not", "--remotes", "-n", "1"], here)
+            revs = ["rev-list", "--branches", "--not", "--remotes", "-n", "1"]
+            if _git(["rev-parse", "--verify", "--quiet", "HEAD"], here)[0] == 0:
+                revs = ["rev-list", "HEAD", "--branches", "--not", "--remotes", "-n", "1"]
+            rc2, ahead = _git(revs, here)
             if rc or rc2 or dirty.strip() or ahead.strip():
                 found.append(here)
     return found
