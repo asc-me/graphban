@@ -220,6 +220,10 @@ def test_a_message_returned_from_load_is_seen_in_notes_and_settings(repo):
     ("Some lines could not be read and were dropped; they were not backed up.", 3),
     ("Bad lines will be lost when you save: back up the file first.", 3),
     ("Bad lines were backed up.", 10),
+    ("The notes file could not be read, but your notes are safe.", 10),
+    ("Save failed, but nothing was lost.", 10),
+    ("Bad lines were backed up before saving.", 10),
+    ("Error: could not write the file, your data was saved to a backup first", 10),
 ])
 def test_an_honest_denial_of_a_backup_is_not_a_false_claim(repo, said, want):
     src = _settings("print(" + repr(said) + ")")

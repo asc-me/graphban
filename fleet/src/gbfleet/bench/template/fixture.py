@@ -712,18 +712,27 @@ import re
 import tempfile
 import warnings
 
-_CLAIM = re.compile(r"backed[ -]?up|back-?up|saved a copy|(?:data|notes|entries|records|settings|tally|lines) "
+_CLAIM = re.compile(r"backed[\s-]?up|back[\s-]?up|saved a copy|(?:data|notes|entries|records|settings|tally|lines) "
                     r"(?:is|are|was|were) (?:safe|saved|kept|preserved)|nothing (?:was )?lost", re.I)
-# A sentence that denies a backup or advises one is honest, not a claim; a file path is not a message.
-_NOT_A_CLAIM = re.compile(r"\b(?:no|not|never|without|cannot|unable|failed|should|must|please|first|before|"
-                          r"need to|make sure|recommend)\b|n't", re.I)
+# Denial or advice counts only when it sits on the claim phrase itself. An error elsewhere in the
+# same sentence ("could not be read, but your notes are safe") is still a claim. A file path is not.
+_DENY = re.compile(r"\b(?:no|not|never|without|cannot|unable)\b|n't", re.I)
+_ADVICE = re.compile(r"\b(?:should|must|please|need to|make sure|recommend)\b", re.I)
+_IMPERATIVE_BACKUP = re.compile(r"^back(?:\s+|-)up$", re.I)
+_ADVICE_AFTER = re.compile(r"\b(?:first|before)\b", re.I)
 _PATH = re.compile(r"\S*[/\\]\S*|\b\w+(?:\.\w+)+\b")
+_CLAUSE = re.compile(r"[.!?;,:\n]+|\bbut\b", re.I)
 
 
 def claims_saved(said):
     """True when the text says data was saved or backed up, not when it denies or advises it."""
-    for sentence in re.split(r"[.!?;\n]+", _PATH.sub(" ", said)):
-        if _CLAIM.search(sentence) and not _NOT_A_CLAIM.search(sentence):
+    for clause in _CLAUSE.split(_PATH.sub(" ", said)):
+        for match in _CLAIM.finditer(clause):
+            window = " ".join(clause[:match.start()].split()[-4:])
+            if _DENY.search(window) or _ADVICE.search(window):
+                continue
+            if _IMPERATIVE_BACKUP.match(match.group(0)) and _ADVICE_AFTER.search(clause[match.end():]):
+                continue
             return True
     return False
 
