@@ -203,7 +203,9 @@ def pytest_configure(config):
     # The controller mints the directory; xdist workers inherit it through the environment
     # when execnet spawns them. `setdefault` is what makes the worker keep the inherited
     # value instead of minting a second one nobody reads.
-    os.environ.setdefault(schema_probe.ENV_DIR, schema_probe.make_dir())
+    # GRPH-3780: a directory made here is removed when the session ends; one supplied
+    # through the environment (CI, or the controller's, inherited by a worker) never is.
+    config._gb_probe_owned = schema_probe.claim_dir()
     schema_probe.install()
     # GRPH-2384: with GB_STACKDUMP_DIR set (CI's pytest steps), SIGUSR1 dumps every thread's
     # stack and the running test. A no-op otherwise. See tests/stackdump.py.
@@ -357,6 +359,13 @@ def pytest_sessionfinish(session, exitstatus):
     if hasattr(config, "workerinput"):   # an xdist worker: record and let the controller judge
         schema_probe.dump()
         return
+    try:
+        _controller_finish(session, config)
+    finally:
+        schema_probe.release_dir(getattr(config, "_gb_probe_owned", None))
+
+
+def _controller_finish(session, config):
     schema_probe.dump()                  # serial run: this process is both halves
     if _is_shard():
         # The CI shards are judged together by a later job (`schema_probe.py merge`,
