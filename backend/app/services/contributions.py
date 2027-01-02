@@ -15,14 +15,16 @@ behaves exactly as before. This module is the only writer of those rows.
 from __future__ import annotations
 
 import fnmatch
+import re
 import uuid
 from datetime import datetime, timezone
 
-from sqlalchemy import select
+from sqlalchemy import and_, delete, or_, select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
-from app.models import ContributionSentFile, Item, RepoContribution, utcnow
+from app.models import (
+    Contribution, ContributionSentFile, Item, Project, RepoContribution, utcnow)
 from app.services.projects import normalize_repo_url
 
 METHODS = ("own", "fork", "follow", "shared")
@@ -84,6 +86,14 @@ def _branch(raw) -> str | None:
     return value or None
 
 
+def _lock_sqlite_writer(db: Session) -> None:
+    # SQLite ignores FOR UPDATE and defers taking its writer lock until the first write.
+    if db.get_bind().dialect.name == "sqlite":
+        connection = db.connection()
+        if not connection.connection.driver_connection.in_transaction:
+            connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
 def row_for(db: Session, project_id: str, repo: str, *,
             for_update: bool = False) -> RepoContribution | None:
     """The stored row for one repository, or None when the repository has no setting."""
@@ -93,14 +103,9 @@ def row_for(db: Session, project_id: str, repo: str, *,
     )
     if for_update:
         # Serialise the ticket lookup and write on the setting, which exists even
-        # when there is no ticket to lock. SQLite ignores FOR UPDATE and defers
-        # taking its writer lock until the first write.
-        if db.get_bind().dialect.name == "sqlite":
-            connection = db.connection()
-            if not connection.connection.driver_connection.in_transaction:
-                connection.exec_driver_sql("BEGIN IMMEDIATE")
-        else:
-            query = query.with_for_update()
+        # when there is no ticket to lock.
+        _lock_sqlite_writer(db)
+        query = query.with_for_update()
         query = query.execution_options(populate_existing=True)
     return db.scalar(query)
 
@@ -610,15 +615,23 @@ def sent_files(db: Session, project_id: str, repo: str) -> dict[str, list[str]]:
     """Every version of every file sent for this repository, as `{path: [file_version, …]}`.
 
     All versions are kept: if v1 was squashed while v2 is still open, the target holding
-    exactly v1 still matches a version we sent. No row for a path means nothing was sent
-    for it, which is not the same as agreeing with the target.
+    exactly v1 still matches a version we sent. A preview alone gives no evidence that
+    the target got the file.
     """
     normalized = _key(repo)
+    # Sent records predate contribution requests. Keep those standalone records, but
+    # require a confirmed PR opening for versions belonging to a request.
     rows = db.scalars(
         select(ContributionSentFile)
+        .outerjoin(Contribution, and_(
+            Contribution.id == ContributionSentFile.contribution_id,
+            Contribution.project_id == ContributionSentFile.project_id,
+            Contribution.repo == ContributionSentFile.repo,
+        ))
         .where(
             ContributionSentFile.project_id == project_id,
             ContributionSentFile.repo == normalized,
+            or_(Contribution.id.is_(None), Contribution.status == "opened"),
         )
         .order_by(ContributionSentFile.created_at, ContributionSentFile.id)
     ).all()
@@ -1148,3 +1161,663 @@ def file_update_problem(
         "item": item.key, "id": item.id, "title": item.title,
         "created": True, "updated": False,
     }
+
+
+# ---- Preparing a contribution (GRPH-3566, P170) ----------------------------------------------
+
+#: A contribution request waits for the watcher (`requested`), then carries its built
+#: branch and preview (`prepared`) or the plain reason it could not be prepared (`failed`).
+#: A confirmed target PR opening moves the prepared request to `opened`.
+CONTRIBUTION_REQUEST_STATES = ("requested", "prepared", "failed", "opened")
+
+
+def _request_keys(raw) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("items must be a list of ticket keys")
+    out: list[str] = []
+    for entry in raw:
+        key = str(entry or "").strip()
+        if not key:
+            raise Validation("items entries must be ticket keys")
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def _unpicked_dependencies(db: Session, project_id: str, selected_ids: list[str]) -> list[dict]:
+    """Tickets the picked ones depend on that were not picked, named for the preview."""
+    from app.models import Link
+    from app.services import items as items_svc
+
+    if not selected_ids:
+        return []
+    rows = db.scalars(
+        select(Link).where(
+            Link.type == "dependency",
+            Link.a.in_(selected_ids),
+            Link.b.notin_(selected_ids),
+        )
+    ).all()
+    far_ids = sorted({link.b for link in rows if link.b} - set(selected_ids))
+    if not far_ids:
+        return []
+    items = {item.id: item for item in db.scalars(
+        select(Item).where(Item.id.in_(far_ids))
+    ).all()}
+    keys = items_svc.rendered_keys(db, far_ids)
+    named: dict[str, dict] = {}
+    for item_id in far_ids:
+        item = items.get(item_id)
+        if item is None:
+            continue
+        # The target already has accepted work, and an unfinished ticket has no work to
+        # send yet, so neither is a missing prerequisite.
+        if item.contribution_state == "accepted" or item.status != "done":
+            continue
+        if (item.resolution or {}).get("kind") == "framing":
+            continue
+        key = keys.get(item_id) or item.key
+        named[key] = {"id": key, "title": item.title}
+    return [named[key] for key in sorted(named)]
+
+
+def _contribution_versions(db: Session, row: Contribution) -> dict[str, str]:
+    rows = db.scalars(
+        select(ContributionSentFile)
+        .where(
+            ContributionSentFile.project_id == row.project_id,
+            ContributionSentFile.repo == row.repo,
+            ContributionSentFile.contribution_id == row.id,
+        )
+        .order_by(ContributionSentFile.created_at, ContributionSentFile.id)
+    ).all()
+    return {entry.path: entry.file_version for entry in rows if entry.path and entry.file_version}
+
+
+def _project_tags(db: Session) -> list[str]:
+    """Every project tag this box knows, so plain-language text strips any project's ids."""
+    return sorted({
+        str(tag).strip()
+        for tag in db.scalars(select(Project.tag)).all()
+        if str(tag or "").strip()
+    })
+
+
+_PLAIN_CONTEXT_HEADING = re.compile(
+    r"(?im)^[ \t]*#{1,6}[ \t]+(?:Acceptance|Context from)\b.*$")
+_PLAIN_MARKDOWN_LINK = re.compile(
+    r"!?\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_PLAIN_URL = re.compile(r"<?(?:https?://|www\.)[^\s<>()\[\]\"']+>?")
+_PLAIN_RELATIVE_URL = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:items(?:/[^\s<>()\[\]\"']*)?|"
+    r"p/[A-Za-z0-9_-]+(?:/[^\s<>()\[\]\"']*)?|"
+    r"tracker(?:/[^\s<>()\[\]\"']*)?)")
+_PLAIN_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def _plain_split_url(raw: str) -> tuple[str, str]:
+    text = str(raw or "").strip().strip("<>")
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    elif text.startswith("//"):
+        text = text[2:]
+    authority, slash, rest = text.partition("/")
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0].lstrip("[")
+    else:
+        host = authority.split(":", 1)[0]
+    host = host.strip().casefold()
+    path = ("/" + rest) if slash else ""
+    if "?" in path:
+        path = path.split("?", 1)[0]
+    if "#" in path:
+        path = path.split("#", 1)[0]
+    return host, path
+
+
+def _plain_box_hosts(box_url: str) -> set[str]:
+    hosts: set[str] = {"localhost", "127.0.0.1", "0.0.0.0"}  # nosec B104 — URL host text
+    raw = str(box_url or "").strip()
+    if raw:
+        host, _path = _plain_split_url(raw if "://" in raw else "//" + raw)
+        if host:
+            hosts.add(host)
+            hosts.add(host[4:] if host.startswith("www.") else "www." + host)
+    return hosts
+
+
+def _plain_is_box_url(url: str, hosts: set[str], tags: set[str]) -> bool:
+    raw = str(url or "").strip().strip("<>")
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        if raw.startswith("/items/"):
+            return True
+        return any(raw == f"/p/{tag}" or raw.startswith(f"/p/{tag}/") for tag in tags)
+    host, path = _plain_split_url(raw)
+    if (host in hosts or (host.startswith("www.") and host[4:] in hosts)
+            or ("www." + host) in hosts):
+        return True
+    # On another host `/p/<word>` is this box only when `<word>` is a known project tag.
+    return any(path == f"/p/{tag}" or path.startswith(f"/p/{tag}/") for tag in tags)
+
+
+def _plain_strip_trailing(url: str) -> tuple[str, str]:
+    core = url.strip("<>")
+    trailing = ""
+    while core and core[-1] in ".,;:!?":
+        trailing = core[-1] + trailing
+        core = core[:-1]
+    return core, trailing
+
+
+def _plain_strip_box_links(text: str, *, box_url: str, tags: set[str]) -> str:
+    hosts = _plain_box_hosts(box_url)
+
+    def replace_markdown(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2)
+        if _plain_is_box_url(url, hosts, tags):
+            return label
+        return match.group(0)
+
+    value = _PLAIN_MARKDOWN_LINK.sub(replace_markdown, text)
+
+    def replace_absolute(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _plain_strip_trailing(raw)
+        if _plain_is_box_url(core, hosts, tags):
+            return trailing
+        return raw
+
+    value = _PLAIN_URL.sub(replace_absolute, value)
+
+    def replace_relative(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _plain_strip_trailing(raw)
+        if _plain_is_box_url(core, hosts, tags):
+            return trailing
+        return raw
+
+    value = _PLAIN_RELATIVE_URL.sub(replace_relative, value)
+    for host in hosts:
+        if host in ("localhost", "127.0.0.1", "0.0.0.0"):  # nosec B104 — URL host text
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9@.-]){re.escape(host)}(?::\d+)?/[^\s<>()\[\]\"']*",
+            re.IGNORECASE)
+        value = pattern.sub(replace_relative, value)
+    return value
+
+
+def _plain_fenced_segments(text: str) -> list[tuple[bool, str]]:
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        marker = _PLAIN_FENCE_OPEN.match(line)
+        if fence_len == 0:
+            if marker:
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                fence_char = marker.group(1)[0]
+                fence_len = len(marker.group(1))
+            buf.append(line)
+            continue
+        buf.append(line)
+        stripped = line.strip()
+        if stripped and set(stripped) == {fence_char} and len(stripped) >= fence_len:
+            segments.append((True, "".join(buf)))
+            buf = []
+            fence_char = ""
+            fence_len = 0
+    if buf:
+        segments.append((fence_len > 0, "".join(buf)))
+    return segments
+
+
+def _plain_cut_context(text: str) -> str:
+    out: list[str] = []
+    for is_code, segment in _plain_fenced_segments(text):
+        if not is_code:
+            heading = _PLAIN_CONTEXT_HEADING.search(segment)
+            if heading:
+                out.append(segment[:heading.start()])
+                break
+        out.append(segment)
+    return "".join(out)
+
+
+def _plain_tidy(value: str) -> str:
+    value = re.sub(r"(?i)\bCopied from(?:\s+at)?\s*", "", value)
+    value = re.sub(r"\[\s*\]", "", value)
+    value = re.sub(r"\(\s*\)", "", value)
+    value = re.sub(r"[ \t]+([,.;:!?])", r"\1", value)
+    value = re.sub(r"([,;:])[ \t]*(?=[,;:])", "", value)
+    value = re.sub(r"(?m)^([ \t]*)[:;|,]+[ \t]*", r"\1", value)
+    value = re.sub(r"(?m)^([ \t]*)[•]+[ \t]*", r"\1", value)
+    value = re.sub(
+        r"(?m)^([ \t]*)(.*)$",
+        lambda match: match.group(1) + re.sub(r"[ \t]{2,}", " ", match.group(2)),
+        value,
+    )
+    value = re.sub(r"(?m)[ \t]+$", "", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return value
+
+
+def _plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
+                project_tags: list[str] | tuple[str, ...] = (),
+                box_url: str = "") -> str:
+    """Plain language for the target: no ticket ids of any project and no box links."""
+    value = _plain_cut_context(str(text or ""))
+    tag_set: set[str] = {str(tag).strip() for tag in (project_tags or ())
+                         if str(tag or "").strip()}
+    for key in keys:
+        if "-" in str(key):
+            tag_set.add(str(key).rsplit("-", 1)[0])
+    ordered_tags = sorted(tag_set, key=len, reverse=True)
+
+    def clean_ids(segment: str) -> str:
+        for tag in ordered_tags:
+            segment = re.sub(
+                rf"(?<![A-Za-z0-9_-]){re.escape(tag)}-(?:[A-Z]?\d+)(?![A-Za-z0-9_])",
+                "", segment)
+        return segment
+
+    out: list[str] = []
+    for is_code, segment in _plain_fenced_segments(value):
+        segment = _plain_strip_box_links(segment, box_url=box_url, tags=tag_set)
+        segment = clean_ids(segment)
+        if not is_code:
+            segment = re.sub(
+                r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", segment)
+            segment = _plain_tidy(segment)
+        out.append(segment)
+    return "".join(out).lstrip("\r\n").rstrip()
+
+
+def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
+                 project_tags: list[str] | tuple[str, ...] = (),
+                 box_url: str = "") -> str:
+    cleaned = _plain_text(title, keys=keys, project_tags=project_tags, box_url=box_url)
+    return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
+
+
+def contribution_view(db: Session, row: Contribution) -> dict:
+    """The public shape of a contribution request and its prepared preview."""
+    from app.config import settings
+
+    preview = None
+    if row.status in ("prepared", "opened"):
+        preview = {
+            "title": row.title or "",
+            "description": row.description or "",
+            "files": list(row.files or []),
+            "size": int(row.size or 0),
+            "branch": row.branch or "",
+            "target_commit": row.target_commit or "",
+        }
+    return {
+        "id": row.id,
+        "repo": row.repo,
+        "status": row.status,
+        "target_repo": row.target_repo,
+        "target_branch": row.target_branch,
+        "items": [
+            {
+                "id": entry.get("id"),
+                "title": entry.get("title") or "",
+                "description": entry.get("description") or "",
+                "plain_title": entry.get("plain_title", entry.get("title") or ""),
+                "plain_description": entry.get(
+                    "plain_description", entry.get("description") or ""),
+                "merge_commit": entry.get("merge_commit") or "",
+            }
+            for entry in (row.items or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ],
+        "dependencies": [
+            {"id": entry.get("id"), "title": entry.get("title") or ""}
+            for entry in (row.dependencies or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ],
+        "preview": preview,
+        "failure_reason": row.failure_reason or "",
+        "box_urls": [settings.app_base_url] if settings.app_base_url else [],
+        "file_versions": _contribution_versions(db, row),
+        "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
+        "prepared_at": _aware(row.prepared_at).isoformat() if row.prepared_at else None,
+    }
+
+
+def request_contribution(
+    db: Session,
+    project_id: str,
+    repo: str,
+    items: list[str],
+    *,
+    requested_by: str | None = None,
+) -> dict:
+    """Store a person's pick of finished tickets to prepare for the target (GRPH-3566).
+
+    Only a ticket `ready_groups` would list in this sending repository may be picked, so
+    the page and the server never keep two different ideas of what is ready. Dependencies
+    of a picked ticket that were not picked are named now and carried into the preview.
+    """
+    from app.services import audit_export as audit_svc
+    from app.services import items as items_svc
+
+    normalized = _key(repo)
+    setting = row_for(db, project_id, normalized)
+    if setting is None or setting.method not in SENDING_METHODS:
+        raise Validation(
+            f"{normalized} does not send work to a target; set its method to fork or shared"
+        )
+    wanted = _request_keys(items)
+    if not wanted:
+        raise Validation("pick at least one ticket to prepare")
+
+    listed = {
+        entry["id"]
+        for group in ready_groups(db, project_id)
+        for entry in group["items"]
+        if entry.get("repo") == normalized
+    }
+    refused = [key for key in wanted if key not in listed]
+    if refused:
+        raise Validation(
+            f"not ready to send in {normalized}: {', '.join(refused)}"
+        )
+
+    candidates = db.scalars(
+        select(Item).where(
+            Item.project_id == project_id,
+            Item.status == "done",
+            Item.contribution_state == DEFAULT_CONTRIBUTION_STATE,
+        )
+    ).all()
+    keys = items_svc.rendered_keys(db, [item.id for item in candidates])
+    by_key = {keys.get(item.id): item for item in candidates if keys.get(item.id)}
+    picked = [by_key[key] for key in wanted]
+
+    from app.config import settings
+
+    project_tags = _project_tags(db)
+    box_url = settings.app_base_url or ""
+    row = Contribution(
+        id=uuid.uuid4().hex,
+        project_id=project_id,
+        repo=normalized,
+        target_repo=setting.target_repo,
+        target_branch=setting.target_branch,
+        status="requested",
+        requested_by=requested_by,
+        items=[
+            {
+                "id": key,
+                "item_id": item.id,
+                "title": item.title,
+                "description": item.description or "",
+                "plain_title": _plain_title(
+                    item.title, keys=wanted, project_tags=project_tags,
+                    box_url=box_url),
+                "plain_description": _plain_text(
+                    item.description or "", keys=wanted, project_tags=project_tags,
+                    box_url=box_url),
+                "merge_commit": audit_svc.merge_commit(item),
+            }
+            for key, item in zip(wanted, picked)
+        ],
+        dependencies=_unpicked_dependencies(db, project_id, [item.id for item in picked]),
+    )
+    db.add(row)
+    db.flush()
+    return contribution_view(db, row)
+
+
+def list_contributions(
+    db: Session,
+    project_id: str,
+    *,
+    repo: str | None = None,
+    status: str | None = None,
+) -> list[dict]:
+    """Contribution requests for a project, optionally narrowed to one repo or status."""
+    query = select(Contribution).where(Contribution.project_id == project_id)
+    if repo is not None and str(repo).strip():
+        query = query.where(Contribution.repo == _key(repo))
+    if status is not None and str(status).strip():
+        wanted = str(status).strip()
+        if wanted not in CONTRIBUTION_REQUEST_STATES:
+            raise Validation(
+                f"unknown contribution request status {wanted!r}; states are "
+                f"{', '.join(CONTRIBUTION_REQUEST_STATES)}"
+            )
+        query = query.where(Contribution.status == wanted)
+    rows = db.scalars(query.order_by(Contribution.created_at, Contribution.id)).all()
+    return [contribution_view(db, row) for row in rows]
+
+
+def _preview_files(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("files must be a list of {path, additions, deletions}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if isinstance(entry, str):
+            entry = {"path": entry, "additions": 0, "deletions": 0}
+        if not isinstance(entry, dict):
+            raise Validation("files must be a list of {path, additions, deletions}")
+        path = str(entry.get("path") or "")
+        if not path or "\x00" in path:
+            raise Validation("a preview file needs a path")
+        if path in seen:
+            continue
+        seen.add(path)
+        additions = entry.get("additions", 0)
+        deletions = entry.get("deletions", 0)
+        for name, value in (("additions", additions), ("deletions", deletions)):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise Validation(f"{name} for {path!r} must be a non-negative integer")
+        out.append({
+            "path": path,
+            "additions": additions,
+            "deletions": deletions,
+        })
+    return out
+
+
+def _preview_versions(raw) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise Validation("file_versions must map path to file version")
+    out: dict[str, str] = {}
+    for path, version in raw.items():
+        name = str(path or "")
+        value = str(version or "")
+        if not name or not value:
+            raise Validation("file_versions entries must name a path and a version")
+        out[name] = value
+    return out
+
+
+def _escape_raw_preview_paths(files: list[dict], versions: dict[str, str]) -> dict[str, str]:
+    """The watcher sends escaped paths. Direct callers can supply raw Git names.
+
+    A surrogate identifies a raw report. Escape every literal backslash in that
+    report before rendering bytes, so a literal escape cannot overwrite a hash.
+    """
+    paths = [entry["path"] for entry in files]
+    if not any(re.search(r"[\ud800-\udfff]", path) for path in (*paths, *versions)):
+        return versions
+
+    def escape(path: str) -> str:
+        return _visible_surrogates(path.replace("\\", "\\\\"))
+
+    for entry in files:
+        entry["path"] = escape(entry["path"])
+    return {escape(path): version for path, version in versions.items()}
+
+
+def _preview_dependencies(raw) -> list[dict]:
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)):
+        raise Validation("dependencies must be a list of {id, title}")
+    out: list[dict] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, dict):
+            raise Validation("dependencies must be a list of {id, title}")
+        key = str(entry.get("id") or "").strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append({"id": key, "title": str(entry.get("title") or "")})
+    return out
+
+
+def _contribution_for_report(
+    db: Session, project_id: str, contribution_id: str, repo: str,
+) -> Contribution:
+    # Serialize a PR confirmation with a concurrent preview or failure report.
+    _lock_sqlite_writer(db)
+    row = db.get(Contribution, contribution_id, with_for_update=True, populate_existing=True)
+    if row is None or row.project_id != project_id:
+        raise Validation(f"no contribution {contribution_id!r} in this project")
+    normalized = _key(repo)
+    if normalized != row.repo:
+        raise Validation(f"this report was for {normalized}, and the contribution is for {row.repo}")
+    return row
+
+
+def record_contribution_opened(
+    db: Session, project_id: str, contribution_id: str, *, repo: str,
+) -> dict:
+    """Confirm that the target PR opened for this prepared branch.
+
+    Only a successful opening makes its versions eligible for squash resolution.
+    Repeated confirmations preserve the original preview and versions.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status not in ("prepared", "opened"):
+        raise Validation("only a prepared contribution can be opened")
+    row.status = "opened"
+    db.flush()
+    return contribution_view(db, row)
+
+
+def record_contribution_preview(
+    db: Session,
+    project_id: str,
+    contribution_id: str,
+    *,
+    repo: str,
+    branch: str,
+    target_commit: str,
+    files: list[dict] | None,
+    size: int,
+    title: str,
+    description: str,
+    dependencies: list[dict] | None = None,
+    file_versions: dict[str, str] | None = None,
+    prepared_at: datetime | None = None,
+) -> dict:
+    """Store the branch and preview the watcher built, and its exact file versions.
+
+    The contribution can read its versions immediately. Re-reporting replaces the
+    preview's versions until the target PR opens.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        raise Validation("cannot replace the preview of an opened contribution")
+    branch_name = str(branch or "").strip()
+    if not branch_name or any(ch.isspace() for ch in branch_name):
+        raise Validation("branch must be one branch name")
+    commit = str(target_commit or "").strip()
+    if not commit or len(commit) > 100 or any(ch.isspace() for ch in commit):
+        raise Validation("target_commit must be one commit id")
+    clean_files = _preview_files(files)
+    if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+        raise Validation("size must be a non-negative integer")
+    plain_title = str(title or "").strip()
+    if not plain_title:
+        raise Validation("a contribution preview needs a title")
+    plain_description = str(description or "").strip()
+    versions = _escape_raw_preview_paths(clean_files, _preview_versions(file_versions))
+
+    merged = list(row.dependencies or [])
+    known = {entry.get("id") for entry in merged if isinstance(entry, dict)}
+    for entry in _preview_dependencies(dependencies):
+        if entry["id"] not in known:
+            merged.append(entry)
+            known.add(entry["id"])
+
+    row.status = "prepared"
+    row.failure_reason = None
+    row.branch = branch_name
+    row.target_commit = commit
+    row.title = plain_title
+    row.description = plain_description
+    row.files = clean_files
+    row.size = size
+    row.dependencies = merged
+    row.prepared_at = _aware(prepared_at or utcnow()).astimezone(timezone.utc)
+
+    db.execute(
+        delete(ContributionSentFile).where(
+            ContributionSentFile.project_id == row.project_id,
+            ContributionSentFile.repo == row.repo,
+            ContributionSentFile.contribution_id == row.id,
+        )
+    )
+    for path in sorted(versions):
+        db.add(ContributionSentFile(
+            id=uuid.uuid4().hex,
+            project_id=row.project_id,
+            repo=row.repo,
+            contribution_id=row.id,
+            path=path,
+            file_version=versions[path],
+        ))
+    db.flush()
+    return contribution_view(db, row)
+
+
+def record_contribution_failure(
+    db: Session,
+    project_id: str,
+    contribution_id: str,
+    *,
+    repo: str,
+    reason: str,
+) -> dict:
+    """Store that the watcher could not prepare a contribution, with its plain reason.
+
+    A failed request is not retried for ever and never keeps saying it is waiting: the page
+    shows `failure_reason` instead. The reason is a short plain-language explanation from
+    the watcher, never raw Git output or file contents.
+    """
+    row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status == "opened":
+        raise Validation("cannot mark an opened contribution as failed")
+    plain_reason = str(reason or "").strip()
+    if not plain_reason:
+        raise Validation("a failed contribution needs a reason")
+    if len(plain_reason) > 500:
+        plain_reason = plain_reason[:497] + "..."
+    row.status = "failed"
+    row.failure_reason = plain_reason
+    db.flush()
+    return contribution_view(db, row)

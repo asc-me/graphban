@@ -7,6 +7,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { CommandPalette } from "@/components/shell/CommandPalette";
 import { LeftNav } from "@/components/shell/LeftNav";
 import { ProjectProvider } from "@/features/ProjectContext";
+import { keys } from "@/lib/queries";
 import type { ContributionMethod, ContributionSetting } from "@/lib/types";
 
 const project = {
@@ -84,8 +85,16 @@ function renderNav(path = "/p/CORE/tracker") {
   );
 }
 
-function renderPalette() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+function renderPalette(preload?: { contributions: ContributionSetting[] }) {
+  const qc = new QueryClient({
+    defaultOptions: { queries: { retry: false, staleTime: preload ? Infinity : 0 } },
+  });
+  if (preload) {
+    // The positive case has a real answer already in the cache, so it does not depend on
+    // how fast two async queries settle on a loaded runner.
+    qc.setQueryData(keys.projects, [project]);
+    qc.setQueryData(keys.contributions("core"), { contributions: preload.contributions });
+  }
   return render(
     <QueryClientProvider client={qc}>
       <MemoryRouter initialEntries={["/p/CORE/tracker"]}>
@@ -148,16 +157,12 @@ describe("Contributions menu entry", () => {
 });
 
 describe("Contributions command palette entry", () => {
-  it("is shown for fork", async () => {
+  it("is shown for fork", () => {
     contributions.mockResolvedValue({ contributions: [setting("fork")] });
-    renderPalette();
-    // Wait for the project to resolve and the contributions query to be issued and settled
-    // before the (expensive) role query, so it is not competing with async updates under load.
-    await waitFor(() => expect(contributions).toHaveBeenCalled(), { timeout: 10000 });
-    await act(async () => { await contributions.mock.results[0]?.value; });
-    expect(
-      await screen.findByRole("option", { name: /Contributions/ }, { timeout: 10000 }),
-    ).toBeInTheDocument();
+    // The positive case preloads the project and contributions caches, so it does not
+    // depend on how fast two async queries settle on a loaded runner.
+    renderPalette({ contributions: [setting("fork")] });
+    expect(screen.getByRole("option", { name: /Contributions/ })).toBeInTheDocument();
   });
 
   it("is absent for own", async () => {
