@@ -61,6 +61,35 @@ function pair(values: Record<string, unknown>): { before: unknown; after: unknow
   };
 }
 
+function texts(v: unknown): string[] {
+  return asList(v).map(flat).filter(Boolean);
+}
+
+function rowsOf(values: Record<string, unknown>): { label: string; state: string }[] {
+  return asList(values.items ?? values.rows ?? values.list ?? values.states).map((x) => {
+    const rec = asRecord(x);
+    if (rec) return { label: flat(rec.label ?? rec.name ?? rec.title), state: flat(rec.state ?? rec.status ?? rec.value) };
+    return { label: flat(x), state: "" };
+  }).filter((r) => r.label);
+}
+
+/** True only when the picture's own values can be drawn; nothing is filled in for a gap. */
+export function pictureUsable(p: Picture | null | undefined): boolean {
+  if (!p) return false;
+  const v = asRecord(p.values) ?? {};
+  const { before, after } = pair(v);
+  switch (p.template) {
+    case "before_after_bars": return asNumber(before) !== null && asNumber(after) !== null;
+    case "before_after_screens": return !!flat(before) && !!flat(after);
+    case "steps": return texts(v.steps ?? v.items ?? v.list).length > 0;
+    case "allowed_refused":
+      return texts(v.allowed ?? v.allow).length + texts(v.refused ?? v.deny ?? v.blocked).length > 0;
+    case "list_with_states": return rowsOf(v).length > 0;
+    case "page_outline": return texts(v.outline ?? v.sections ?? v.headings ?? v.items).length > 0;
+    default: return false;
+  }
+}
+
 function Bars({ values }: { values: Record<string, unknown> }) {
   const { before, after } = pair(values);
   const b = asNumber(before) ?? 0;
@@ -69,19 +98,19 @@ function Bars({ values }: { values: Record<string, unknown> }) {
   const unit = flat(values.unit);
   const rows = [
     { key: "before", label: labelOf(before, "Before"), n: b, tone: "bg-muted" },
-    { key: "after", label: labelOf(after, "Now"), n: a, tone: "bg-accent" },
+    { key: "after", label: labelOf(after, "After"), n: a, tone: "bg-accent" },
   ];
   return (
-    <div data-draw="bars" className="flex w-full flex-col gap-2 px-1">
+    <div data-draw="bars" className="flex w-full min-w-0 flex-col justify-center gap-4 self-stretch px-2">
       {rows.map((r) => (
-        <div key={r.key} className="flex min-w-0 flex-col gap-0.5">
+        <div key={r.key} className="flex min-w-0 flex-col gap-1">
           <span className="text-small text-faint">{r.label}</span>
-          <div className="flex min-w-0 items-center gap-2">
-            <div className="h-6 min-w-0 flex-1 rounded-sm bg-bg">
-              <div data-bar={r.key} className={`h-6 rounded-sm ${r.tone}`}
-                style={{ width: `${Math.max(8, (r.n / max) * 100)}%` }} />
+          <div className="flex min-w-0 items-center gap-3">
+            <div className="h-12 min-w-0 flex-1 rounded-sm bg-bg">
+              <div data-bar={r.key} className={`h-12 rounded-sm ${r.tone}`}
+                style={{ width: `${(r.n / max) * 100}%` }} />
             </div>
-            <span className="shrink-0 font-mono text-small text-fg">{r.n}{unit ? ` ${unit}` : ""}</span>
+            <span className="shrink-0 font-mono text-lead text-fg">{r.n}{unit ? ` ${unit}` : ""}</span>
           </div>
         </div>
       ))}
@@ -92,19 +121,19 @@ function Bars({ values }: { values: Record<string, unknown> }) {
 function Screens({ values }: { values: Record<string, unknown> }) {
   const { before, after } = pair(values);
   const cells = [
-    { key: "before", label: labelOf(before, "Before"), text: flat(before) || "Before", fill: "h-2 bg-danger" },
-    { key: "after", label: labelOf(after, "Now"), text: flat(after) || "Now", fill: "h-10 bg-accent" },
+    { key: "before", label: labelOf(before, "Before"), text: flat(before), fill: "h-1/5 bg-danger" },
+    { key: "after", label: labelOf(after, "After"), text: flat(after), fill: "h-4/5 bg-accent" },
   ];
   return (
-    <div data-draw="screens" className="flex w-full items-end justify-center gap-6">
+    <div data-draw="screens" className="grid w-full min-w-0 grid-cols-2 gap-4 self-stretch px-2">
       {cells.map((c) => (
-        <div key={c.key} className="flex flex-col items-center gap-1">
+        <div key={c.key} className="flex min-h-0 min-w-0 flex-col items-stretch gap-1">
           <span className="text-small text-faint">{c.label}</span>
           <div data-screen={c.key}
-            className="flex h-28 w-16 flex-col justify-end rounded-[10px] border border-control bg-surface p-1">
+            className="flex min-h-[120px] flex-1 flex-col justify-end rounded-[10px] border border-control bg-surface p-2">
             <div className={`w-full rounded-sm ${c.fill}`} />
           </div>
-          <span className="max-w-[7rem] truncate text-small text-fg">{c.text}</span>
+          <span className="truncate text-small text-fg">{c.text}</span>
         </div>
       ))}
     </div>
@@ -112,63 +141,65 @@ function Screens({ values }: { values: Record<string, unknown> }) {
 }
 
 function Steps({ values }: { values: Record<string, unknown> }) {
-  const steps = asList(values.steps ?? values.items ?? values.list).map((s, i) => flat(s) || `Step ${i + 1}`);
-  const shown = steps.length ? steps : ["Start", "Done"];
+  const steps = texts(values.steps ?? values.items ?? values.list);
   return (
-    <ol data-draw="steps" className="flex w-full flex-wrap items-center justify-center gap-1 px-1">
-      {shown.map((s, i) => (
-        <li key={`${s}-${i}`} className="flex items-center gap-1">
-          {i > 0 ? <span aria-hidden className="h-px w-4 bg-accent" data-step-link="" /> : null}
-          <span data-step={i + 1}
-            className="inline-flex min-h-7 items-center gap-1 rounded-full border border-control px-2 text-small text-fg">
-            <span className="font-mono text-accent">{i + 1}</span>
-            <span className="max-w-[8rem] truncate">{s}</span>
-          </span>
+    <ol data-draw="steps" className="flex w-full min-w-0 flex-col justify-center gap-2 self-stretch px-2">
+      {steps.map((s, i) => (
+        <li key={`${s}-${i}`} data-step={i + 1}
+          className="flex max-h-16 min-h-10 min-w-0 flex-1 items-center gap-3 rounded-full border border-control px-4 text-lead text-fg">
+          <span className="font-mono text-accent">{i + 1}</span>
+          <span className="min-w-0 flex-1 truncate">{s}</span>
         </li>
       ))}
     </ol>
   );
 }
 
-function AllowedRefused({ values }: { values: Record<string, unknown> }) {
-  const allowed = asList(values.allowed ?? values.allow).map(flat).filter(Boolean);
-  const refused = asList(values.refused ?? values.deny ?? values.blocked).map(flat).filter(Boolean);
+/** One side of allowed and refused: a large mark, the side's name, then the story's own entries. */
+function Side({ side, entries }: { side: "allowed" | "refused"; entries: string[] }) {
+  const ok = side === "allowed";
   return (
-    <div data-draw="allowed-refused" className="grid w-full grid-cols-2 gap-2 px-1">
-      <ul data-allowed="" className="space-y-1">
-        {(allowed.length ? allowed : ["allowed"]).map((x) => (
-          <li key={x} className="flex items-center gap-1 text-small text-fg">
-            <span aria-hidden className="text-accent">✓</span>{x}
-          </li>
-        ))}
-      </ul>
-      <ul data-refused="" className="space-y-1">
-        {(refused.length ? refused : ["refused"]).map((x) => (
-          <li key={x} className="flex items-center gap-1 text-small text-fg">
-            <span aria-hidden className="text-danger">✗</span>{x}
-          </li>
+    <div {...{ [`data-${side}`]: "" }}
+      className={`flex min-w-0 flex-col items-center justify-center gap-2 rounded-[10px] border px-3 py-4 ${
+        ok ? "border-accent/40 bg-accent/5" : "border-danger/40 bg-danger/5"}`}>
+      <span data-mark={side}
+        className={`flex h-14 w-14 shrink-0 items-center justify-center rounded-full border-2 text-[28px] leading-none ${
+          ok ? "border-accent text-accent" : "border-danger text-danger"}`}>
+        {ok ? "✓" : "✗"}
+      </span>
+      <span className={`font-mono text-small ${ok ? "text-accent" : "text-danger"}`}>{ok ? "Allowed" : "Refused"}</span>
+      <ul className="w-full min-w-0 space-y-1">
+        {entries.map((x, i) => (
+          <li key={`${x}-${i}`} className="break-words text-center text-title font-semibold text-fg">{x}</li>
         ))}
       </ul>
     </div>
   );
 }
 
-function ListStates({ values }: { values: Record<string, unknown> }) {
-  const raw = asList(values.items ?? values.rows ?? values.list ?? values.states);
-  const rows = (raw.length ? raw : Object.entries(values).map(([k, v]) => ({ label: k, state: v })))
-    .map((x, i) => {
-      const rec = asRecord(x);
-      if (rec) return { label: flat(rec.label ?? rec.name ?? rec.title) || `Item ${i + 1}`,
-        state: flat(rec.state ?? rec.status ?? rec.value) };
-      return { label: flat(x) || `Item ${i + 1}`, state: "" };
-    });
+function AllowedRefused({ values }: { values: Record<string, unknown> }) {
+  const allowed = texts(values.allowed ?? values.allow);
+  const refused = texts(values.refused ?? values.deny ?? values.blocked);
+  // A side the story does not hold is not drawn; the other takes the whole width.
+  const both = allowed.length > 0 && refused.length > 0;
   return (
-    <ul data-draw="list-states" className="w-full space-y-1 px-1">
+    <div data-draw="allowed-refused"
+      className={`grid w-full min-w-0 gap-3 self-stretch px-2 ${both ? "grid-cols-2" : "grid-cols-1"}`}>
+      {allowed.length ? <Side side="allowed" entries={allowed} /> : null}
+      {refused.length ? <Side side="refused" entries={refused} /> : null}
+    </div>
+  );
+}
+
+function ListStates({ values }: { values: Record<string, unknown> }) {
+  const rows = rowsOf(values);
+  return (
+    <ul data-draw="list-states" className="flex w-full min-w-0 flex-col justify-center gap-2 self-stretch px-2">
       {rows.map((r, i) => (
         <li key={`${r.label}-${i}`} data-row={i + 1}
-          className="flex min-w-0 items-center justify-between gap-2 rounded-[7px] border border-line-2 bg-bg px-2 py-1">
-          <span className="truncate text-small text-fg">{r.label}</span>
-          <span className="shrink-0 font-mono text-small text-accent">{r.state}</span>
+          className="flex max-h-16 min-h-11 min-w-0 flex-1 items-center justify-between gap-2 rounded-[7px] border border-line-2 bg-bg px-3 py-2">
+          <span className="truncate text-body text-fg">{r.label}</span>
+          {r.state ? <span className="shrink-0 font-mono text-small text-accent">{r.state}</span> : null}
         </li>
       ))}
     </ul>
@@ -176,29 +207,28 @@ function ListStates({ values }: { values: Record<string, unknown> }) {
 }
 
 function PageOutline({ values }: { values: Record<string, unknown> }) {
-  const outline = asList(values.outline ?? values.sections ?? values.headings ?? values.items)
-    .map(flat).filter(Boolean);
-  const heads = outline.length ? outline : ["Outline"];
-  const body = flat(values.body ?? values.title ?? values.page) || heads[0];
+  const heads = texts(values.outline ?? values.sections ?? values.headings ?? values.items);
+  const body = flat(values.body ?? values.title ?? values.page);
   return (
-    <div data-draw="page-outline" className="flex h-32 w-full overflow-hidden rounded-[9px] border border-line bg-surface">
-      <ol data-outline="" className="w-1/3 space-y-1 border-r border-line-2 p-2">
+    <div data-draw="page-outline" className="flex min-h-[160px] w-full min-w-0 self-stretch overflow-hidden rounded-[9px] border border-line bg-surface">
+      <ol data-outline="" className="w-1/3 space-y-2 border-r border-line-2 p-4">
         {heads.map((h, i) => (
-          <li key={`${h}-${i}`} className={`truncate text-small ${i === 0 ? "text-accent" : "text-faint"}`}>{h}</li>
+          <li key={`${h}-${i}`} className={`truncate text-body ${i === 0 ? "text-accent" : "text-faint"}`}>{h}</li>
         ))}
       </ol>
-      <div className="flex min-w-0 flex-1 flex-col gap-1 p-2">
-        <span className="truncate text-small font-semibold text-fg">{body}</span>
-        <span className="h-1 w-4/5 rounded-sm bg-fg-2" />
-        <span className="h-1 w-full rounded-sm bg-line-2" />
-        <span className="h-1 w-3/4 rounded-sm bg-line-2" />
+      <div className="flex min-w-0 flex-1 flex-col gap-2.5 p-4">
+        {body ? <span className="truncate text-lead font-semibold text-fg">{body}</span> : null}
+        <span className="h-2 w-4/5 rounded-sm bg-fg-2" />
+        {["w-full", "w-3/4", "w-full", "w-5/6", "w-2/3"].map((w, i) => (
+          <span key={i} className={`h-2 rounded-sm bg-line-2 ${w}`} />
+        ))}
       </div>
     </div>
   );
 }
 
 function Drawing({ picture }: { picture: Picture }) {
-  const values = picture.values ?? {};
+  const values = asRecord(picture.values) ?? {};
   switch (picture.template) {
     case "before_after_bars": return <Bars values={values} />;
     case "before_after_screens": return <Screens values={values} />;
@@ -210,10 +240,11 @@ function Drawing({ picture }: { picture: Picture }) {
 }
 
 export function ReleaseStoryPicture({ picture }: { picture: Picture }) {
+  if (!pictureUsable(picture)) return null;
   const text = describePicture(picture);
   return (
-    <figure data-testid="story-picture" data-template={picture.template} className="m-0 w-full">
-      <div aria-hidden className="flex h-[168px] w-full items-center justify-center rounded-[8px] bg-bg p-2">
+    <figure data-testid="story-picture" data-template={picture.template} className="m-0 flex w-full min-w-0 flex-col">
+      <div aria-hidden data-picture-area="" className="flex min-h-[220px] w-full flex-1 items-center justify-center rounded-[8px] bg-bg p-3">
         <Drawing picture={picture} />
       </div>
       <figcaption className="sr-only" data-testid="story-picture-text">{text}</figcaption>

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -16,13 +16,25 @@ const base: Project = {
   credential_id: null, model_override: "",
 };
 const projectLinkPage = vi.fn();
+const myMemberships = vi.fn(async () => [] as { project_id: string; role: string }[]);
+const projectLinks = vi.fn(async () => ({ results: [] as unknown[] }));
+const putLinkActions = vi.fn(async () => ({}));
+const answerLinkClause = vi.fn(async () => ({ settled: false, picks: [] as { user_id: string; user: string; chosen_side: "from" | "to" }[] }));
+const linkNegotiation = vi.fn(async (): Promise<unknown> => { throw new Error("none"); });
+const signLinkContract = vi.fn(async () => ({}));
 
 vi.mock("@/lib/api", () => ({
   setActiveProjectId: vi.fn(),
   api: {
     projects: vi.fn(async () => [base]),
     projectsIncludingArchived: vi.fn(async () => [base]),
-    myMemberships: vi.fn(async () => []),
+    myMemberships: () => myMemberships(),
+    projectLinks: () => projectLinks(),
+    putLinkActions: (...a: unknown[]) => (putLinkActions as (...x: unknown[]) => unknown)(...a),
+    answerLinkClause: (...a: unknown[]) => (answerLinkClause as (...x: unknown[]) => unknown)(...a),
+    linkNegotiation: () => linkNegotiation(),
+    signLinkContract: (...a: unknown[]) => (signLinkContract as (...x: unknown[]) => unknown)(...a),
+    sendBackLinkContract: vi.fn(async () => ({})),
     config: vi.fn(async () => ({ hosted_mode: false })),
     projectLinkPage: (...a: unknown[]) => projectLinkPage(...a),
   },
@@ -83,7 +95,18 @@ function renderPage(p: LinkPage) {
   );
 }
 
-beforeEach(() => projectLinkPage.mockReset());
+beforeEach(() => {
+  projectLinkPage.mockReset();
+  putLinkActions.mockClear();
+  answerLinkClause.mockClear();
+  answerLinkClause.mockImplementation(async () => ({ settled: false, picks: [] }));
+  linkNegotiation.mockReset();
+  linkNegotiation.mockImplementation(async () => { throw new Error("none"); });
+  signLinkContract.mockReset();
+  signLinkContract.mockImplementation(async () => ({}));
+  myMemberships.mockImplementation(async () => []);
+  projectLinks.mockImplementation(async () => ({ results: [] }));
+});
 afterEach(() => cleanup());
 
 describe("Link page (GRPH-3678)", () => {
@@ -148,5 +171,103 @@ describe("Link page (GRPH-3678)", () => {
     expect(await screen.findByTestId("link-now")).toHaveTextContent("linked_no_contract");
     expect(within(screen.getByTestId("link-steps")).getAllByRole("listitem")).toHaveLength(1);
     expect(screen.queryByTestId("link-clauses")).toBeNull();
+  });
+});
+
+const row = (action: string, on: boolean, can: boolean) => ({
+  action, words: action, on, can_turn_on: can && !on, can_turn_off: can && on, held_off_by_rule: null });
+const ACTIONS = ["read_prds", "read_tickets", "read_specs", "open_prds", "open_tickets", "wait_on_tickets", "edit_prds", "edit_tickets"];
+const actionState = (on: string[], can: (a: string) => boolean) => ({
+  forward: ACTIONS.map((a) => row(a, on.includes(a), can(a))),
+  back: ACTIONS.map((a) => row(a, false, can(a))),
+});
+
+describe("Link page actions (GRPH-3679)", () => {
+  it("turning an action off saves it; a switch the person may not change is disabled", async () => {
+    myMemberships.mockImplementation(async () => [{ project_id: "core", role: "owner" }]);
+    projectLinks.mockImplementation(async () => ({ results: [{ id: "l1", actions: actionState(
+      ["read_prds", "read_tickets"], (a) => a !== "read_tickets") }] }));
+    renderPage(page("in_force", { contract: { id: "c", version: 1, signed: true } }));
+    const sec = await screen.findByTestId("link-actions-section");
+    fireEvent.click(within(sec).getByText(/What agents can do/));
+    await waitFor(() => expect(screen.getByTestId("link-actions-summary")).toHaveTextContent("2 of 16 on"));
+    expect(screen.getByTestId("switch-read_tickets-forward")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("switch-read_prds-forward"));
+    await waitFor(() => expect(putLinkActions).toHaveBeenCalledWith("l1", "forward", ["read_tickets"]));
+  });
+
+  it("a person who owns neither project sees no buttons", async () => {
+    renderPage(page("ready_to_sign"));
+    expect(await screen.findByTestId("link-read-only")).toHaveTextContent("An owner");
+    expect(screen.queryByRole("button", { name: /Sign version|Send back|Choose/ })).toBeNull();
+  });
+
+  it("the agents' question is answered from the page", async () => {
+    myMemberships.mockImplementation(async () => [{ project_id: "core", role: "owner" }, { project_id: "other", role: "owner" }]);
+    const c = { id: 2, position: 2, text: "Report weekly", state: "needs_person" as const, accepted_by: [],
+      turns: [turn(3, "from", "propose", "Report weekly", "visibility"), turn(4, "to", "counter", "Report monthly")] };
+    renderPage(page("needs_person", { clauses: [c] }));
+    fireEvent.click(await screen.findByRole("button", { name: "Choose LEDG's" }));
+    await waitFor(() => expect(answerLinkClause).toHaveBeenCalledWith("l1", { clause_id: 2, option: "to" }));
+    expect(screen.getByTestId("question-card-to")).toHaveTextContent("Report monthly");
+    fireEvent.change(screen.getByLabelText("Or tell both agents what to do"), { target: { value: "Fortnightly" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send to both" }));
+    await waitFor(() => expect(answerLinkClause).toHaveBeenCalledWith("l1", { clause_id: 2, text: "Fortnightly" }));
+  });
+
+  it("names who chose a position from the answer's picks", async () => {
+    myMemberships.mockImplementation(async () => [{ project_id: "core", role: "owner" }]);
+    answerLinkClause.mockImplementation(async () => ({
+      settled: false, picks: [{ user_id: "u1", user: "Ana", chosen_side: "from" as const }],
+    }));
+    const c = { id: 2, position: 2, text: "Report weekly", state: "needs_person" as const, accepted_by: [],
+      turns: [turn(3, "from", "propose", "Report weekly", "visibility"), turn(4, "to", "counter", "Report monthly")] };
+    renderPage(page("needs_person", { clauses: [c] }));
+    fireEvent.click(await screen.findByRole("button", { name: "Choose CORE's" }));
+    expect(await screen.findByTestId("question-chosen-from")).toHaveTextContent("Chosen by Ana");
+  });
+
+  it("shows the missing action switch, or who can turn it on", async () => {
+    myMemberships.mockImplementation(async () => [{ project_id: "core", role: "owner" }]);
+    projectLinks.mockImplementation(async () => ({ results: [{ id: "l1", actions: actionState(
+      ["read_prds"], () => true), forward_actions: ["read_prds"], back_actions: [] }] }));
+    const c = { id: 2, position: 2, text: "Open a ticket", state: "needs_person" as const, accepted_by: [],
+      needed_action: "open_tickets",
+      turns: [turn(3, "from", "propose", "Open a ticket"), turn(4, "to", "refuse", "", "needs open tickets")] };
+    renderPage(page("needs_person", { clauses: [c], link: { id: "l1", from_project_id: "core", to_project_id: "other",
+      forward_actions: ["read_prds"], back_actions: [] } as unknown as LinkPage["link"] }));
+    expect(await screen.findByTestId("question-missing-action")).toHaveTextContent("Open tickets");
+    const turnOn = await screen.findByRole("button", { name: "Turn on Open tickets" });
+    await waitFor(() => expect(turnOn).not.toBeDisabled());
+    fireEvent.click(turnOn);
+    await waitFor(() => expect(putLinkActions).toHaveBeenCalled());
+  });
+
+  it("still shows the clauses when the links list has no results", async () => {
+    projectLinks.mockImplementation(async () => [{ id: "core" }] as unknown as { results: unknown[] });
+    renderPage(page("negotiating"));
+    await waitFor(() => expect(projectLinks).toHaveBeenCalled());
+    expect(await screen.findByTestId("link-actions-section")).toBeInTheDocument();
+    expect(screen.getByTestId("link-clauses")).toBeVisible();
+    expect(screen.getByTestId("link-agent-dots")).toBeVisible();
+  });
+
+  it("signs the next version, and a refused sign shows the new text and the change", async () => {
+    myMemberships.mockImplementation(async () => [{ project_id: "core", role: "owner" }]);
+    const first = { id: "n1", link_id: "l1", state: "ready_to_sign", send_back_note: "",
+      clauses: [{ id: 1, position: 1, text: "Pay in 30 days", state: "agreed" }],
+      contract_hash: "h1", signatures: [], needs_signature_from: ["core", "other"], changed_since_signed: [] };
+    const next = { ...first, contract_hash: "h2",
+      clauses: [{ id: 1, position: 1, text: "Pay in 45 days", state: "agreed" }] };
+    linkNegotiation.mockImplementation(async () => first);
+    signLinkContract.mockImplementation(async () => {
+      linkNegotiation.mockImplementation(async () => next);
+      throw new Error("the contract changed since you were shown it; read it again");
+    });
+    renderPage(page("ready_to_sign", { contract: { id: "c", version: 3, signed: true } }));
+    fireEvent.click(await screen.findByRole("button", { name: "Sign version 4" }));
+    expect(await screen.findByTestId("signing-refused")).toHaveTextContent("changed");
+    expect(screen.getByTestId("signing-text")).toHaveTextContent("Pay in 45 days");
+    expect(screen.getByTestId("signing-refused-changes")).toHaveTextContent("Pay in 30 days");
   });
 });

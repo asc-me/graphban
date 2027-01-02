@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type ProjectLinkAsk, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type LinkAnswerBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type ProjectLinkAsk, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -2162,6 +2162,57 @@ export function useLinkPage(linkId: string) {
       const s = q.state.data?.state;
       return s === "negotiating" || s === "nothing_to_agree" ? 3000 : 30000;
     },
+  });
+}
+
+const refreshLink = (qc: ReturnType<typeof useQueryClient>, linkId: string) =>
+  Promise.all([
+    qc.invalidateQueries({ queryKey: ["link-page", linkId] }),
+    qc.invalidateQueries({ queryKey: ["link-negotiation", linkId] }),
+    qc.invalidateQueries({ queryKey: ["project-links"] }),
+  ]);
+
+/** The text to sign, its hash, and what changed since this person last signed (GRPH-3679). */
+export function useLinkNegotiation(linkId: string, enabled = true) {
+  return useQuery({
+    queryKey: ["link-negotiation", linkId],
+    queryFn: () => api.linkNegotiation(linkId),
+    enabled: !!linkId && enabled,
+    retry: false,
+  });
+}
+
+export function useSignLinkContract(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (hash: string) => api.signLinkContract(linkId, hash),
+    // A refused signature still refetches: the page then shows the text as it is now.
+    onSettled: () => refreshLink(qc, linkId),
+  });
+}
+
+export function useSendBackLinkContract(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (note: string) => api.sendBackLinkContract(linkId, note),
+    onSettled: () => refreshLink(qc, linkId),
+  });
+}
+
+export function useAnswerLinkClause(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: LinkAnswerBody) => api.answerLinkClause(linkId, body),
+    onSettled: () => { void refreshLink(qc, linkId); void qc.invalidateQueries({ queryKey: ["triage-feed"] }); },
+  });
+}
+
+export function usePutLinkActions(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ direction, actions }: { direction: "forward" | "back"; actions: string[] }) =>
+      api.putLinkActions(linkId, direction, actions),
+    onSettled: () => refreshLink(qc, linkId),
   });
 }
 

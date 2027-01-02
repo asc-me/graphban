@@ -48,6 +48,7 @@ function answer(path: string): unknown {
   if (path === "/api/auth/me/memberships") return [];
   if (path === "/api/config") return { hosted_mode: false };
   if (path === "/api/project-links/l1") return linkPage();
+  if (/^\/api\/projects\/[^/]+\/links$/.test(path)) return { results: [] };
   if (path.startsWith("/api/projects")) return PROJECTS;
   return null;
 }
