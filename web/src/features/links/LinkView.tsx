@@ -138,7 +138,7 @@ function ActionsSection({ page, canSee }: { page: LinkPage; canSee: boolean }) {
   };
   return (
     <details data-testid="link-actions-section" className="rounded-[11px] border border-line-2 bg-surface-2 p-3">
-      <summary className="cursor-pointer text-[14px] font-medium text-fg">
+      <summary className="cursor-pointer text-body font-medium text-fg">
         What agents can do <span className="text-muted" data-testid="link-actions-summary">{on} of {total} on</span>
       </summary>
       <div className="mt-3 space-y-2">

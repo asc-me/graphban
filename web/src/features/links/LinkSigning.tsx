@@ -45,7 +45,7 @@ export function LinkSigning({
   const noteBox = (label: string, send: (n: string) => void) => (
     <div className="space-y-1.5">
       <textarea aria-label={label} value={note} onChange={(e) => setNote(e.target.value)} rows={3}
-        className="w-full rounded-md border border-line-2 bg-surface p-2 text-[13px] text-fg" />
+        className="w-full rounded-md border border-control bg-surface p-2 text-[13px] text-fg" />
       <Button type="button" size="sm" disabled={pending || !note.trim()}
         onClick={() => { send(note.trim()); setNote(""); setBox(null); }}>
         Send

@@ -71,10 +71,10 @@ export function LinkQuestion({
           return (
             <div key={c.side} data-testid={`question-card-${c.side}`} className="space-y-1.5 rounded-md border border-line-2 p-3">
               <div className="font-mono text-[11.5px] uppercase tracking-[0.07em] text-muted">{c.tag}</div>
-              <p className="text-[14px] text-fg">{c.text}</p>
-              {c.why && <p className="text-[12.5px] text-muted">Why: {c.why}</p>}
+              <p className="text-body text-fg">{c.text}</p>
+              {c.why && <p className="text-small text-muted">Why: {c.why}</p>}
               {c.chosenBy && (
-                <p className="text-[12.5px] text-fg-2" data-testid={`question-chosen-${c.side}`}>
+                <p className="text-small text-fg-2" data-testid={`question-chosen-${c.side}`}>
                   Chosen by {c.chosenBy}. The owner of {o?.tag} is still to answer.
                 </p>
               )}
@@ -108,7 +108,7 @@ export function LinkQuestion({
         <div className="space-y-1.5">
           <label htmlFor="question-text" className="text-[13px] font-medium text-fg">Or tell both agents what to do</label>
           <textarea id="question-text" value={text} onChange={(e) => setText(e.target.value)} rows={3}
-            className="w-full rounded-md border border-line-2 bg-surface p-2 text-[13px] text-fg" />
+            className="w-full rounded-md border border-control bg-surface p-2 text-[13px] text-fg" />
           <Button type="button" size="sm" disabled={pending || !text.trim()} onClick={() => onText(text.trim())}>
             Send to both
           </Button>
