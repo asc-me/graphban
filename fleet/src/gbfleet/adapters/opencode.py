@@ -28,6 +28,13 @@ somebody picks this harness, and an isolated config directory would lose them.
 A config that cannot be read refuses the spawn, when the vendor is resolved and again at
 each launch, because a drain resolves once and launches for hours: "no servers found" and
 "could not look" are different answers, and the second one hands a child somebody's mail.
+
+**One data directory per child (GRPH-3801).** Every OpenCode process otherwise opens the
+same `~/.local/share/opencode/opencode.db`, and SQLite's writer lock let one child's run
+kill another's. Each launch gets a private `XDG_DATA_HOME` (removed with its worktree) and
+a link to the operator's `auth.json`, so its sign-in and provider settings still work
+without a shared database. A database lock error is reported as `OpenCode's database was
+locked`, not as a generic exit 1.
 """
 
 from __future__ import annotations
@@ -47,6 +54,56 @@ from . import Adapter, AdapterUnavailable, Support, Tuning, default_exit_meaning
 #: Inline config. It outranks the file `OPENCODE_CONFIG` names.
 INLINE = "OPENCODE_CONFIG_CONTENT"
 CONFIG_TIMEOUT = 30
+DATA_HOME = "XDG_DATA_HOME"
+
+
+def operator_data_dir() -> Path:
+    """The person's OpenCode data directory: where `auth.json` and the shared DB live."""
+    raw = os.environ.get(DATA_HOME, "").strip()
+    base = Path(raw) if raw else Path.home() / ".local" / "share"
+    return base / "opencode"
+
+
+def seed_sign_in(data_dir: Path) -> None:
+    """Let a child with its own data directory still find the person's OpenCode sign-in.
+
+    The sign-in is `auth.json` in the operator's data directory. It is linked, not copied,
+    so no key is copied into the worktree, the logs or the command line. A platform that
+    will not make the link falls back to a private copy in the child's temp directory.
+    """
+    source = operator_data_dir() / "auth.json"
+    if not source.is_file():
+        return
+    target = data_dir / "auth.json"
+    try:
+        target.symlink_to(source)
+        return
+    except OSError:
+        pass
+    try:
+        content = source.read_bytes()
+    except OSError:
+        return
+    try:
+        target.write_bytes(content)
+        os.chmod(target, 0o600)
+    except OSError:
+        pass
+
+
+def child_data_home() -> Path:
+    """A fresh XDG_DATA_HOME for one child, carrying the person's sign-in but not their DB.
+
+    Two children started at once used to open the same `~/.local/share/opencode/opencode.db`,
+    and SQLite's writer lock let one kill the other's run (GRPH-3801). Each child gets its
+    own `XDG_DATA_HOME`, so its session database is its own file; provider settings still
+    come from the operator's config directory and `OPENCODE_CONFIG_CONTENT`.
+    """
+    root = Path(tempfile.mkdtemp(prefix="gbfleet-opencode-data-"))
+    app = root / "opencode"
+    app.mkdir(parents=True, exist_ok=True)
+    seed_sign_in(app)
+    return root
 
 #: Appended to the instruction on stdin (GRPH-3721). `opencode run` ends when the model ends
 #: its turn, so a child that leaves background work running and stops has left the item
@@ -235,6 +292,32 @@ def cancelled_input_name(stdout: str) -> str:
     return name if seen else ""
 
 
+#: The JSON error event OpenCode 2.7.0 gives for a SQLite lock: SQLite reports
+#: `database is locked`, effect maps it to LockTimeoutError, and the run prints only the
+#: SQL reason message. Another spelling may carry the cause through; both are measured/
+#: accepted here.
+_LOCK_MESSAGES = ("failed to execute statement", "database is locked", "locktimeouterror")
+
+
+def database_locked(stdout: str) -> bool:
+    """Whether OpenCode's recorded error event says a database lock stopped the run.
+
+    The recorded event from the 2027-01-02 incident (GRPH-3801) is an `error` event whose
+    message is `Failed to execute statement`: SQLite's own cause is in OpenCode's log, not
+    the event. A message naming the lock directly is accepted too.
+    """
+    for event in _events(stdout):
+        if event.get("type") != "error":
+            continue
+        error = event.get("error")
+        if not isinstance(error, dict):
+            continue
+        message = " ".join(str(error.get("message") or "").split()).lower()
+        if any(needle in message for needle in _LOCK_MESSAGES):
+            return True
+    return False
+
+
 class OpenCode(Adapter):
     name = "opencode"
     vendor = "opencode"
@@ -334,7 +417,7 @@ class OpenCode(Adapter):
         Empty when `exit_meaning` already named the cancelled input, so the attempt does not
         say the same thing twice.
         """
-        if code == 1 and cancelled_input_name(stdout):
+        if code == 1 and (cancelled_input_name(stdout) or database_locked(stdout)):
             return ""
         for event in reversed(_events(stdout)):
             error = event.get("error")
@@ -347,6 +430,8 @@ class OpenCode(Adapter):
             cancelled = cancelled_input_name(stdout)
             if cancelled:
                 return f"cancelled a request for input: {cancelled}"
+            if database_locked(stdout):
+                return "OpenCode's database was locked"
             return "could not run (exit 1: the JSON `error` event says why)"
         return default_exit_meaning(code)
 
@@ -360,7 +445,9 @@ class OpenCode(Adapter):
         inline = inline_without_mcp(os.environ.get(INLINE, ""))
         providers = operator_providers()
         seat_file = self.seat_path(tree.path)
-        env = {"OPENCODE_CONFIG": str(seat_file), "OPENCODE_DISABLE_PROJECT_CONFIG": "1"}
+        data_dir = child_data_home()
+        env = {"OPENCODE_CONFIG": str(seat_file), "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
+               DATA_HOME: str(data_dir)}
         if inline:
             env[INLINE] = inline
         config = self.seat_config(seat, inherited)
@@ -378,4 +465,5 @@ class OpenCode(Adapter):
             instruction="",
             stdin_file=with_turn_clause(instruction_file),
             env=env,
+            data_dir=data_dir,
         )
