@@ -15,6 +15,15 @@ from tests.test_spec_causes import (SPEC_DRAWS_API, _live_spec, _mapped,  # noqa
 GAP = {"project_id": None, "kind": "part", "key": "app:web"}
 
 
+@pytest.fixture(autouse=True)
+def _typed_items(monkeypatch):
+    """This file runs with the task-type check on (as production does), so the borrowed
+    item helper files a typed task."""
+    from tests import test_spec_causes as borrowed
+
+    monkeypatch.setattr(borrowed, "_item", lambda *a, **kw: _item(*a, kind="chore", **kw))
+
+
 @pytest.fixture
 def gap(client, auth, key, proj, db, monkeypatch):
     """A live spec, a traced web part with no mention anywhere: a possible PRD gap."""

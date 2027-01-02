@@ -305,6 +305,7 @@ KIND_GATE_FILES = frozenset({
     "test_request_triage_actions.py",   # requests.accept_request
     "test_runs_api.py",
     "test_shard_refresh_item.py",       # the shard-weight filing
+    "test_spec_cause_decisions.py",     # spec_causes files a prompt issue from a confirmed cause
     "test_spec_review_details.py",      # spec_reviews' security fix
     "test_spec_reviews.py",
     "test_triage_console_wire.py",      # triage accept, routed requests

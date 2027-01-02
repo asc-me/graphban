@@ -73,7 +73,7 @@ export function SpecCauseTag({ cause, actions }: { cause: SpecCause; actions?: C
 
   return (
     <div className="mt-2" data-testid="cause" data-cause={cause.cause}>
-      <button type="button" className="rounded border border-line-3 px-1.5 py-0.5 text-[10.5px] text-fg-2" aria-expanded={open}
+      <button type="button" className="rounded border border-control px-1.5 py-0.5 text-[10.5px] text-fg-2" aria-expanded={open}
         onClick={() => setOpen((o) => !o)} data-testid="cause-tag">{cause.tag}</button>
       {confirmed && <span className="ml-2 text-small text-muted" data-testid="cause-confirmed">Confirmed by a person{d?.filed_item_id ? ` · filed as ${d.filed_item_id}` : ""}</span>}
       {open && (
@@ -90,8 +90,8 @@ export function SpecCauseTag({ cause, actions }: { cause: SpecCause; actions?: C
           {offer && actions && !sent && (
             <div className="mt-2 rounded-[10px] border border-line-2 p-3" data-testid="cause-report">
               <p className="text-small">This reads like an instruction from a Graphban skill. Read what will be sent to Graphban, change it if you like, then send it.</p>
-              <input className="mt-2 w-full rounded border border-line-2 px-2 py-1" aria-label="Report title" value={title} onChange={(e) => setTitle(e.target.value)} />
-              <textarea className="mt-2 w-full rounded border border-line-2 px-2 py-1" rows={6} aria-label="Report text" value={detail} onChange={(e) => setDetail(e.target.value)} />
+              <input className="mt-2 w-full rounded border border-control px-2 py-1" aria-label="Report title" value={title} onChange={(e) => setTitle(e.target.value)} />
+              <textarea className="mt-2 w-full rounded border border-control px-2 py-1" rows={6} aria-label="Report text" value={detail} onChange={(e) => setDetail(e.target.value)} />
               <div className="mt-2 flex gap-2">
                 <Button size="sm" disabled={busy} data-testid="cause-send-report" onClick={() => run(async () => { await actions.report(cause.gap, title, detail); setSent(true); })}>Send to Graphban</Button>
                 <Button size="sm" variant="ghost" disabled={busy} data-testid="cause-file-here" onClick={() => file(true)}>File it here instead</Button>
