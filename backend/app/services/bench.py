@@ -421,6 +421,15 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
             raise AttemptRefused(f"run for {o['task_id']} must be a positive integer", status=422)
         entry = {"task_id": o["task_id"], "outcome": o["outcome"], "capabilities": caps,
                  "tokens": tokens, "wall_seconds": wall}
+        # Compare groups by size_band (GRPH-3701). Dropping it here made every stored
+        # outcome read back without a band, so `gbfleet bench compare` showed one `?` row.
+        band = o.get("size_band")
+        if band is not None and band != "":
+            if not isinstance(band, str) or len(band) > 32:
+                raise AttemptRefused(
+                    f"size_band for {o['task_id']} must be a string of at most 32 characters",
+                    status=422)
+            entry["size_band"] = band
         if run_no > 1 or o.get("run") is not None:
             entry["run"] = run_no
         leaves = _leaves(o["task_id"], o.get("leaves"))

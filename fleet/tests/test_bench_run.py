@@ -149,6 +149,8 @@ def test_e2e_two_tasks_outcomes_match_the_fake_adapter(repo, tmp_path):
     assert got == {"good": "check_green", "idle": "no_branch"}
     assert server.posted["run_id"] == "bnr_1"
     assert seen["good"]["code"] == "C-good"
+    assert {o["task_id"]: o["size_band"] for o in server.posted["outcomes"]} == {
+        "good": "S", "idle": "S"}
 
 
 def test_repeats_record_one_outcome_per_run_of_each_task(repo, tmp_path):

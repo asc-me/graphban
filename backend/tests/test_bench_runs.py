@@ -79,6 +79,19 @@ def test_unreported_tokens_are_null_never_zero(client, env):
     assert out["tokens"] is None and out["wall_seconds"] is None
 
 
+def test_posted_size_band_is_stored_and_read_back(client, env):
+    """GRPH-3701: compare groups by size_band, so a posted band must survive storage."""
+    r = _post(client, env, outcomes=[
+        {"task_id": "t1", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+        {"task_id": "t2", "outcome": "check_red", "capabilities": ["A1"], "size_band": "L"}])
+    assert r.status_code == 201, r.text
+    posted = {o["task_id"]: o.get("size_band") for o in r.json()["outcomes"]}
+    assert posted == {"t1": "S", "t2": "L"}
+    listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+    stored = {o["task_id"]: o.get("size_band") for o in listed["results"][0]["outcomes"]}
+    assert stored == {"t1": "S", "t2": "L"}
+
+
 def _seed_telemetry(proj):
     """Finished attempts for the same vendor+model+capability the baseline names, so a
     post that leaked into telemetry or a rate would land in exactly these cells."""

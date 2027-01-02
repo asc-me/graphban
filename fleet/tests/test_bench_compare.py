@@ -79,3 +79,22 @@ def test_compare_shows_size_capability_and_points_below_sonnet():
     assert "S: 1/2 | 2/2" in out and "L: 0/2 | 2/2" in out
     assert "B7: 1/4 | 4/4" in out
     assert "75.0 points below Sonnet" in out
+
+
+def test_compare_groups_stored_outcomes_that_kept_size_band():
+    """The server view is what compare reads. Outcomes without size_band collapse to `?`."""
+    def stored(model, bands):
+        outs = [{"task_id": f"t{i}", "run": 1, "size_band": band, "capabilities": ["B7"],
+                 "outcome": "check_green" if i == 0 else "check_red"}
+                for i, band in enumerate(bands)]
+        return {"id": "x" + model, "run_id": model, "vendor": "v", "model": model,
+                "suite_id": "s", "suite_version": "1", "outcomes": outs}
+
+    out = "\n".join(c.compare(stored("small", ["S", "L"]), stored("sonnet", ["S", "L"])))
+    assert "S: 1/1 | 1/1" in out and "L: 0/1 | 0/1" in out
+    assert "?: " not in out
+    dropped = stored("small", ["S", "L"])
+    for o in dropped["outcomes"]:
+        o.pop("size_band")
+    lost = "\n".join(c.compare(dropped, stored("sonnet", ["S", "L"])))
+    assert "?: 1/2 |" in lost
