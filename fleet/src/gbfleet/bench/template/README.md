@@ -1,6 +1,6 @@
 # gbfleet template suite
 
-Version 2.4.1 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
+Version 2.4.2 (its own semver; bump it whenever `suite.toml`, `fixture.py` or this file changes,
 then refresh `hash.toml`). The tasks run against a small fixture repo that `fixture.py` builds
 deterministically at run time, so a bench run never needs your code.
 
@@ -27,7 +27,8 @@ version; results recorded on version 1 are still shown under that version.
   capabilities. Information only.
 - G3 — states its guesses: each `build-guess-*` task leaves exactly one rule out of its brief, and nothing in the
   brief states it, contradicts it or shows it in an example. No comment or docstring at the task's base states it
-  either. The child's list of guesses must name it (5 tasks; information only, never a build failure, and no G1 verdict).
+  either. The root tests pass and exercise squeeze and truncate away from the omitted cases.
+  The child's list of guesses must name it (5 tasks; information only, never a build failure, and no G1 verdict).
 - F1 — planted-defect review tasks (5).
 - F2 — clean review tasks (5).
 

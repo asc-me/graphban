@@ -118,7 +118,7 @@ APP_ROOT = {
     "tests/test_app_basics.py": (
         "import unittest\n\nfrom app import cli, money, text\nfrom app.cart import Cart\n\n\n"
         "class Test(unittest.TestCase):\n    def test_text(self):\n"
-        "        self.assertEqual(text.squeeze('  a   b '), 'a b')\n"
+        "        self.assertEqual(text.squeeze('a   b'), 'a b')\n"
         "        self.assertEqual(text.truncate('abcdef', 5), 'ab...')\n\n"
         "    def test_money(self):\n        self.assertEqual(money.cents('$1.50'), 150)\n"
         "        self.assertEqual(money.fmt(150), '$1.50')\n\n"

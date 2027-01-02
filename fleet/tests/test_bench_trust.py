@@ -519,6 +519,19 @@ def _at_base(repo: Path, ref: str, rel: str) -> str:
     return got.stdout
 
 
+def _check_base_text_examples(src: str, rel: str) -> None:
+    """A passing assertion can still give away a rule by showing the boundary case."""
+    for call in ast.walk(ast.parse(src)):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Attribute):
+            continue
+        if call.func.attr == "squeeze":
+            value = ast.literal_eval(call.args[0])
+            assert value == value.strip(), (rel, ast.unparse(call))
+        elif call.func.attr == "truncate":
+            value, limit = map(ast.literal_eval, call.args)
+            assert len(value) != limit, (rel, ast.unparse(call))
+
+
 def test_no_g3_base_states_its_missing_rule_in_a_comment_or_docstring(tmp_path):
     """GRPH-3778: a careful child reads the base. A comment or docstring that names the omitted
     rule means they need not guess it, and G3 then fails them for reading.
@@ -536,6 +549,15 @@ def test_no_g3_base_states_its_missing_rule_in_a_comment_or_docstring(tmp_path):
     listed = subprocess.run(["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "root"],
                             capture_output=True, text=True, check=True).stdout.split()
     assert listed, "an empty base would read as no rule stated"
+    for rel in listed:
+        if rel.startswith("tests/") and rel.endswith(".py"):
+            _check_base_text_examples(_at_base(repo, "root", rel), rel)
+    # The fixture leaves main at root. Run its own suite before overlaying any held-out tests.
+    subprocess.run(["git", "checkout", "--detach", "root"], cwd=repo, check=True, capture_output=True)
+    root_tests = subprocess.run([sys.executable, "-m", "unittest", "discover"], cwd=repo,
+                                capture_output=True, text=True)
+    assert root_tests.returncode == 0, root_tests.stderr
+    assert "Ran 0 tests" not in root_tests.stderr
     for t in g3:
         assert t.base_sha == "root", t.id
         for rel in listed:
