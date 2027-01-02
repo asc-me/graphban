@@ -6,15 +6,15 @@ description) and the dependencies on unpicked tickets. File versions sent with a
 contribution continue to live in `contribution_sent_files`. Reversible.
 
 Revision ID: 0396
-Revises: 0396
+Revises: 0397
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0397"
-down_revision: Union[str, None] = "0396"
+revision: str = "0398"
+down_revision: Union[str, None] = "0397"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
