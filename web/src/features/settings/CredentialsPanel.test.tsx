@@ -257,6 +257,39 @@ describe("CredentialsPanel", () => {
     expect(await screen.findByText(/connection refused/)).toBeInTheDocument();
   });
 
+  it("shows the reason on a PENDING credential after Test connection (GRPH-3751)", async () => {
+    // A preloaded last_error would pass with a broken click or a refresh that never
+    // re-reads. Start empty, click, and assert the pending card then shows the reason
+    // the retry returned.
+    const reason = "https://x/v1 is not an Ollama server. Use the type Custom (OpenAI-compat).";
+    state.credentials = [cred({
+      kind: "ollama",
+      state: "pending_validation",
+      last_error: "",
+      base_url: "https://x/v1",
+    })];
+    retryCredential.mockImplementationOnce(async () => {
+      state.credentials = [cred({
+        kind: "ollama",
+        state: "pending_validation",
+        last_error: reason,
+        base_url: "https://x/v1",
+      })];
+      return {
+        id: "cred_a", state: "pending_validation", last_error: reason, validation_attempts: 1,
+      };
+    });
+    show();
+
+    const row = await openRow();
+    expect(within(row).queryByText(/is not an Ollama server/)).not.toBeInTheDocument();
+    await userEvent.click(within(row).getByRole("button", { name: /test connection/i }));
+
+    expect(retryCredential).toHaveBeenCalled();
+    expect(await screen.findByText(/is not an Ollama server/)).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /pending validation/i })).toBeInTheDocument();
+  });
+
   it("puts the tags on the RIGHT of the card", async () => {
     // Asserted on the class that does the pushing, which is admittedly brittle — but the
     // alternative was no coverage at all: dropping `ml-auto` passed all sixteen other tests,

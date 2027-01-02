@@ -19,6 +19,7 @@ a network blip must not block a correct edit.
 """
 from __future__ import annotations
 
+import difflib
 import logging
 
 from urllib.parse import urlsplit
@@ -115,31 +116,89 @@ def _local_harness(base_url: str, api_key: str) -> set[str] | None:
     return None
 
 
-def known_models(provider_id: str, base_url: str, api_key: str = "") -> frozenset[str] | None:
-    """What this provider says it can run, or `None` when it cannot be asked.
+def _scrub(text: str, api_key: str) -> str:
+    """Never let the key into a message, a log line or a stored error."""
+    return text.replace(api_key, "***") if api_key else text
 
-    `None` is returned for a provider with no listing endpoint AND for one that could not
-    be reached. Both are honestly "unchecked": refusing a save because a host was briefly
-    down would break a correct edit for a reason that has nothing to do with the edit.
+
+def explain_failure(exc: BaseException, provider_id: str, base_url: str, api_key: str = "") -> str:
+    """One sentence a person can act on for why the provider could not be asked (GRPH-3751).
+
+    Never quotes the exception text or a response body, so the API key cannot reach it.
     """
+    where = base_url or "(no endpoint)"
+    if isinstance(exc, httpx.HTTPStatusError):
+        code = exc.response.status_code
+        if code in (401, 403):
+            msg = f"The key was refused by {where} (HTTP {code}). Check the key is right and allowed."
+        elif code == 404:
+            msg = f"The address was not found: {where} answered 404."
+            if provider_id == "ollama":
+                msg = (f"{where} is not an Ollama server (it answered 404 for /api/tags). "
+                       "If it is an OpenAI-compatible service, use the type Custom (OpenAI-compat).")
+        else:
+            msg = f"The provider's own error: {where} answered HTTP {code}."
+    elif isinstance(exc, httpx.TimeoutException):
+        msg = f"It took too long: {where} did not answer within {int(TIMEOUT)} seconds."
+    elif isinstance(exc, httpx.TransportError):
+        msg = f"The host could not be reached: {where}. Check the address and the network."
+    else:
+        msg = f"{where} answered, but not in a shape this server understands."
+    return _scrub(msg, api_key)
+
+
+def missing_model_message(provider_id: str, model: str, known, api_key: str = "") -> str:
+    """The model is not in the provider's list; name up to three close names."""
+    msg = f"{provider_id} does not have model {model!r}."
+    by_lower = {k.lower(): k for k in known}
+    hits = difflib.get_close_matches(model.lower(), list(by_lower), n=3, cutoff=0.6)
+    tail = model.lower().rsplit("/", 1)[-1]
+    for low in sorted(by_lower):
+        if len(hits) < 3 and low.rsplit("/", 1)[-1] == tail and low not in hits:
+            hits.append(low)
+    close = [by_lower[h] for h in hits[:3]]
+    if close:
+        msg += " Did you mean: " + ", ".join(close) + "?"
+    # A listed name can carry the key (the bounce on eec353859: DeepSeek-v4.1-flash
+    # against DeepSeek-v4.1-flash-<KEY>). Scrub the whole sentence, not only the model.
+    return _scrub(msg, api_key)
+
+
+def probe(provider_id: str, base_url: str, api_key: str = "") -> tuple[frozenset[str] | None, str]:
+    """`known_models` plus the reason when it could not be asked ("" when there is none)."""
     harness = registry.is_local_harness(provider_id)
     if provider_id not in registry.LISTS_MODELS and not harness:
-        return None
+        return None, ""
     if not base_url:
-        return None
+        return None, ""
     try:
         if harness:
             names = _local_harness(base_url, api_key)
-            if names is None:
-                return None
         elif provider_id == "ollama":
             names = _ollama(base_url, api_key)
         elif registry.kind(provider_id) == "systemone":
             names = _systemone(base_url, api_key)
         else:
             names = _openai_compat(base_url, api_key)
-    except Exception:  # noqa: BLE001 — unreachable is "unchecked", never "invalid"
-        logger.info("model probe: %s at %s could not be asked", provider_id, base_url,
-                    exc_info=True)
-        return None
-    return frozenset(names)
+    except Exception as exc:  # noqa: BLE001 — unreachable is "unchecked", never "invalid"
+        reason = explain_failure(exc, provider_id, base_url, api_key)
+        logger.info("model probe: %s at %s could not be asked: %s",
+                    provider_id, _scrub(base_url, api_key), reason)
+        return None, reason
+    if names is None:
+        return None, ""
+    return frozenset(names), ""
+
+
+def known_models(provider_id: str, base_url: str, api_key: str = "",
+                 reasons: list[str] | None = None) -> frozenset[str] | None:
+    """What this provider says it can run, or `None` when it cannot be asked.
+
+    `None` is returned for a provider with no listing endpoint AND for one that could not
+    be reached. Both are honestly "unchecked": refusing a save because a host was briefly
+    down would break a correct edit for a reason that has nothing to do with the edit.
+    """
+    names, reason = probe(provider_id, base_url, api_key)
+    if reason and reasons is not None:
+        reasons.append(reason)
+    return names

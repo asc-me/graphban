@@ -1402,6 +1402,16 @@ class ProcessTree:
             # Windows twin of `WouldSignalOurselves`. Skipping the courtesy leaves
             # `kill()`, which is the guaranteed path, to do the stopping.
             return
+        if self.process.poll() is not None:
+            # GRPH-3750. The child led its own group and has exited, so that group
+            # is gone. GenerateConsoleCtrlEvent on a group id that no longer has a
+            # live member does not fail closed: conhost can leave the ctrl flags
+            # set, and the next dispatch goes to every process on the console
+            # (microsoft/terminal#335), the same way a pid that never led a group
+            # does (GRPH-2484). The pid is not reused here. Popen still holds the
+            # process handle, and Windows keeps the pid until the last handle
+            # closes. There is nothing left to stop, so send nothing.
+            return
         try:
             os.kill(self.pid, signal.CTRL_BREAK_EVENT)
         except (OSError, ProcessLookupError):
