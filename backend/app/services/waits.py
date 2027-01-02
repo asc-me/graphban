@@ -952,6 +952,11 @@ def answer_wait(db: Session, wait_id: str, *, choice: str | None = None, text: s
     decision = wait.decision if isinstance(wait.decision, dict) else {}
     if wait.status == "done" or decision.get("answer"):
         raise ActionRefused(f"{wait.key} is already answered")
+    if "contract-clause" in (wait.tags or []) and isinstance(decision.get("negotiation"), dict):
+        # A clause question is answered on the link, where the owners of both projects can
+        # (GRPH-3672): POST /api/project-links/{id}/negotiation/answer.
+        raise ActionRefused(f"{wait.key} is a contract clause: answer it on the link "
+                            f"({decision['negotiation']['link_id']}/negotiation/answer)")
     if agent:
         dependents = db.scalars(select(Item).join(Link, Link.a == Item.id).where(
             Link.type == "dependency", Link.b == wait.id)).all()

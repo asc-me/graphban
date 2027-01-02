@@ -13,7 +13,13 @@ Rules:
   here; a clause an agent refuses.
 - Only the clause is `needs_person`; the negotiation is, when no other clause can move.
 - Nobody answering changes nothing: no timer, nothing agreed by default, and the contract in
-  force stays. Answering the question is GRPH-3672.
+  force stays.
+- A person answers (GRPH-3672, `answer`): a signed-in owner of one of the two projects only.
+  Picking the other side's text settles the clause; picking one's own side's text is one of two
+  answers and the question stays open, saying what was chosen; an owner of both settles it
+  either way. Words of their own go to both agents as a turn (verb `answer`), the clause opens
+  again and gets ROUNDS_LIMIT more rounds. The answer is stored as a turn naming the person.
+  Turning on the action the clause needs is the same function as `PUT .../actions`.
 """
 # area: core
 from __future__ import annotations
@@ -73,12 +79,18 @@ def check_prd(db: Session, project_id: str, ref: dict | None) -> dict:
     return {"prd_id": prd.id, "section": section}
 
 
+class NotOwner(Exception):
+    """The caller is not a signed-in owner of either project (403)."""
+
+
 def _positions(db: Session, clause: ContractClause) -> dict[str, dict]:
     """Each side's current text and its last stated reason."""
     out = {s: {"text": clause.text, "why": ""} for s in ("from", "to")}
     rows = db.scalars(select(ContractTurn).where(
         ContractTurn.clause_id == clause.id).order_by(ContractTurn.id)).all()
     for t in rows:
+        if t.side not in out:  # a person's turn (GRPH-3672)
+            continue
         if t.verb in ("propose", "counter") and t.text:
             out[t.side]["text"] = t.text
         if (t.reason or "").strip():
@@ -87,9 +99,12 @@ def _positions(db: Session, clause: ContractClause) -> dict[str, dict]:
 
 
 def clause_rounds(db: Session, clause_id: int) -> int:
-    """Stored turns on a clause that are not acceptances."""
-    return len(db.scalars(select(ContractTurn.id).where(
-        ContractTurn.clause_id == clause_id, ContractTurn.verb != "accept")).all())
+    """Stored turns on a clause that are not acceptances, since a person last answered it in
+    their own words (which gives it a fresh ROUNDS_LIMIT)."""
+    rows = db.scalars(select(ContractTurn).where(
+        ContractTurn.clause_id == clause_id).order_by(ContractTurn.id)).all()
+    last = max((t.id for t in rows if t.verb == "answer"), default=0)
+    return len([t for t in rows if t.id > last and t.verb not in ("accept", "pick", "answer")])
 
 
 def ask(db: Session, neg: ContractNegotiation, clause: ContractClause, *, cause: str,
@@ -168,3 +183,153 @@ def for_project(db: Session, project_id: str) -> list[Item]:
     by_link = {lk.id for lk in links}
     return [it for it in _clause_questions(db, {lk.from_project_id for lk in links})
             if it.decision["negotiation"]["link_id"] in by_link]
+
+
+def _resume(db: Session, neg: ContractNegotiation, now) -> None:
+    """Set the negotiation's state after a person changed a clause, as `take_turn` does."""
+    from app.services import contract_signing
+    from app.services import negotiations as ng
+
+    rows = ng.clauses(db, neg.id)
+    kept = [c for c in rows if c.state != "dropped"]
+    live = [c for c in kept if c.state != "needs_person"]
+    stopped = len(live) != len(kept)
+    agent_turns = [t for t in ng.turns(db, neg.id) if t.side in ng.SIDES]
+    next_side = neg.turn_side or (ng._other(agent_turns[-1].side) if agent_turns else "from")
+    if stopped and all(c.state == "agreed" for c in live):
+        neg.state, neg.turn_side = "needs_person", None
+    elif not stopped and kept and all(c.state == "agreed" for c in kept):
+        neg.state, neg.turn_side = "ready_to_sign", None
+    elif ng.side_turn_count(db, neg.id, next_side) >= SIDE_TURN_LIMIT:
+        neg.state, neg.turn_side = "needs_person", None
+    else:
+        neg.state, neg.turn_side = "running", next_side
+    neg.updated_at = now
+    contract_signing.clear(db, neg, "a clause changed")
+
+
+def find_question(db: Session, neg: ContractNegotiation, clause_id: int) -> Item:
+    item = question_for(db, neg, clause_id)
+    if item is None:
+        raise Validation(f"clause {clause_id} has no open question")
+    return item
+
+
+def answer(db: Session, *, user, neg_id: str, clause_id: int, option: str | None = None,
+           text: str | None = None, accept_ruling: int | None = None,
+           turn_on: dict | None = None, defer=None) -> dict:
+    """A person answers the question on a clause. One transaction; a refusal stores nothing.
+
+    `option` is one of the question's options (or `from` / `to`), `text` is their own words;
+    `accept_ruling` is the arbiter's recommendation, taken as its option or text.
+    `turn_on` is `{direction, action}`: the clause's action, turned on as `PUT .../actions`
+    does it. Raises NotOwner (403) when the caller cannot answer, PermissionError (403)
+    when they cannot turn that action on, Validation (422) or NotFound.
+    """
+    from app.errors import NotFound
+    from app.services import contract_signing, events as events_svc
+    from app.services import items as items_svc
+    from app.services import negotiations as ng
+    from app.services import project_links as pl
+    from app.services import rulings as rulings_svc
+
+    user_id = getattr(user, "id", None)
+    try:
+        neg = contract_signing._lock(db, neg_id)
+        link = db.get(ProjectLink, neg.link_id)
+        owned = contract_signing._owned(db, user_id, link)
+        if not owned:
+            raise NotOwner("only a signed-in owner of a linked project can answer a clause")
+        clause = db.get(ContractClause, clause_id)
+        if clause is None or clause.negotiation_id != neg.id:
+            raise NotFound(f"clause {clause_id} is not in this negotiation")
+        item = find_question(db, neg, clause_id)
+        if clause.state != "needs_person":
+            raise Validation(f"clause {clause_id} is {clause.state}, not waiting for a person")
+        options = list(item.decision.get("options") or [])
+        accepted = None
+        if accept_ruling is not None:
+            accepted = rulings_svc.accept_target(db, item, accept_ruling, agent=None)
+            option, text = accepted.option or None, accepted.text or None
+        option, text = (option or "").strip(), (text or "").strip()
+        if bool(option) == bool(text):
+            raise Validation("answer with one of the options, or with words of your own")
+        chosen = None
+        if option:
+            if option in ("from", "to"):
+                chosen = option
+            elif option in options:
+                chosen = ("from", "to")[options.index(option)]
+            else:
+                raise Validation(f"{option!r} is not one of the options")
+        if turn_on:
+            info = item.decision["negotiation"]
+            action = info.get("action")
+            direction = turn_on.get("direction")
+            if not action or turn_on.get("action") != action:
+                raise Validation("the question is not about that action")
+            if direction not in pl.DIRECTIONS:
+                raise Validation("direction must be forward or back")
+            current = list(getattr(link, f"{direction}_actions") or [])
+            try:
+                added, removed = pl.change_actions(
+                    db, link, user_id=user_id, direction=direction,
+                    actions=current if action in current else [*current, action])
+            except ValueError as e:
+                raise Validation(str(e)) from e
+            if added or removed:
+                events_svc.record_project_link(
+                    db, link, surface="rest", user=user, action="change_link_actions",
+                    project_ids=(link.from_project_id, link.to_project_id),
+                    extra={"changed_by_user_id": user_id, "direction": direction,
+                           "turned_on": added, "turned_off": removed,
+                           "via": "negotiation_answer"})
+        now = ng._now()
+        neg.rounds += 1
+        info = item.decision["negotiation"]
+        closed = False
+        if text:
+            shown, verb, closed = text, "answer", True
+            clause.state, clause.accepted_by = "open", []
+        else:
+            shown = _positions(db, clause)[chosen]["text"]
+            mine = {"from" if p == link.from_project_id else "to" for p in owned}
+            verb = "pick"
+            if len(mine) == 2 or chosen not in mine:
+                clause.text, clause.written_by_side = shown, chosen
+                clause.state, clause.accepted_by = "agreed", ["from", "to"]
+                closed = True
+        db.add(ContractTurn(
+            negotiation_id=neg.id, clause_id=clause.id, round=neg.rounds, side="person",
+            agent_id=f"user:{user_id}", verb=verb, text=shown, reason="", created_at=now))
+        name = getattr(user, "name", "") or ""
+        record = {"user_id": user_id, "user": name, "verb": verb, "text": shown,
+                  "chosen_side": chosen, "at": int(now.timestamp())}
+        if closed:
+            answer_doc = {"choice": option, "text": text, "by": {"user": name or user_id},
+                          "at": int(now.timestamp()), "negotiation": record}
+            if accepted is not None:
+                answer_doc["recommendation"] = {"id": accepted.id,
+                                                "question_version": accepted.question_version}
+            item.decision = {**item.decision, "answer": answer_doc}
+            rulings_svc.settle(db, item, answer_doc, accepted=accepted, agent=None,
+                               says_same=None)
+            db.flush()
+            items_svc.update_item(db, item.id, defer=defer, status="done", blocker="")
+        else:
+            picks = [p for p in (info.get("picks") or []) if p.get("user_id") != user_id]
+            info = {**info, "picks": [*picks, record]}
+            item.decision = {**item.decision, "negotiation": info}
+            item.description = (item.description or "").split("\n\nAnswered so far:")[0] + (
+                "\n\nAnswered so far:\n" + "\n".join(
+                    f"- {p['user'] or p['user_id']} chose the {p['chosen_side']} side's text: "
+                    f"{p['text']}" for p in info["picks"]))
+        db.flush()
+        _resume(db, neg, now)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    return {"negotiation_id": neg.id, "clause_id": clause_id, "settled": clause.state == "agreed",
+            "clause_state": clause.state, "state": neg.state, "turn_side": neg.turn_side,
+            "question": item.key, "answered_by": user_id, "picks": info.get("picks", [])}
