@@ -950,6 +950,10 @@ def _rules_for(rul: dict, slug: str) -> dict:
             **{k: sum(r["status"] == k for r in rules) for k in RULE_CHECK_STATUSES}}}
 
 
+def _hold(key: str, action: str, why: str) -> dict:
+    return {"key": key, "action": action, "why": why, "who": "person", "blocking": True}
+
+
 # GRPH-3464 (GRPH-P160 S7): everything the Evidence tab shows for one live spec.
 def _todo(approval: dict, cur: dict, mat: dict, lab: dict, rul: dict,
           sec: dict | None = None) -> list[dict]:
@@ -1048,13 +1052,43 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
     sec = _security_review_state(db, project_id, slug)
     todo = _todo(ap, ap["currency"], mat, lab, rul, sec)
     head = stack_svc.project_head_sha(db, project_id)
+    # GRPH-3795: what the server would refuse, read from the functions that refuse it.
+    from app.services import spec_reviews as reviews
+
+    level = reviews.review_level(db, project_id)
+    a_holds = reviews.approval_holds(db, project_id=project_id, slug=slug)
+    s_holds = reviews.signoff_holds(db, project_id=project_id, commit=head) if head else []
+    # A required review that does not count (missing, or not independent) is one Blocking
+    # row: the hold, with the agent's action and button, not a hold row plus a later
+    # "Get the security review done" (GRPH-3795, GRPH-3796).
+    review_hold = next((h for h in a_holds if h in reviews.REVIEW_HOLDS), None)
+    finding_holds = [h for h in a_holds if h not in reviews.REVIEW_HOLDS]
+    review_row = None
+    rest = []
+    for t in todo:
+        if review_hold and t["key"] == "security_review":
+            review_row = {**t, "blocking": True, "who": "agent", "why": review_hold}
+        else:
+            rest.append(t)
+    if review_hold and review_row is None:
+        review_row = {"key": "security_review", "action": "Get the security review done",
+                      "why": review_hold, "who": "agent", "blocking": True}
+    todo = ([_hold("approval_held", "Approving this spec is held", h) for h in finding_holds]
+            + ([review_row] if review_row else [])
+            + [_hold("signoff_held", "Signing off work is held", h) for h in s_holds]
+            + rest)
     return {"slug": slug, "spec_version": ap["spec_version"], "approval": ap,
             "currency": ap["currency"], "match": mat, "labels": lab, "rules": rul,
             "security_review": sec, "project_head_sha": head or "",
-            "todo": todo, "todo_count": len(todo), "blocking": False,
+            "todo": todo, "todo_count": len(todo), "blocking": bool(a_holds or s_holds),
+            "review_level": level,
+            "holds": {"approval": a_holds, "signoff": s_holds},
+            "differing_rules": reviews.differing_rules(
+                db, project_id=project_id, slug=slug, commit=head),
             "causes": spec_causes.visible_causes(db, project_id) if causes is None else causes,
             "levels": {"approval": "report", "currency": "report", "match": "report",
-                       "labels": "report", "security_review": "report"}}
+                       "labels": "report",
+                       "security_review": "enforce" if level == "enforce" else "report"}}
 
 
 def design_summary(db: Session, project_id: str) -> dict:
@@ -1066,7 +1100,7 @@ def design_summary(db: Session, project_id: str) -> dict:
     for s in live_specs(db, project_id):
         ev = design_evidence(db, project_id, s["slug"], mat=mat, lab=lab, rules=rul, causes=[])
         specs.append({"slug": s["slug"], "todo_count": ev["todo_count"] if ev else 0,
-                      "blocking": False})
+                      "blocking": bool(ev and ev["blocking"])})
     from app.services import spec_causes
 
     counts = spec_causes.summary(db, project_id, mat, lab, rul)["counts"]

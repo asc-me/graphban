@@ -621,6 +621,16 @@ def get_review_level(project_id: str, db: Session = Depends(get_db),
     return _call(reviews_svc.level_view, db, project_id)
 
 
+@router.get("/reviews/enforce-holds")
+def get_enforce_holds(project_id: str, db: Session = Depends(get_db),
+                      user: User = Depends(get_current_user)):
+    """What setting the project to enforce would hold now, for every live spec
+    (GRPH-3795). Same code as `approval_holds` and `signoff_holds`, level taken as
+    enforce. Each line names the spec."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(reviews_svc.enforce_would_hold, db, project_id)
+
+
 @router.put("/reviews/level")
 def put_review_level(body: LevelIn, db: Session = Depends(get_db),
                      user: User = Depends(get_current_user)):
