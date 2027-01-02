@@ -1261,6 +1261,27 @@ describe("Triage project-link request row (GRPH-3496)", () => {
     expect(await screen.findByText("Triage clear")).toBeInTheDocument();
   });
 
+  it("the owner trims the list before accepting, and cannot turn on what was not asked for (GRPH-3677)", async () => {
+    const asked = ["read_prds", "read_tickets", "open_tickets"];
+    const row = { ...projectLink, forward_actions: asked, back_actions: ["read_prds"], agree_contract: true };
+    m.projectTriage.mockResolvedValueOnce({ ...linkFeed, rows: [row] }).mockResolvedValue(empty);
+    const user = userEvent.setup();
+    renderTriage();
+    const list = await screen.findByTestId("project-link-actions");
+    // Not asked for: off and disabled, so it cannot be turned on.
+    const notAsked = within(list).getByRole("switch", { name: "Read specs, Ledger in Core" });
+    expect(notAsked).toHaveAttribute("aria-checked", "false");
+    expect(notAsked).toBeDisabled();
+    // Asked for: the owner turns one off, and what needs it goes too.
+    await user.click(within(list).getByRole("switch", { name: "Read tickets, Ledger in Core" }));
+    await user.click(screen.getByRole("button", { name: /Accept/ }));
+    await user.click(within(screen.getByRole("dialog", { name: "Confirm Accept" })).getByRole("button", { name: /Accept/ }));
+    expect(m.answerProjectLink).toHaveBeenCalledWith("pjl_abc123", true, {
+      forward_actions: ["read_prds", "open_tickets"],
+      back_actions: ["read_prds"],
+    });
+  });
+
   it("a person who is not the owner gets no buttons and is told who can", async () => {
     m.projectTriage.mockResolvedValue({ ...linkFeed, rows: [{ ...projectLink, can_decide: false }] });
     renderTriage();

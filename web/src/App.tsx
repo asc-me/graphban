@@ -17,6 +17,7 @@ import { PublicFeedbackPage } from "@/features/public/PublicFeedbackPage";
 import { PublicRoadmapPage } from "@/features/public/PublicRoadmapPage";
 import { PublicTrackingPage } from "@/features/public/PublicTrackingPage";
 import { LinksGraphView } from "@/features/links/LinksGraphView";
+import { LinkSetupView } from "@/features/links/LinkSetupView";
 import { FleetPage } from "@/features/fleet/FleetPage";
 import { OutpostsView } from "@/features/fleet/OutpostsView";
 import { McpToolsView } from "@/features/mcp/McpToolsView";
@@ -92,6 +93,7 @@ const PROJECT_VIEWS: [string, React.ReactNode][] = [
   ["requests", <RequestsView />],
   ["triage", <TriageView />],
   ["links", <LinksGraphView />],
+  ["links/new", <LinkSetupView />],
   ["oversight", <OversightView />],
   ["code", <CodeGraphView />],
   ["stack", <StackView />],

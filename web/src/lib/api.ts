@@ -570,6 +570,17 @@ export interface ProjectLink {
   waiting_for_project_ids?: string[];
   /** Live with no recorded agreement: made before owners were asked (GRPH-3497). */
   made_before_owners_asked?: boolean;
+  /** What the from project's agents may do in the to project, and the other way (GRPH-3667). */
+  forward_actions?: string[];
+  back_actions?: string[];
+  agree_contract?: boolean;
+}
+
+/** What a link is asked for with (GRPH-3667): a list for each direction and the contract choice. */
+export interface ProjectLinkAsk {
+  forward_actions?: string[];
+  back_actions?: string[];
+  agree_contract?: boolean;
 }
 
 /** GET /projects/{id}/links adds which end this project is. */
@@ -2263,16 +2274,16 @@ export const api = {
   projectLinks: (id: string) =>
     request<{ results: ProjectLinkView[] }>(`/projects/${encodeURIComponent(id)}/links`),
   /** Outgoing link. 403 detail names a missing write membership on the target. */
-  createProjectLink: (id: string, toProjectId: string) =>
+  createProjectLink: (id: string, toProjectId: string, ask?: ProjectLinkAsk) =>
     request<ProjectLink>(`/projects/${encodeURIComponent(id)}/links`, {
       method: "POST",
-      body: JSON.stringify({ to_project_id: toProjectId }),
+      body: JSON.stringify({ to_project_id: toProjectId, ...(ask ?? {}) }),
     }),
   /** The owner of the linked project answers a request (GRPH-3496). */
-  answerProjectLink: (linkId: string, accept: boolean) =>
+  answerProjectLink: (linkId: string, accept: boolean, actions?: { forward_actions: string[]; back_actions: string[] }) =>
     request<ProjectLink>(
       `/project-links/${encodeURIComponent(linkId)}/${accept ? "accept" : "decline"}`,
-      { method: "POST" },
+      { method: "POST", ...(accept && actions ? { body: JSON.stringify(actions) } : {}) },
     ),
   /** Either end may remove. Items already filed in the target stay. */
   removeProjectLink: (id: string, linkId: string) =>

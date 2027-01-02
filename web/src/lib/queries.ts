@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type ProjectLinkAsk, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -2072,7 +2072,10 @@ export function useProjectLinks(projectId: string) {
 export function useCreateProjectLink(projectId: string) {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (toProjectId: string) => api.createProjectLink(projectId, toProjectId),
+    mutationFn: (arg: string | { to: string; ask: ProjectLinkAsk }) =>
+      typeof arg === "string"
+        ? api.createProjectLink(projectId, arg)
+        : api.createProjectLink(projectId, arg.to, arg.ask),
     onSuccess: () => qc.invalidateQueries({ queryKey: ["project-links", projectId] }),
   });
 }

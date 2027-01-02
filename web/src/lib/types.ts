@@ -1643,6 +1643,10 @@ export interface TriageProjectLinkRow extends TriageFeedBase {
   from: { id: string; name: string | null };
   to: { id: string; name: string | null };
   can_decide: boolean;
+  /** What the asker wants in each direction; the owner may turn some off (GRPH-3667). */
+  forward_actions?: string[];
+  back_actions?: string[];
+  agree_contract?: boolean;
 }
 
 export type TriageFeedRow =

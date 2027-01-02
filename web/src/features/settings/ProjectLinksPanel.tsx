@@ -1,5 +1,5 @@
 import * as React from "react";
-import { Link } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -20,6 +20,7 @@ import {
   useProjects,
   useRemoveProjectLink,
 } from "@/lib/queries";
+import { projectPath } from "@/lib/routes";
 import type { Project } from "@/lib/types";
 
 const selectClass =
@@ -259,7 +260,8 @@ export function ProjectLinksPanel() {
   const remove = useRemoveProjectLink(projectId);
   const answer = useAnswerProjectLink(projectId);
   const [pendingRemove, setPendingRemove] = React.useState<ProjectLinkView | null>(null);
-  const [creating, setCreating] = React.useState(false);
+  const navigate = useNavigate();
+  const openSetup = () => navigate(projectPath(active?.tag ?? "", "links/new"));
 
   if (!active) return null;
 
@@ -398,8 +400,8 @@ export function ProjectLinksPanel() {
           <h2 className="text-body font-medium text-fg-2">Linked projects</h2>
           <p className="text-[12px] text-faint">{HEADER_TEXT}</p>
         </div>
-        <Button type="button" size="sm" onClick={() => setCreating(true)}>
-          Link to another project
+        <Button type="button" size="sm" onClick={openSetup}>
+          Link a project
         </Button>
       </div>
 
@@ -426,8 +428,8 @@ export function ProjectLinksPanel() {
             {hereTag}&apos;s agents can only reach {hereTag}. Link another project on this box when they need to file
             work there or wait on its items.
           </p>
-          <Button type="button" size="sm" onClick={() => setCreating(true)}>
-            Link to another project
+          <Button type="button" size="sm" onClick={openSetup}>
+            Link a project
           </Button>
         </div>
       )}
@@ -456,8 +458,6 @@ export function ProjectLinksPanel() {
           </ul>
         </details>
       )}
-
-      <CreateProjectLinkDialog open={creating} onOpenChange={setCreating} />
 
       <Dialog open={pendingRemove !== null} onOpenChange={(o) => { if (!o) setPendingRemove(null); }}>
         <DialogContent data-testid="remove-project-link-dialog">
