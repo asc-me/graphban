@@ -1,0 +1,101 @@
+"""The release story file: validation and records-over-draft (GRPH-3753).
+
+Sabotage: let a draft's model/send_backs/prd through in `_card`, drop the missing-ticket check or
+the source check for "how it helps", or the shared-order check in `make_story`; the matching test
+fails.
+"""
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from app.services import release_story as rs
+
+from tests.test_arbiter_key import db, proj, other_proj  # noqa: F401 - fixtures
+
+FACTS = {"GRPH-1": {"model": "sonnet", "send_backs": 2, "prd": "GRPH-P1"},
+         "GRPH-2": {"model": "opus", "send_backs": 0, "prd": None},
+         "GRPH-3": {"model": None, "send_backs": 0, "prd": None}}
+
+
+def _draft():
+    return {"format_version": 1, "cards": [
+        {"ticket": "GRPH-1", "group": "New", "title": "A", "what_changed": "x",
+         "how_it_helps": "y", "large": True, "order": 3,
+         "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": "GRPH-1"}],
+         "picture": {"template": "steps", "values": {"steps": ["a"]}}},
+        {"ticket": "GRPH-2", "group": "Fixed", "title": "B", "order": 1},
+        {"ticket": "GRPH-3", "group": "Under the hood", "title": "C", "order": 2}]}
+
+
+def test_valid_file_round_trips():
+    story = rs.make_story("2027.01.2", FACTS, _draft())
+    assert rs.validate_story(copy.deepcopy(story), FACTS) == story
+    assert story["totals"] == {"tickets": 3, "by_group": {"New": 1, "Better": 0, "Fixed": 1,
+                                                          "Under the hood": 1}}
+    # layout: large, then small, then under the hood, whatever the order numbers say
+    assert [c["ticket"] for c in story["cards"]] == ["GRPH-1", "GRPH-2", "GRPH-3"]
+
+
+def test_records_win_over_the_draft():
+    d = _draft()
+    d["cards"][0].update(model="gpt", send_backs=9, prd="GRPH-P9")
+    c = rs.make_story("v", FACTS, d)["cards"][0]
+    assert (c["model"], c["send_backs"], c["prd"]) == ("sonnet", 2, "GRPH-P1")
+
+
+def test_refusals_name_the_reason():
+    d = _draft(); d["format_version"] = 2
+    with pytest.raises(rs.StoryInvalid, match="format version"):
+        rs.make_story("v", FACTS, d)
+    d = _draft(); d["cards"][0]["picture"]["template"] = "pie"
+    with pytest.raises(rs.StoryInvalid, match="template"):
+        rs.make_story("v", FACTS, d)
+    d = _draft(); d["cards"][0]["ticket"] = "GRPH-99"
+    with pytest.raises(rs.StoryInvalid, match="not a ticket"):
+        rs.make_story("v", FACTS, d)
+
+
+def test_plain_card_needs_no_how_it_helps_but_a_claim_needs_a_source():
+    rs.make_story("v", FACTS, _draft())  # GRPH-2 has none
+    d = _draft(); d["cards"][0]["sources"] = []
+    with pytest.raises(rs.StoryInvalid, match="needs a source"):
+        rs.make_story("v", FACTS, d)
+    d = _draft(); d["cards"][1]["how_it_helps"] = "z"  # any group
+    with pytest.raises(rs.StoryInvalid, match="needs a source"):
+        rs.make_story("v", FACTS, d)
+
+
+def test_shared_place_is_refused():
+    d = _draft(); d["cards"][1]["order"] = 3
+    with pytest.raises(rs.StoryInvalid, match="share place"):
+        rs.make_story("v", FACTS, d)
+
+
+def test_one_card_per_ticket():
+    d = _draft(); d["cards"].pop()
+    with pytest.raises(rs.StoryInvalid, match="no card for GRPH-3"):
+        rs.make_story("v", FACTS, d)
+    d = _draft(); d["cards"].append({**d["cards"][1], "order": 9})
+    with pytest.raises(rs.StoryInvalid, match="more than one card"):
+        rs.make_story("v", FACTS, d)
+
+
+def test_under_the_hood_has_no_picture_and_is_never_large():
+    d = _draft(); d["cards"][2]["picture"] = {"template": "steps", "values": {}}
+    with pytest.raises(rs.StoryInvalid, match="no picture"):
+        rs.make_story("v", FACTS, d)
+    d = _draft(); d["cards"][2]["large"] = True
+    assert rs.make_story("v", FACTS, d)["cards"][2]["large"] is False
+
+
+def test_ticket_facts_cover_each_ticket_in_the_release(client, auth, proj, db):
+    from app.models import Release
+    from tests.test_releases import A, _post, _task
+
+    t = _task(client, auth, proj, db, "in first", commit=A)
+    assert _post(client, auth, proj).status_code == 201
+    db.expire_all()
+    release = db.query(Release).one()
+    assert rs.ticket_facts(db, release) == {t: {"model": None, "send_backs": 0, "prd": None}}
