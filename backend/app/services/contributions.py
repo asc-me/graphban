@@ -659,21 +659,51 @@ def matches_literal_path(area: str, path: str) -> bool:
             or fnmatch.fnmatchcase(path, area))
 
 
-def _changed_tickets(db: Session, project_id: str, files: list[str]) -> dict[str, list[dict]]:
+def _changed_tickets(db: Session, project_id: str, files: list[str], *,
+                     repo: str | None = None,
+                     priority: list[str] | None = None) -> dict[str, list[dict]]:
     """The finished tickets whose touchpoints last named each file, newest first (capped).
+
+    Only tickets of the same repository are named: a finished ticket's own `repo` wins, else
+    the project's first repository, and a ticket whose repository is unknown is kept. Exact
+    declared paths and directory prefixes are looked up in one dictionary; only globs run
+    the pattern matcher against each file. `priority` paths (the failing tests' files) come
+    first in the returned mapping so a printed cap cannot drop them.
 
     Selects only the columns this read uses — never the description or evidence bodies of
     every finished ticket in the project.
     """
-    from app.services import clustering
+    import fnmatch
+
+    from app.services import items as items_svc
 
     if not files:
         return {}
     rows = db.execute(
-        select(Item.id, Item.title, Item.touchpoints, Item.done_at,
-               Item.updated_at, Item.created_at)
+        select(Item.id, Item.title, Item.touchpoints, Item.repo, Item.project_id,
+               Item.done_at, Item.updated_at, Item.created_at)
         .where(Item.project_id == project_id, Item.status == "done")
     ).all()
+    if not rows:
+        return {}
+    repos = items_svc.project_repos(db, rows)
+    exact: dict[str, list] = {}
+    globs: list[tuple[str, object]] = []
+    for row in rows:
+        have_repo = items_svc.item_repo(db, row, repos)
+        if repo and have_repo and have_repo != repo:
+            continue
+        for area in (row.touchpoints or []):
+            if not isinstance(area, str) or not area:
+                continue
+            if any(ch in area for ch in "*?["):
+                globs.append((area, row))
+                continue
+            exact.setdefault(area, []).append(row)
+            if area.endswith("/"):
+                exact.setdefault(area.rstrip("/"), []).append(row)
+            if "::" in area:
+                exact.setdefault(area.split("::", 1)[0], []).append(row)
 
     def when(row) -> float:
         for value in (row.done_at, row.updated_at, row.created_at):
@@ -686,20 +716,37 @@ def _changed_tickets(db: Session, project_id: str, files: list[str]) -> dict[str
 
     matching: dict[str, list] = {}
     for path in files:
-        if path != path.strip():
-            hits = [row for row in rows if any(
-                matches_literal_path(area, path) for area in (row.touchpoints or [])
-            )]
-        else:
-            hits = [
-                row for row in rows
-                if clustering.shared_touchpoints(list(row.touchpoints or []), [path])
-            ]
-        hits.sort(key=when, reverse=True)
-        if hits:
+        hits_by_id: dict[str, object] = {}
+        candidates = [path]
+        start = 0
+        while True:
+            slash = path.find("/", start)
+            if slash < 0:
+                break
+            candidates.append(path[:slash])
+            candidates.append(path[:slash + 1])
+            start = slash + 1
+        for candidate in candidates:
+            for row in exact.get(candidate, ()):
+                hits_by_id[row.id] = row
+        for pattern, row in globs:
+            if fnmatch.fnmatchcase(path, pattern):
+                hits_by_id[row.id] = row
+        if hits_by_id:
+            hits = list(hits_by_id.values())
+            hits.sort(key=when, reverse=True)
             matching[path] = hits[:5]
     if not matching:
         return {}
+    if priority:
+        ordered: dict[str, list] = {}
+        for path in priority:
+            if path in matching and path not in ordered:
+                ordered[path] = matching[path]
+        for path, hits in matching.items():
+            if path not in ordered:
+                ordered[path] = hits
+        matching = ordered
     ids = [row.id for rows_list in matching.values() for row in rows_list]
     keys = items_svc_rendered_keys(db, ids)
     return {
@@ -887,7 +934,10 @@ def file_update_problem(
             "v": 1, "repo": normalized_repo, "target": reported_target,
             "branch": reported_branch, "rh": report_hash, "added": owned,
         })
-        changed = _changed_tickets(db, project_id, touchpoints[:MAX_LISTED_PROBLEMS])
+        changed = _changed_tickets(
+            db, project_id, touchpoints, repo=normalized_repo,
+            priority=[path for path in (_test_path(name) for name in tests) if path],
+        )
         description = _problem_description(
             repo=normalized_repo, target_repo=reported_target,
             target_branch=reported_branch, target_commit=commit,
@@ -910,7 +960,10 @@ def file_update_problem(
         "v": 1, "repo": normalized_repo, "target": reported_target,
         "branch": reported_branch, "rh": report_hash, "added": touchpoints,
     })
-    changed = _changed_tickets(db, project_id, touchpoints[:MAX_LISTED_PROBLEMS])
+    changed = _changed_tickets(
+        db, project_id, touchpoints, repo=normalized_repo,
+        priority=[path for path in (_test_path(name) for name in tests) if path],
+    )
     description = _problem_description(
         repo=normalized_repo, target_repo=reported_target,
         target_branch=reported_branch, target_commit=commit,

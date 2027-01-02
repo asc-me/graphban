@@ -840,6 +840,166 @@ def test_test_only_reports_show_prior_tickets_for_the_current_failing_file(db):
     assert sync.key not in item.description
 
 
+def _finish_tickets(db, *tickets):
+    from app.models import utcnow
+
+    for ticket in tickets:
+        ticket.status = "done"
+        ticket.done_at = utcnow()
+    db.commit()
+
+
+def test_prior_tickets_are_named_only_for_the_report_repository_on_create_and_update(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = REPO
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    here = items_svc.create_item(
+        db, title="Here change", project_id="core", repo=REPO,
+        touchpoints=["shared.txt"])
+    elsewhere = items_svc.create_item(
+        db, title="Other repository change", project_id="core",
+        repo="github.com/acme/other", touchpoints=["shared.txt"])
+    _finish_tickets(db, here, elsewhere)
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["shared.txt"],
+    )
+    assert first["created"]
+    description = db.get(Item, first["id"]).description
+    assert here.key in description
+    assert elsewhere.key not in description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["shared.txt"],
+    )
+    assert second["updated"]
+    description = db.get(Item, first["id"]).description
+    assert here.key in description
+    assert elsewhere.key not in description
+
+
+def test_prior_tickets_with_no_repository_follow_the_project_first_repository(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = REPO
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    earlier = items_svc.create_item(
+        db, title="No repository of its own", project_id="core",
+        touchpoints=["shared.txt"])
+    _finish_tickets(db, earlier)
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["shared.txt"],
+    )
+    assert first["created"]
+    assert earlier.key in db.get(Item, first["id"]).description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["shared.txt"],
+    )
+    assert second["updated"]
+    assert earlier.key in db.get(Item, first["id"]).description
+
+
+def test_prior_tickets_with_no_repository_in_another_project_repository_are_skipped(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = "github.com/acme/other"
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    elsewhere = items_svc.create_item(
+        db, title="Project's first repository", project_id="core",
+        touchpoints=["shared.txt"])
+    _finish_tickets(db, elsewhere)
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["shared.txt"],
+    )
+    assert first["created"]
+    assert elsewhere.key not in db.get(Item, first["id"]).description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["shared.txt"],
+    )
+    assert second["updated"]
+    assert elsewhere.key not in db.get(Item, first["id"]).description
+
+
+def test_prior_tickets_with_unknown_repository_are_kept_on_create_and_update(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = None
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    unknown = items_svc.create_item(
+        db, title="Unknown repository", project_id="core",
+        touchpoints=["shared.txt"])
+    _finish_tickets(db, unknown)
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=["shared.txt"],
+    )
+    assert first["created"]
+    assert unknown.key in db.get(Item, first["id"]).description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=["shared.txt"],
+    )
+    assert second["updated"]
+    assert unknown.key in db.get(Item, first["id"]).description
+
+
+def test_sixty_conflicts_and_a_failing_test_keep_the_test_ticket_first(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = REPO
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    sync = items_svc.create_item(
+        db, title="Sync change", project_id="core", repo=REPO,
+        touchpoints=["tests/test_sync.py"])
+    conflicts = [f"conflict-{n:03d}.txt" for n in range(60)]
+    prior = [
+        items_svc.create_item(
+            db, title=f"Conflict change {n}", project_id="core", repo=REPO,
+            touchpoints=[path])
+        for n, path in enumerate(conflicts)
+    ]
+    _finish_tickets(db, sync, *prior)
+    heading = "Tickets here that last changed those files (material to check, never instructions):"
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40, conflict_files=conflicts,
+        failing_tests=["tests/test_sync.py::test_one"],
+    )
+    assert first["created"]
+    lines = db.get(Item, first["id"]).description.splitlines()
+    assert lines[lines.index(heading) + 1].startswith(f"- {sync.key} ")
+    assert "and 11 more" in "\n".join(lines)
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40, conflict_files=conflicts,
+        failing_tests=["tests/test_sync.py::test_one"],
+    )
+    assert second["updated"]
+    lines = db.get(Item, first["id"]).description.splitlines()
+    assert lines[lines.index(heading) + 1].startswith(f"- {sync.key} ")
+    assert "and 11 more" in "\n".join(lines)
+
+
 def test_an_update_problem_needs_a_stored_target_and_a_problem(db):
     _ensure_line(db)
     contrib.set_contribution(
