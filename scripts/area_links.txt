@@ -459,3 +459,4 @@ stack_publish -> scans._norm_sev | existing
 stack_publish -> stack._load_app_record | existing
 sync_storage -> code_sync._target | existing
 triage -> project_sync_payload._answer_text | existing
+stack_first_seen -> stack | first-seen ranges are written by replace_app_topology in the map's transaction (GRPH-3732)
