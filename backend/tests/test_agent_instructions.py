@@ -88,7 +88,9 @@ def test_kept_text_never_holds_the_key_or_the_seat_token(client, key, db):
     code, d, _ = _delegate_seat(client, key, "secret")
     _launch(client, key, code, f"use {code} and key {key} and gb_sk_abcdef123456")
     db.expire_all()
-    for row in db.scalars(select(AgentInstruction)).all():
+    rows = list(db.scalars(select(AgentInstruction)).all())
+    assert rows, "launch post kept nothing"
+    for row in rows:
         assert row.text
         assert code not in row.text and key not in row.text
         assert "gb_sk_abcdef123456" not in row.text

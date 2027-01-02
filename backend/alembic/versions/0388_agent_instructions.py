@@ -5,16 +5,16 @@ named), `delegations.instructions_hash`, and `delegations.instructions_brief` (t
 handed over at delegate time). Nullable: an attempt with no hash reads "not recorded".
 Reversible.
 
-Revision ID: 0386
-Revises: 0385
+Revision ID: 0388
+Revises: 0387
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0386"
-down_revision: Union[str, None] = "0385"
+revision: str = "0388"
+down_revision: Union[str, None] = "0387"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
