@@ -152,16 +152,19 @@ class ModelCallLimit(NamedTuple):
     request_limited: bool
 
 
-def model_call_limit(*, provider: str, model: str) -> ModelCallLimit:
+def model_call_limit(*, provider: str, model: str,
+                    timeout: float | None = None) -> ModelCallLimit:
     """Compute one call's limit, capped by any request budget in force.
 
     A request whose budget is already spent raises before opening a socket, so a loop of
     model calls stops as soon as the time for another call is gone.
+    A caller that names `timeout` uses that limit in place of `llm_timeout_seconds`
+    (GRPH-3779); the request budget still caps it (GRPH-3792).
     """
     from app.config import settings
 
     now = _now()
-    limit = float(settings.llm_timeout_seconds)
+    limit = float(settings.llm_timeout_seconds if timeout is None else timeout)
     per_call = now + limit
     deadline = _request_deadline.get()
     if deadline is not None:
@@ -289,9 +292,13 @@ class _OnConnection(httpx.Auth):
 
 
 def call_deadline(*, provider: str, model: str,
-                  clock: Callable[[], float] | None = None) -> StreamDeadline:
-    """One call's `StreamDeadline`, capped by any request budget in force (GRPH-3792)."""
-    cap = model_call_limit(provider=provider, model=model)
+                  clock: Callable[[], float] | None = None,
+                  timeout: float | None = None) -> StreamDeadline:
+    """One call's `StreamDeadline`, capped by any request budget in force (GRPH-3792).
+
+    `timeout`, when given, is the call's own limit in place of `llm_timeout_seconds`.
+    """
+    cap = model_call_limit(provider=provider, model=model, timeout=timeout)
     deadline = StreamDeadline(cap.seconds, clock=_now if clock is None else clock)
     deadline.request_limited = cap.request_limited
     return deadline
@@ -468,7 +475,7 @@ class ChatModel(Protocol):
     # classifier that returns a different verdict for identical input makes approval
     # depend on WHEN it ran. Providers that cannot honour it ignore it.
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str: ...
+             temperature: float | None = None, timeout: float | None = None) -> str: ...
 
 
 @runtime_checkable

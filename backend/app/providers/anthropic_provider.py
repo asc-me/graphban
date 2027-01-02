@@ -12,11 +12,13 @@ from app.providers.toolcall import ToolCall, ToolResult, ToolSpec, ToolTurn
 _MAX_TOKENS = 1024
 
 
-def _client(api_key: str = ""):
+def _client(api_key: str = "", timeout: float | None = None):
     import anthropic  # lazy: only needed when the active provider is Anthropic
 
+    extra = {} if timeout is None else {"timeout": timeout}
     # A UI-entered key wins; otherwise the SDK reads ANTHROPIC_API_KEY from the env.
-    return anthropic.Anthropic(api_key=api_key) if api_key else anthropic.Anthropic()
+    return (anthropic.Anthropic(api_key=api_key, **extra) if api_key
+            else anthropic.Anthropic(**extra))
 
 
 def _text(message) -> str:
@@ -29,8 +31,8 @@ class AnthropicChat:
         self.api_key = api_key
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
-        msg = _client(self.api_key).messages.create(
+             temperature: float | None = None, timeout: float | None = None) -> str:
+        msg = _client(self.api_key, timeout=timeout).messages.create(
             model=self.model,
             max_tokens=_MAX_TOKENS,
             system=system,
@@ -50,8 +52,8 @@ class AnthropicChat:
         return require_answer(_text(msg), "anthropic", model=self.model)
 
     def stream(self, *, system: str, context: str, question: str,
-               temperature: float | None = None):
-        with _client(self.api_key).messages.stream(
+               temperature: float | None = None, timeout: float | None = None):
+        with _client(self.api_key, timeout=timeout).messages.stream(
             model=self.model,
             max_tokens=_MAX_TOKENS,
             system=system,

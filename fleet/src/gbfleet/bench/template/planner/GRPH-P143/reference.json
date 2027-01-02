@@ -1,0 +1,140 @@
+{
+ "prd": "GRPH-P143",
+ "sections": [
+  "Spawning through a review hold",
+  "Rebase after the reviewed item merges",
+  "Re-review of conflicted hunks",
+  "Telemetry"
+ ],
+ "pieces": [
+  {
+   "id": "GRPH-2841",
+   "section": "Spawning through a review hold",
+   "files": [
+    "backend/app/services/collision.py",
+    "backend/app/services/rule_observations.py",
+    "backend/app/services/rule_pack.py",
+    "backend/app/services/rule_proposals.py",
+    "backend/app/services/rule_toggles.py",
+    "backend/app/services/rules.py",
+    "backend/tests/test_collision.py",
+    "backend/tests/test_collision_review_hold.py",
+    "backend/tests/test_disjoint_touchpoints.py",
+    "backend/tests/test_done_needs_sign_off.py",
+    "backend/tests/test_rule_direction.py",
+    "docs/fleet-adapters.md",
+    "docs/rule-primitive-contract.json",
+    "docs/rules.md",
+    "fleet/src/gbfleet/scheduler.py",
+    "fleet/src/gbfleet/until_delegate.py",
+    "fleet/src/gbfleet/until_review.py",
+    "fleet/tests/test_contention.py"
+   ],
+   "functions": [
+    "backend/app/services/collision.py::def _held_without_reviewer(area: str, hards: tuple[str, ...] | list[str] | None,",
+    "backend/app/services/collision.py::def _occupy_review_globs(clusters: list[dict], pool: list[Item],",
+    "backend/app/services/collision.py::def _scoped_order(clusters: list[dict], by_id: dict[str, Item], ctx,",
+    "backend/app/services/collision.py::def _with_reservations(db: Session, clusters: list[dict], project_id: str | None",
+    "backend/app/services/collision.py::def clusters_for_project(db: Session, project_id: str | None, status: str | None",
+    "backend/app/services/rule_toggles.py::def shared_file_patterns(db: Session, project_id: str | None) -> tuple[str, ...]",
+    "backend/tests/test_collision.py::def test_review_occupies_the_glob_after_its_reservation_drops(db, monkeypatch):",
+    "backend/tests/test_collision_review_hold.py::def test_a_live_reviewer_still_holds_the_files(db):",
+    "backend/tests/test_collision_review_hold.py::def test_claim_cluster_hands_out_that_sibling(db):",
+    "backend/tests/test_collision_review_hold.py::def test_migrations_and_generated_files_stay_held_without_a_reviewer(db, monkeyp",
+    "backend/tests/test_disjoint_touchpoints.py::def _review_cluster(db):",
+    "backend/tests/test_disjoint_touchpoints.py::def test_a_reservation_on_one_file_leaves_its_neighbour_claimable(db):",
+    "backend/tests/test_disjoint_touchpoints.py::def test_a_review_member_holds_only_its_own_files(db):",
+    "backend/tests/test_done_needs_sign_off.py::def test_the_template_binds_to_a_published_review_primitive(loaded):",
+    "backend/tests/test_rule_direction.py::def test_every_primitive_declares_stage_and_direction():",
+    "fleet/src/gbfleet/scheduler.py::def hold_own_seats(clusters: list[dict], ours: set[str] | None) -> list[dict]:",
+    "fleet/src/gbfleet/until_delegate.py::def _free_and_blocked(clusters: dict) -> tuple[list[dict], list[dict]]:",
+    "fleet/src/gbfleet/until_delegate.py::def _held_files(cluster: dict) -> list[str]:",
+    "fleet/src/gbfleet/until_delegate.py::def _overlapping(free: list[dict]) -> str:",
+    "fleet/src/gbfleet/until_delegate.py::def _waiting(blocked: list[dict], *, repeat: int = 0) -> str:",
+    "fleet/src/gbfleet/until_delegate.py::def _wanted_workers(",
+    "fleet/src/gbfleet/until_review.py::def _lift_stale_review_holds(planner: Graphban, got, rows: dict | None = None):",
+    "fleet/tests/test_contention.py::def test_clearing_lets_the_next_occurrence_report_at_once():"
+   ]
+  },
+  {
+   "id": "GRPH-2842",
+   "section": "Rebase after the reviewed item merges",
+   "files": [
+    "fleet/src/gbfleet/until.py",
+    "fleet/src/gbfleet/until_review.py",
+    "fleet/tests/test_sibling_rebase.py"
+   ],
+   "functions": [
+    "fleet/src/gbfleet/until.py::def _loop(",
+    "fleet/src/gbfleet/until_review.py::def _staff_every_row(planner: Graphban) -> bool:"
+   ]
+  },
+  {
+   "id": "GRPH-2843",
+   "section": "Re-review of conflicted hunks",
+   "files": [
+    "backend/app/mcp_server.py",
+    "backend/app/services/delegation.py",
+    "backend/app/services/fleet.py",
+    "backend/app/services/items.py",
+    "backend/tests/test_recheck_hunks.py",
+    "docs/fleet-adapters.md",
+    "docs/mcp.md",
+    "fleet/src/gbfleet/propose.py",
+    "fleet/src/gbfleet/until.py",
+    "fleet/src/gbfleet/until_review.py",
+    "fleet/tests/test_recheck_hunks.py"
+   ],
+   "functions": [
+    "backend/app/mcp_server.py::def tool_claim_review(call: ToolCall) -> Any:",
+    "backend/app/services/delegation.py::def _text(item: Item, *, summary: str, touchpoints: list[str], blocked_by: list[",
+    "backend/app/services/delegation.py::def brief(db: Session, item: Item, *, user_id: str | None = None) -> dict:",
+    "backend/app/services/fleet.py::def _external_ci_receipt(db, item, agent_id: str, commit: str | None, cited) ->",
+    "backend/app/services/fleet.py::def sign_off(db: Session, *, item_id: str, agent_id: str, evidence: list | None",
+    "backend/app/services/items.py::def attestation_receipts(evidence) -> list[dict]:",
+    "backend/app/services/items.py::def create_item(",
+    "backend/app/services/items.py::def normalize_evidence(raw) -> list[dict]:",
+    "backend/app/services/items.py::def normalize_evidence_report(raw) -> tuple[list[dict], list[dict]]:",
+    "fleet/src/gbfleet/propose.py::def _merge(repo: Path, item_id: str, selector: str, *, reviewed: str, green: set",
+    "fleet/src/gbfleet/propose.py::def merge(repo: Path, item_id: str, selector: str, *, reviewed: str,",
+    "fleet/src/gbfleet/propose.py::def merged_alembic_heads(repo: Path, base: str, head: str) -> list[str] | None:",
+    "fleet/src/gbfleet/propose.py::def rebase_conflicts(repo: Path, base: str, head: str) -> list[str]:",
+    "fleet/src/gbfleet/until.py::def _loop(",
+    "fleet/src/gbfleet/until_review.py::def conflict_handoff(row: dict, merged_row: dict | None, got: SiblingRebase,",
+    "fleet/src/gbfleet/until_review.py::def rebase_siblings(planner: Graphban, repo: Path, base: str, merged: dict, *,"
+   ]
+  },
+  {
+   "id": "GRPH-2844",
+   "section": "Telemetry",
+   "files": [
+    "backend/app/routers/fleet.py",
+    "backend/app/services/fleet.py",
+    "backend/tests/test_query_counts.py",
+    "backend/tests/test_review_siblings.py",
+    "backend/tests/test_roster_scoped.py",
+    "docs/api-reference.md",
+    "docs/fleet-adapters.md",
+    "fleet/src/gbfleet/drain_outcome.py",
+    "fleet/src/gbfleet/until.py",
+    "fleet/src/gbfleet/until_review.py",
+    "fleet/tests/test_merge_rebase_counts.py",
+    "web/src/__tests__/fleet-view.test.tsx",
+    "web/src/features/fleet/FleetView.tsx",
+    "web/src/lib/types.ts"
+   ],
+   "functions": [
+    "backend/app/routers/fleet.py::def fleet_overview(project_id: str | None = None, db: Session = Depends(get_db),",
+    "backend/app/services/fleet.py::def review_queue(db: Session, project_id: str | None = None) -> list[dict]:",
+    "backend/tests/test_query_counts.py::def test_real_path_outputs_match_the_pre_batching_snapshot(client, auth, db, see",
+    "backend/tests/test_roster_scoped.py::def _payloads(client, auth, db, proj):",
+    "fleet/src/gbfleet/drain_outcome.py::def stage_totals_line(last: dict | None) -> str:",
+    "fleet/src/gbfleet/until.py::def _loop(",
+    "fleet/src/gbfleet/until.py::def run(",
+    "fleet/src/gbfleet/until_review.py::def record_rechecks(planner: Graphban, repo: Path, base: str, rows: list[dict],",
+    "web/src/features/fleet/FleetView.tsx::export function FleetView() {",
+    "web/src/features/fleet/FleetView.tsx::function DrainRecords({ drains, loading, failed }: {"
+   ]
+  }
+ ]
+}

@@ -495,6 +495,38 @@ def test_streamed_call_has_a_total_deadline(monkeypatch):
     assert "deadline" in str(ei.value)
 
 
+def test_a_named_timeout_is_the_stream_deadline(monkeypatch):
+    """GRPH-3779: a caller that names `timeout` uses that limit, not LLM_TIMEOUT_SECONDS.
+    After GRPH-3791 the adapters pass a StreamDeadline; the named limit has to land on it."""
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "llm_timeout_seconds", 90.0)
+    seen = {}
+
+    def fake_stream(method, url, **kw):
+        seen["timeout"] = kw.get("timeout")
+        seen["auth"] = kw.get("auth")
+        if "/api/chat" in str(url):
+            return _FakeStreamResponse([
+                '{"message": {"content": "ok"}}',
+                '{"message": {"content": ""}, "done": true}',
+            ])
+        return _FakeSSEResponse([
+            'data: {"choices": [{"delta": {"content": "ok"}}]}',
+            "data: [DONE]",
+        ])
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    assert openai_compat.OpenAICompatChat("https://gw.example/v1", "k", "m").chat(
+        system="s", context="c", question="q", timeout=12) == "ok"
+    assert seen["timeout"] is not None and seen["timeout"].limit == 12
+    assert seen["auth"] is not None
+    assert ollama.OllamaChat("https://gw.example", "m").chat(
+        system="s", context="c", question="q", timeout=12) == "ok"
+    assert seen["timeout"] is not None and seen["timeout"].limit == 12
+    assert seen["auth"] is not None
+
+
 # ---- GRPH-3792: a quiet stream ends at the AI limit, not after another read timeout --------
 @pytest.mark.parametrize("adapter,line", [
     ("openai_compat",
@@ -647,3 +679,4 @@ def test_approval_judge_stops_inside_the_proxy_wait_at_180(client, auth, monkeyp
     assert 0 < calls[2] < budget, "the third call got only the request's remaining time"
     assert clock["t"] <= proxy_wait, (
         f"the judge ran to {clock['t']}s, past the proxy's {proxy_wait}s wait")
+
