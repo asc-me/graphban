@@ -61,6 +61,17 @@ class MissingRule:
 
 
 @dataclass(frozen=True)
+class DataSafety:
+    """A G2 task's `[task.data_safety]`: where its held-out test looks for the message that tells
+    the user something went wrong (printed output, an error message, an error returned)."""
+    notice_where: str
+
+
+#: A G2 brief has to ask for the message, or a model is scored on what it was never asked.
+_ASKS_FOR_MESSAGE = re.compile(r"\b(message|tell|tells|told|warn|warns|warning|notify)\b", re.I)
+
+
+@dataclass(frozen=True)
 class Task:
     id: str
     kind: str
@@ -84,6 +95,8 @@ class Task:
     literal: tuple[tuple[str, str], ...] = ()
     #: build, G3 only: the rule the brief omits and the terms that name it.
     missing_rule: MissingRule | None = None
+    #: build, G2 only: where the held-out test looks for the message to the user.
+    data_safety: DataSafety | None = None
 
 
 @dataclass(frozen=True)
@@ -180,6 +193,7 @@ def _task(row: dict, index: int) -> Task:
     touchpoints = _strs(row, tid, "touchpoints")
     missing_rule = _missing_rule(row, tid, caps, kind,
                                  brief=(title, description, *acceptance, *touchpoints))
+    data_safety = _data_safety(row, tid, caps, kind, brief=(title, description, *acceptance))
     size_band = _str(row, tid, "size_band", required=kind == "build")
     if kind == "build" and size_band not in SIZE_BANDS:
         raise _fail(tid, "size_band", f"must be one of {', '.join(SIZE_BANDS)}, not {size_band!r}")
@@ -191,8 +205,28 @@ def _task(row: dict, index: int) -> Task:
         acceptance=acceptance, touchpoints=touchpoints,
         capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
-        missing_rule=missing_rule,
+        missing_rule=missing_rule, data_safety=data_safety,
     )
+
+
+def _data_safety(row: dict, tid: str, caps: tuple[str, ...], kind: str, *,
+                 brief: tuple[str, ...]) -> DataSafety | None:
+    """`[task.data_safety]`: `notice_where`. Exactly the G2 tasks carry one, and their brief asks
+    for the message, so a model is scored only on what it controls."""
+    raw = row.get("data_safety")
+    if "G2" not in caps:
+        if raw is not None:
+            raise _fail(tid, "data_safety", "is only for a task that claims G2")
+        return None
+    if kind != "build":
+        raise _fail(tid, "capabilities", "claims G2, which only a build task can")
+    if not isinstance(raw, dict):
+        raise _fail(tid, "data_safety",
+                    "is required for a G2 task: `notice_where`, where its tests look for the message")
+    where = _str(raw, tid, "notice_where")
+    if not _ASKS_FOR_MESSAGE.search("\n".join(brief)):
+        raise _fail(tid, "brief", "does not ask for a message to the user; a G2 brief must")
+    return DataSafety(where)
 
 
 def _missing_rule(row: dict, tid: str, caps: tuple[str, ...], kind: str, *,
