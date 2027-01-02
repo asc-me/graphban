@@ -87,21 +87,27 @@ def get_release(db: Session, project_id: str, version: str) -> Release:
     return row
 
 
+def _matches(commit: str, sha: str) -> bool:
+    """The one match rule: exact, or a hex prefix of at least MIN_SHA either way."""
+    return commit == sha or (
+        len(commit) >= MIN_SHA and (commit.startswith(sha) or sha.startswith(commit)))
+
+
 def _contains(release: Release, sha: str) -> bool:
     if len(sha) < MIN_SHA:
         return False
     sha = sha.lower()
     for c in [release.commit, *(release.commits or [])]:
-        if c == sha or (len(c) >= MIN_SHA and (c.startswith(sha) or sha.startswith(c))):
+        if _matches(c, sha):
             return True
     return False
 
 
 class ReleaseIndex:
-    """Commit -> first release, built once so a lookup is a bucket hit, not a scan of every release.
+    """Commit -> releases, built once so a lookup is a bucket hit, not a scan of every release.
 
-    Same match rule as `_contains` (exact, or a hex prefix of at least MIN_SHA either way), by
-    bucketing every recorded commit on its first MIN_SHA characters."""
+    Same match rule as `_contains` (`_matches`: exact, or a hex prefix of at least MIN_SHA
+    either way), by bucketing every recorded commit on its first MIN_SHA characters."""
 
     def __init__(self, releases: list[Release]):
         self.releases = releases
@@ -112,16 +118,21 @@ class ReleaseIndex:
                 if len(c) >= MIN_SHA:
                     self._buckets.setdefault(c[:MIN_SHA], []).append((c, at))
 
-    def first(self, sha: str) -> Release | None:
-        """The earliest release holding `sha`, or None (also for a sha too short to mean anything)."""
+    def _hits(self, sha: str) -> list[int]:
         sha = (sha or "").strip().lower()
         if len(sha) < MIN_SHA:
-            return None
-        best = None
-        for c, at in self._buckets.get(sha[:MIN_SHA], ()):
-            if (c.startswith(sha) or sha.startswith(c)) and (best is None or at < best):
-                best = at
-        return self.releases[best] if best is not None else None
+            return []
+        return sorted({at for c, at in self._buckets.get(sha[:MIN_SHA], ())
+                       if _matches(c, sha)})
+
+    def all(self, sha: str) -> list[Release]:
+        """Every release holding `sha`, in recorded order (empty for a sha too short to match)."""
+        return [self.releases[at] for at in self._hits(sha)]
+
+    def first(self, sha: str) -> Release | None:
+        """The earliest release holding `sha`, or None (also for a sha too short to mean anything)."""
+        hits = self._hits(sha)
+        return self.releases[hits[0]] if hits else None
 
     @property
     def first_published(self) -> datetime | None:
@@ -165,6 +176,22 @@ def _first_published(releases: list[Release]) -> datetime | None:
     return min((_aware(r.published_at) for r in releases), default=None)
 
 
+def _row(db: Session, item: Item, sha: str, index: ReleaseIndex,
+         first_published: datetime | None, when: datetime | None) -> dict:
+    if not sha:
+        state, first, inside = "unknown", None, []
+    else:
+        inside = index.all(sha)
+        first = inside[0] if inside else None
+        state = "released" if first else "unreleased"
+        if not first and predates_records(db, item, first_published, when=when):
+            state = "unknown"
+    return {"id": item.key, "title": item.title, "merge_commit": sha,
+            "state": state,
+            "first_release": first.version if first else None,
+            "releases": [r.version for r in inside]}
+
+
 def task_releases(db: Session, project_id: str) -> list[dict]:
     """Each merged task: its merge commit, `state` and the release it first went out in.
 
@@ -174,31 +201,32 @@ def task_releases(db: Session, project_id: str) -> list[dict]:
     from app.services import audit_export  # local: it imports a wide service graph
 
     releases = list_releases(db, project_id)
+    index = ReleaseIndex(releases)
     first_published = _first_published(releases)
     merged = merged_tasks(db, project_id)
     times = audit_export.merge_times(db, [item for item, _sha in merged]) if first_published else {}
-    rows = []
-    for item, sha in merged:
-        if not sha:
-            state, first, inside = "unknown", None, []
-        else:
-            inside = [r for r in releases if _contains(r, sha)]
-            first = inside[0] if inside else None
-            state = "released" if first else "unreleased"
-            if not first and predates_records(db, item, first_published, when=times.get(item.id)):
-                state = "unknown"
-        rows.append({"id": item.key, "title": item.title, "merge_commit": sha,
-                     "state": state,
-                     "first_release": first.version if first else None,
-                     "releases": [r.version for r in inside]})
+    rows = [_row(db, item, sha, index, first_published, times.get(item.id))
+            for item, sha in merged]
     return sorted(rows, key=lambda r: r["id"])
 
 
 def release_tasks(db: Session, release: Release) -> dict:
     """The merged tasks in one release, and which of them first went out in it."""
-    tasks = task_releases(db, release.project_id)
-    inside = [t for t in tasks if release.version in t["releases"]]
-    for t in inside:
-        t["first_in_this_release"] = t["first_release"] == release.version
-    unknown = [t for t in tasks if t["state"] == "unknown"]
+    from app.services import audit_export  # local: it imports a wide service graph
+
+    releases = list_releases(db, release.project_id)
+    index = ReleaseIndex(releases)
+    first_published = _first_published(releases)
+    merged = merged_tasks(db, release.project_id)
+    times = audit_export.merge_times(db, [item for item, _sha in merged]) if first_published else {}
+    inside, unknown = [], []
+    for item, sha in merged:
+        row = _row(db, item, sha, index, first_published, times.get(item.id))
+        if release.version in row["releases"]:
+            row["first_in_this_release"] = row["first_release"] == release.version
+            inside.append(row)
+        elif row["state"] == "unknown":
+            unknown.append(row)
+    inside.sort(key=lambda r: r["id"])
+    unknown.sort(key=lambda r: r["id"])
     return {**release_dict(release), "tasks": inside, "unknown": unknown}

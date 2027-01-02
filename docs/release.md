@@ -577,3 +577,11 @@ how it helps, the PRD, the model, send-backs, a picture, an optional `try_it` an
   the hood has none.
 - Every ticket has exactly one card. An unknown format version, template, ticket, or a missing or
   repeated ticket is refused with the reason.
+
+### Reading a story
+
+The server reads a story more kindly than it makes one (`read_story`). A card with a picture
+template the server does not know is shown without the picture; the rest of the page is shown and the
+release can still be installed. A file with an unknown format version, or one that fails validation
+for any other reason, is no story: the page shows today's grouped notes. Making a story still refuses
+an unknown template.

@@ -80,6 +80,12 @@ CANNOT_REACH = {
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/arbiter/tries"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
+    ("GET", "/api/arbiter/turns"):
+        "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
+    ("POST", "/api/arbiter/turns/starts"):
+        "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
+    ("POST", "/api/arbiter/turns/tries"):
+        "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("PUT", "/api/arbiter/watcher"):
         "keys.arbiter_watcher_limited: only the watcher key reaches /api/arbiter (no project)",
     ("POST", "/api/settings/arbiter/keys"):

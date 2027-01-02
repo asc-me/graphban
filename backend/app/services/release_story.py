@@ -45,7 +45,7 @@ def _text(value, what: str, *, required: bool = False) -> str:
     return value
 
 
-def _picture(raw, ticket: str, group: str) -> dict | None:
+def _picture(raw, ticket: str, group: str, reading: bool = False) -> dict | None:
     if raw in (None, {}):
         return None
     if group == UNDER_THE_HOOD:
@@ -54,6 +54,8 @@ def _picture(raw, ticket: str, group: str) -> dict | None:
         raise StoryInvalid(f"{ticket}: picture must be a template and its values")
     template = raw.get("template")
     if template not in TEMPLATES:
+        if reading:
+            return None  # reading: show the card without its picture
         raise StoryInvalid(f"{ticket}: unknown picture template {template!r}; "
                            f"use one of {', '.join(TEMPLATES)}")
     values = raw.get("values", {})
@@ -90,7 +92,7 @@ def _band(card: dict) -> int:
     return 0 if card["large"] else 1
 
 
-def _card(raw, facts: dict) -> dict:
+def _card(raw, facts: dict, reading: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise StoryInvalid("each card is an object")
     ticket = _text(raw.get("ticket"), "a card's ticket", required=True)
@@ -120,14 +122,14 @@ def _card(raw, facts: dict) -> dict:
         # Under the hood is never large: the layout wins over what the card says.
         "large": bool(raw.get("large")) and group != UNDER_THE_HOOD,
         "order": order,
-        "picture": _picture(raw.get("picture"), ticket, group),
+        "picture": _picture(raw.get("picture"), ticket, group, reading),
         "try_it": _text(raw.get("try_it"), f"{ticket}: place to try it") or None,
         "sources": sources,
     }
     return card
 
 
-def make_story(version: str, facts: dict[str, dict], draft: dict) -> dict:
+def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bool = False) -> dict:
     """A valid story for release `version`, from `draft` and the records in `facts`.
 
     `facts` maps each ticket in the release to `{"model", "send_backs", "prd"}`. Raises
@@ -142,7 +144,7 @@ def make_story(version: str, facts: dict[str, dict], draft: dict) -> dict:
     raw_cards = draft.get("cards")
     if not isinstance(raw_cards, list):
         raise StoryInvalid("the draft has a list of cards")
-    cards = [_card(c, facts) for c in raw_cards]
+    cards = [_card(c, facts, reading) for c in raw_cards]
     seen: dict[str, int] = {}
     for c in cards:
         seen[c["ticket"]] = seen.get(c["ticket"], 0) + 1
@@ -192,3 +194,18 @@ def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
                       "send_backs": sum(1 for d in rows if d.outcome == "bounced"),
                       "prd": item.prd_key}
     return facts
+
+
+def read_story(raw, facts: dict[str, dict]) -> dict | None:
+    """A story file as the server shows it, or None when there is no usable story.
+
+    Reading is kinder than making: a card whose picture template is unknown is kept without
+    its picture. An unknown format version, or a file that fails validation for any other
+    reason, is no story; the caller shows today's grouped notes."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        version = _text(raw.get("release"), "the release version", required=True)
+        return make_story(version, facts, raw, reading=True)
+    except StoryInvalid:
+        return None
