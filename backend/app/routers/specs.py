@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
 from app import errors
+from app.errors import Refused
 from app.db import get_db
 from app.models import ApiKey, DesignSet, User
 from app.security import authz
@@ -541,3 +542,68 @@ def put_review_setting(slug: str, body: ReviewSettingIn, db: Session = Depends(g
     authz.require_writable(db, user.id, body.project_id)
     return _call(reviews_svc.set_review_required, db, project_id=body.project_id, slug=slug,
                  required=body.required, reason=body.reason, actor=f"user:{user.id}")
+
+
+class LevelIn(BaseModel):
+    project_id: str
+    level: str
+
+
+@router.get("/reviews/level")
+def get_review_level(project_id: str, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    """The project's security review level (off, advise, enforce) and the counts of a
+    person's marks on findings (GRPH-3476)."""
+    authz.require_readable(db, user.id, project_id)
+    return _call(reviews_svc.level_view, db, project_id)
+
+
+@router.put("/reviews/level")
+def put_review_level(body: LevelIn, db: Session = Depends(get_db),
+                     user: User = Depends(get_current_user)):
+    authz.require_writable(db, user.id, body.project_id)
+    try:
+        return _call(reviews_svc.set_review_level, db, project_id=body.project_id,
+                     level=body.level, actor=f"user:{user.id}",
+                     role=authz.project_role(db, user.id, body.project_id))
+    except reviews_svc.NotPermitted as e:
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
+
+
+class RatingIn(BaseModel):
+    project_id: str
+    rating: str
+
+
+@router.post("/{slug}/security-review/findings/{finding_id}/rating")
+def rate_security_finding(slug: str, finding_id: str, body: RatingIn,
+                          db: Session = Depends(get_db),
+                          user: User = Depends(get_current_user)):
+    """Mark a finding right, wrong or not useful (GRPH-3476)."""
+    authz.require_writable(db, user.id, body.project_id)
+    try:
+        return _call(reviews_svc.rate_finding, db, project_id=body.project_id, slug=slug,
+                     finding_id=finding_id, rating=body.rating, actor=f"user:{user.id}")
+    except reviews_svc.NotPermitted as e:
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
+
+
+class VerdictRiskIn(BaseModel):
+    project_id: str
+    rule: str
+    reason: str = ""
+    until: datetime | None = None
+
+
+@router.post("/{slug}/security-review/verdicts/accept")
+def accept_verdict_risk(slug: str, body: VerdictRiskIn, db: Session = Depends(get_db),
+                        user: User = Depends(get_current_user)):
+    """The owner or an admin accepts the risk of a rule that differs (GRPH-3476)."""
+    authz.require_writable(db, user.id, body.project_id)
+    try:
+        return _call(reviews_svc.accept_verdict_risk, db, project_id=body.project_id,
+                     slug=slug, rule=body.rule, reason=body.reason, until=body.until,
+                     actor=f"user:{user.id}",
+                     role=authz.project_role(db, user.id, body.project_id))
+    except reviews_svc.NotPermitted as e:
+        raise Refused(403, str(e), rule_id="spec_review.person_only") from e
