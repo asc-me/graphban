@@ -238,12 +238,14 @@ CAUSE_LABELS = {
     NONE: "None. The trail says the agent was told",
 }
 
-# What a label gap should have carried: the words the diagram format defines.
-LABEL_WORDS = ("security label", "boundary", "auth", "transit", "%% data", "%% link")
+# What a label gap should have carried: the tokens the diagram format defines.
+# Bare words such as "auth" match author/authentication prose and would read as a
+# clean trail (D1). These tokens do not.
+LABEL_WORDS = ("%% boundary", "%% data", "%% link", "auth=", "transit=", "security label")
 
 
 def mentions(text: str | None, terms) -> bool:
-    """True when `text` cites any of `terms` (a spec id or slug, or a label word)."""
+    """True when `text` cites any of `terms` (a spec id or slug, or a label token)."""
     low = (text or "").lower()
     return any(t and t.lower() in low for t in terms or [])
 
@@ -264,11 +266,8 @@ def decide(section_mentions: bool, rule_asks: bool, tickets_mention: bool,
     return NONE
 
 
-def needed_terms(db: Session, project_id: str, need: str) -> list[str]:
-    """What the work should have carried for one gap: the live specs' ids and slugs for a
-    part or connection, the diagram format's label words for a label."""
-    if need == "label":
-        return list(LABEL_WORDS)
+def spec_terms(db: Session, project_id: str) -> list[str]:
+    """The live specs' ids and slugs: what a part or connection gap should have carried."""
     from app.services import spec_evidence as ev
 
     out: list[str] = []
@@ -278,6 +277,23 @@ def needed_terms(db: Session, project_id: str, need: str) -> list[str]:
             if isinstance(v, str) and v and v not in out:
                 out.append(v)
     return out
+
+
+def needed_terms(db: Session, project_id: str, need: str, *,
+                 specs: list[str] | None = None) -> list[str]:
+    """What the work should have carried for one gap: the live specs' ids and slugs for a
+    part or connection, the diagram format's label tokens for a label."""
+    if need == "label":
+        return list(LABEL_WORDS)
+    return list(specs) if specs is not None else spec_terms(db, project_id)
+
+
+def rules_ask(rul: dict | None, terms: list[str]) -> bool:
+    """True when a rule on a live spec cites what the work should have carried."""
+    for r in (rul or {}).get("rules") or []:
+        if mentions(r.get("rule"), terms) or mentions(r.get("check"), terms):
+            return True
+    return False
 
 
 def _prd_tickets_text(db: Session, item: Item) -> list[str]:
@@ -321,38 +337,21 @@ def gap_needs(db: Session, project_id: str, mat=None, lab=None) -> dict[tuple[st
     return need
 
 
-def gaps(db: Session, project_id: str) -> list[tuple[str, str]]:
-    """The gaps on the Evidence tab: parts and connections the live specs do not draw, and
-    connections and stores whose label is missing or contradicted."""
-    from app.services import spec_evidence as ev
-
-    m = ev.match(db, project_id)
-    out: list[tuple[str, str]] = []
-    if m.get("status") == ev.MEASURED:
-        out = [(PART, n) for n in m["components"]["recorded_not_drawn"]]
-        for label in m["connections"]["recorded_not_drawn"]:
-            a, _, b = label.partition(" > ")
-            out.append((CONNECTION, connection_key(a, b)))
-    # A missing or contradicted label starts from the connection or store that lacks it.
-    lab = ev.labels(db, project_id)
-    for c in lab.get("crossings") or []:
-        if c.get("stack") and (not c["labelled"] or c["contradicted"]):
-            out.append((CONNECTION, c["stack"]))
-    for st in lab.get("stores") or []:
-        if st.get("stack") and not st["labelled"]:
-            out.append((PART, st["stack"]))
-    return sorted(set(out))
-
-
-def summary(db: Session, project_id: str, mat=None, lab=None) -> dict:
+def summary(db: Session, project_id: str, mat=None, lab=None, rul=None) -> dict:
     """Every gap's trail, its possible cause, and the counts the Specs page shows.
     `with_missing_step` is how many trails name a missing step, so recording that has stopped
-    working is noticed. `causes` counts each possible cause; nothing here refuses (D4)."""
+    working is noticed. `causes` counts each possible cause; nothing here refuses (D4).
+    `mat`, `lab` and `rul` are the project-wide results when the caller already computed them."""
+    from app.services import spec_evidence as ev
+
     needs = gap_needs(db, project_id, mat, lab)
+    specs = spec_terms(db, project_id)
+    rul = ev.rule_checks(db, project_id) if rul is None else rul
     trails = []
     for k, key in sorted(needs):
         t = trail(db, project_id, k, key)
-        t["possible_cause"] = cause_of(db, t, needed_terms(db, project_id, needs[(k, key)]))
+        terms = needed_terms(db, project_id, needs[(k, key)], specs=specs)
+        t["possible_cause"] = cause_of(db, t, terms, rule_asks=rules_ask(rul, terms))
         trails.append(t)
     by: dict[str, int] = {}
     for t in trails:

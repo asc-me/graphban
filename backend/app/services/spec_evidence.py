@@ -955,7 +955,7 @@ def design_summary(db: Session, project_id: str) -> dict:
                       "blocking": False})
     from app.services import spec_causes
 
-    counts = spec_causes.summary(db, project_id, mat, lab)["counts"]
+    counts = spec_causes.summary(db, project_id, mat, lab, rul)["counts"]
     return {"sent": sent, "specs": specs,
             "trails": {"total": counts["trails"],
                        "with_missing_step": counts["with_missing_step"]}}
