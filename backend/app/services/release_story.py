@@ -94,6 +94,22 @@ def _band(card: dict) -> int:
     return 0 if card["large"] else 1
 
 
+def _try_it(raw, ticket: str, reading: bool) -> str | None:
+    """A page of the app, or `command: ...`. Making a story refuses a page the app does not
+    list; reading keeps the card and drops the place."""
+    text = _text(raw, f"{ticket}: place to try it") or None
+    if text is None:
+        return None
+    from app.services import app_pages
+
+    why = app_pages.check_try_it(text)
+    if why:
+        if reading:
+            return None
+        raise StoryInvalid(f"{ticket}: {why}")
+    return text
+
+
 def _card(raw, facts: dict, reading: bool = False) -> dict:
     if not isinstance(raw, dict):
         raise StoryInvalid("each card is an object")
@@ -125,7 +141,7 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         "large": bool(raw.get("large")) and group != UNDER_THE_HOOD,
         "order": order,
         "picture": _picture(raw.get("picture"), ticket, group, reading),
-        "try_it": _text(raw.get("try_it"), f"{ticket}: place to try it") or None,
+        "try_it": _try_it(raw.get("try_it"), ticket, reading),
         "sources": sources,
     }
     return card
