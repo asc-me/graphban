@@ -336,3 +336,7 @@ the text behind it is `inert` until it closes (`PrdSectionWork.tsx`).
 The facts carry an **Acceptance** link for an approved or closed PRD. It opens
 `AcceptancePanel` at `prds/:id/acceptance` with a link back to the text; it only reads. The
 Coverage and Acceptance tabs stay in Edit.
+
+### Possible causes of a spec gap (GRPH-P176)
+
+A gap on a live spec's Evidence tab can carry the tag **Possible PRD gap** or **Possible prompt issue**. Opening it shows the trail (the gap, the ticket, its PRD section, the instructions its agent received), each step linked and a missing step named. A person who can edit confirms the cause or says **That's not the cause** (the tag stays hidden until the trail changes); an agent is refused both. **File as a prompt issue** files a fix on the maintenance line with the trail, or offers a report to Graphban that the person reads before it is sent. Causes only report: no approval, sign-off or merge depends on one. `get_document` on a live spec returns them under `evidence.causes`.
