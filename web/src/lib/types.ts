@@ -1649,6 +1649,20 @@ export interface TriageProjectLinkRow extends TriageFeedBase {
   agree_contract?: boolean;
 }
 
+/** The clause question a contract negotiation asked, shown in the linked project too (GRPH-3671). */
+export interface TriageNegotiationQuestionRow extends TriageFeedBase {
+  kind: "negotiation_question";
+  question: string | null;
+  options: string[];
+  link_id: string | null;
+  negotiation_id: string;
+  clause_id: number | null;
+  cause: string;
+  action?: string | null;
+  from: { id: string; name: string | null };
+  to: { id: string };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
