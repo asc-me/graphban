@@ -2,6 +2,7 @@
  "exports": {
   "Agent": "class",
   "AgentCall": "class",
+  "AgentInstruction": "class",
   "Alert": "class",
   "ApiKey": "class",
   "AppTopology": "class",
@@ -23,6 +24,7 @@
   "BenchBaseline": "class",
   "BenchRequest": "class",
   "BenchRun": "class",
+  "BenchStudy": "class",
   "BenchSuite": "class",
   "BenchSuiteTask": "class",
   "BenchVendorTerms": "class",
@@ -110,6 +112,7 @@
   "Membership": "class",
   "MemoryShard": "class",
   "Milestone": "class",
+  "NegotiationStart": "class",
   "OAuthClient": "class",
   "OAuthConnection": "class",
   "OAuthToken": "class",
@@ -402,6 +405,76 @@
       "projects.id"
      ],
      "ondelete": null
+    }
+   ]
+  },
+  "agent_instructions": {
+   "columns": [
+    {
+     "name": "hash",
+     "type": "String{\"length\": 64}",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "text",
+     "type": "Text",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "skills",
+     "type": "JSON",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "created_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "last_used_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "text_deleted_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_agent_instructions_last_used_at",
+     "columns": [
+      "last_used_at"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "hash"
+     ]
     }
    ]
   },
@@ -983,6 +1056,30 @@
     {
      "name": "spec_review_slug",
      "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_id",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_side",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_round",
+     "type": "Integer",
      "nullable": true,
      "primary_key": false,
      "server_default": null,
@@ -3925,6 +4022,166 @@
      ],
      "target": [
       "projects.id"
+     ],
+     "ondelete": null
+    }
+   ]
+  },
+  "bench_studies": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "project_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "projects.id|None"
+     ]
+    },
+    {
+     "name": "vendor",
+     "type": "String{\"length\": 32}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "model",
+     "type": "String{\"length\": 64}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "harness",
+     "type": "String{\"length\": 64}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "provider",
+     "type": "String{\"length\": 64}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "studied_on",
+     "type": "String{\"length\": 10}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "run_by",
+     "type": "String{\"length\": 128}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "url",
+     "type": "String{\"length\": 512}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "runs_per_job",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "other_model_ran_same",
+     "type": "Boolean",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "false",
+     "foreign_keys": []
+    },
+    {
+     "name": "findings",
+     "type": "JSON",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "replaced_by_run_id",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "bench_runs.id|None"
+     ]
+    },
+    {
+     "name": "created_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_bench_studies_project_id",
+     "columns": [
+      "project_id"
+     ],
+     "unique": false
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "project_id"
+     ],
+     "target": [
+      "projects.id"
+     ],
+     "ondelete": null
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "replaced_by_run_id"
+     ],
+     "target": [
+      "bench_runs.id"
      ],
      "ondelete": null
     }
@@ -7047,6 +7304,22 @@
     {
      "name": "tier_head",
      "type": "String{\"length\": 128}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "instructions_hash",
+     "type": "String{\"length\": 64}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "instructions_brief",
+     "type": "Text",
      "nullable": true,
      "primary_key": false,
      "server_default": null,
@@ -15344,6 +15617,160 @@
     }
    ]
   },
+  "negotiation_starts": {
+   "columns": [
+    {
+     "name": "id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": true,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "negotiation_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": [
+      "contract_negotiations.id|CASCADE"
+     ]
+    },
+    {
+     "name": "side",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "round",
+     "type": "Integer",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "0",
+     "foreign_keys": []
+    },
+    {
+     "name": "seat_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "key_id",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "machine",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "model",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "harness",
+     "type": "String",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "started_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "ended_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "ending",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "detail",
+     "type": "Text",
+     "nullable": false,
+     "primary_key": false,
+     "server_default": "",
+     "foreign_keys": []
+    },
+    {
+     "name": "open_slot",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    }
+   ],
+   "indexes": [
+    {
+     "name": "ix_negotiation_starts_negotiation_id",
+     "columns": [
+      "negotiation_id"
+     ],
+     "unique": false
+    },
+    {
+     "name": "ix_negotiation_starts_open_slot",
+     "columns": [
+      "open_slot"
+     ],
+     "unique": true
+    }
+   ],
+   "constraints": [
+    {
+     "kind": "primary_key",
+     "name": null,
+     "columns": [
+      "id"
+     ]
+    },
+    {
+     "kind": "foreign_key",
+     "name": null,
+     "columns": [
+      "negotiation_id"
+     ],
+     "target": [
+      "contract_negotiations.id"
+     ],
+     "ondelete": "CASCADE"
+    }
+   ]
+  },
   "oauth_clients": {
    "columns": [
     {
@@ -19710,6 +20137,22 @@
      "primary_key": false,
      "server_default": "[]",
      "foreign_keys": []
+    },
+    {
+     "name": "from_agreed_by_user_id",
+     "type": "String",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "from_agreed_at",
+     "type": "DateTime{\"timezone\": true}",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
     }
    ],
    "indexes": [
@@ -23927,6 +24370,14 @@
     },
     {
      "name": "section_hashes",
+     "type": "JSON",
+     "nullable": true,
+     "primary_key": false,
+     "server_default": null,
+     "foreign_keys": []
+    },
+    {
+     "name": "submitted_fingerprints",
      "type": "JSON",
      "nullable": true,
      "primary_key": false,

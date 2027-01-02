@@ -746,6 +746,19 @@ once: it only recommends, and the person decides on the Triage page
   server recorded its start is recorded as `failed_to_start` in the same cycle. The watcher's
   key is in neither the child's environment, command line nor files. A server without
   `/api/arbiter` answers 404 and the watcher says so and starts nothing.
+- **Agents on contract negotiation turns (GRPH-3675, GRPH-P174).** The same whole-server watcher
+  key reads `GET /api/arbiter/turns` (running negotiations with no agent on the current turn,
+  oldest first, with the arbiter's model and, per turn, whether one can start and why not), asks
+  `POST /api/arbiter/turns/starts` for one (seat and the side's negotiation key in one
+  transaction; a 409 leaves nothing behind and uses no try) and reports how it ended at
+  `POST /api/arbiter/turns/tries`. Arbiter starts and negotiation starts count together against
+  `max_running` under one lock, a start waits while an arbiter question could start, and the
+  arbiter's model check and machine pause apply. A start with no ending is given up after 20
+  minutes; a turn already stored counts as finished (`taken`), so an agent that died leaves the
+  earlier turns saved and the turn open. The second failure on one turn files one question in
+  the linking project (in both projects' Triage) offering `Try again`. A negotiation's view says
+  why nothing runs (`not_running`): no model, no machine, out of quota, signed out on a named
+  machine, behind arbiter questions, or a person asked.
 - **One model for the server (GRPH-3428).** The server setting stores one `harness:model`.
   `GET /api/settings/arbiter` lists `choices`: the packaged tier map's (`fleet_matrix.ROWS`)
   `frontier` and `s` rows on a harness whose child can be limited to the arbiter's tools

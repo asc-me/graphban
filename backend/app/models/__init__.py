@@ -6390,6 +6390,39 @@ class ArbiterStart(Base):
     open_slot: Mapped[str | None] = mapped_column(String, nullable=True, unique=True)
 
 
+class NegotiationStart(Base):
+    """One agent start on one turn of a contract negotiation (GRPH-3675, GRPH-P174).
+
+    Written in the transaction that makes the seat and the side's negotiation key. `round` is
+    the negotiation's `rounds` when the turn was open. `open_slot` is
+    `"<negotiation id>:<side>:<round>"` while the start has no ending and NULL after, under a
+    unique index: one open start per turn. `ending`: `taken` (the turn was stored), a failure
+    (`exited`, `timed_out`, `failed_to_start`, `gave_up`), or `out_of_quota` / `signed_out`
+    (no try used)."""
+
+    __tablename__ = "negotiation_starts"
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    negotiation_id: Mapped[str] = mapped_column(
+        ForeignKey("contract_negotiations.id", ondelete="CASCADE"), index=True, nullable=False)
+    side: Mapped[str] = mapped_column(String, nullable=False)
+    round: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    seat_id: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    key_id: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    machine: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    model: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    harness: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 nullable=False)
+    ended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    ending: Mapped[str | None] = mapped_column(String, nullable=True)
+    detail: Mapped[str] = mapped_column(Text, nullable=False, default="", server_default="")
+    open_slot: Mapped[str | None] = mapped_column(String, nullable=True)
+
+    __table_args__ = (Index("ix_negotiation_starts_open_slot", "open_slot", unique=True),)
+
+
 class Release(Base):
     """One published release of a project (GRPH-3489, P166).
 

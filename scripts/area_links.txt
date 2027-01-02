@@ -226,6 +226,10 @@ memory -> platform | existing
 memory -> rule_toggles | existing
 memory -> sync_storage | existing
 messages -> keys | existing
+negotiation_starts -> negotiation_questions | files the one question for a turn that failed twice (GRPH-3675)
+negotiation_starts -> negotiations | reads the turn and makes the side's negotiation key (GRPH-3675)
+negotiation_starts -> rulings | reads the arbiter questions that could start first (GRPH-3675)
+negotiations -> negotiation_starts | the view says why no agent is running (GRPH-3675)
 observations -> fleet | existing
 observations -> rule_measure | existing
 observations -> rules | existing
