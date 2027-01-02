@@ -1187,6 +1187,21 @@ class SendBackIn(BaseModel):
     note: str
 
 
+class TurnOnIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    direction: str
+    action: str
+
+
+class ClauseAnswerIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    clause_id: int
+    option: str | None = None
+    text: str | None = None
+    accept_ruling: int | None = None
+    turn_on: TurnOnIn | None = None
+
+
 def _negotiation_for_person(db: Session, user: User, link_id: str):
     """The link's open negotiation, or the latest one; 404 when there is none."""
     from sqlalchemy import select
@@ -1256,6 +1271,32 @@ def send_back_link_contract(
         db, user, link_id, "send_back_contract",
         lambda nid: contract_signing_svc.send_back(
             db, negotiation_id=nid, user_id=user.id, note=body.note))
+
+
+@links_router.post("/{link_id}/negotiation/answer")
+def answer_link_clause(
+    link_id: str,
+    body: ClauseAnswerIn,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """A signed-in owner of either project answers the question on a clause the agents stopped
+    on (GRPH-3672): an option, their own words, or the arbiter's recommendation, and
+    optionally the action the clause needs turned on. Keys and agents never reach it."""
+    from app.services import negotiation_questions as nq
+
+    _, neg = _negotiation_for_person(db, user, link_id)
+    try:
+        return nq.answer(
+            db, user=user, neg_id=neg.id, clause_id=body.clause_id, option=body.option,
+            text=body.text, accept_ruling=body.accept_ruling,
+            turn_on=body.turn_on.model_dump() if body.turn_on else None)
+    except nq.NotOwner as e:
+        raise HTTPException(403, str(e)) from e
+    except NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except (Validation, rulings_svc.RulingRefused) as e:
+        raise HTTPException(422, str(e)) from e
 
 
 def _decide_link(db: Session, user: User, link_id: str, accept: bool,
