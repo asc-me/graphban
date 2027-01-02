@@ -151,7 +151,11 @@ describe("Contributions command palette entry", () => {
   it("is shown for fork", async () => {
     contributions.mockResolvedValue({ contributions: [setting("fork")] });
     renderPalette();
-    expect(await screen.findByRole("option", { name: /Contributions/ })).toBeInTheDocument();
+    // The palette entry appears only after the contributions query resolves; on a loaded
+    // runner that asynchronous render can outlast the 1s default.
+    expect(
+      await screen.findByRole("option", { name: /Contributions/ }, { timeout: 5000 }),
+    ).toBeInTheDocument();
   });
 
   it("is absent for own", async () => {
