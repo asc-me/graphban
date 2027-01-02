@@ -126,7 +126,7 @@ def test_a_sign_off_then_a_bug_on_overlapping_touchpoints_is_a_miss_unconfirmed(
     assert check.verdict == "signed_off"
 
     bug = items_svc.create_item(
-        db, title="regressed", tags=["bug"], status="next", project_id=proj,
+        db, title="regressed", description=f"caused by {tel.item_id}", tags=["bug"], status="next", project_id=proj,
         touchpoints=["backend/alembic/versions/0121.py"])
     db.expire_all()
     check = _check_for(db, tel.item_id)
@@ -148,7 +148,7 @@ def test_a_bug_closed_not_a_bug_withdraws_the_check_and_f2_says_overlap(
     planner = _agent(client, key, "planner")
     tel = _attempt(client, key, db, planner, "signed-work")
     bug = items_svc.create_item(
-        db, title="false alarm", tags=["bug"], status="next", project_id=proj,
+        db, title="false alarm", description=f"caused by {tel.item_id}", tags=["bug"], status="next", project_id=proj,
         touchpoints=["backend/alembic/versions/0121.py"])
     items_svc.update_item(db, bug.id, tags=["bug", "not-a-bug"])
     db.expire_all()
@@ -165,7 +165,7 @@ def test_unrelated_classification_also_withdraws(client, key, db, proj, auth):
     planner = _agent(client, key, "planner")
     tel = _attempt(client, key, db, planner, "signed-work")
     bug = items_svc.create_item(
-        db, title="other area", tags=["bug"], status="next", project_id=proj,
+        db, title="other area", description=f"caused by {tel.item_id}", tags=["bug"], status="next", project_id=proj,
         touchpoints=["backend/alembic/versions/0121.py"])
     db.add(WorkClassification(
         item_id=bug.id, prd_id="p", outcome="unrelated", reasoning="different",
@@ -188,7 +188,7 @@ def test_a_bug_filed_after_fourteen_and_a_half_days_is_not_a_miss(
     tel.derived_at = past
     db.commit()
     items_svc.create_item(
-        db, title="late bug", tags=["bug"], status="next", project_id=proj,
+        db, title="late bug", description=f"caused by {tel.item_id}", tags=["bug"], status="next", project_id=proj,
         touchpoints=["backend/alembic/versions/0121.py"])
     db.expire_all()
     check = _check_for(db, tel.item_id)
