@@ -62,6 +62,10 @@ class Proposed:
     #: GRPH-3487. Which labels the PR is missing and why; "" when it carries them all.
     #: Never a reason the PR did not open.
     labels_note: str = ""
+    #: GRPH-3739. The update PR this proposal found had been closed by a person and was
+    #: left closed rather than reopened; callers wait for a person instead of opening a
+    #: sibling or merging the declined update.
+    declined: bool = False
 
 
 def find() -> str:
@@ -1156,6 +1160,35 @@ def open_prs(repo: Path) -> list[dict]:
     return rows or []
 
 
+_CLOSED_PR_FIELDS = (
+    "number,url,state,body,headRefName,headRefOid,baseRefName,isCrossRepository"
+)
+CLOSED_UPDATE_LIMIT = 100
+
+
+def closed_prs_read(repo: Path, base: str) -> tuple[list[dict] | None, str]:
+    """Search closed, unmerged update PRs for this base (GRPH-3739).
+
+    A full page can prove a decline but cannot prove its absence. The caller checks
+    for the target commit before deciding whether the search was complete.
+    """
+    from .upstream_sync import UPDATE_BRANCH_PREFIX
+
+    unread = "the closed update PR search could not be read"
+    try:
+        done = _gh(repo, "pr", "list", "--state", "closed", "--base", base,
+                   "--search", f"head:{UPDATE_BRANCH_PREFIX} is:unmerged sort:updated-desc",
+                   "--limit", str(CLOSED_UPDATE_LIMIT), "--json", _CLOSED_PR_FIELDS)
+        if done.returncode:
+            return None, f"{unread}: {done.stderr.strip() or 'gh pr list failed'}"[:200]
+        rows = json.loads(done.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"{unread}: {exc}"[:200]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None, f"{unread}: expected a list of PRs"
+    return rows, ""
+
+
 def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
     """`(rows, version)`: the open PRs as this host's drains last read them (GRPH-3488).
 
@@ -1483,6 +1516,13 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     pr, why = read_update_pr(repo, url, branch=branch, base=base, head=head)
                     if pr is None or pr.get("state") != "CLOSED" or pr.get("number") != number:
                         return Proposed(branch=branch, reason=why or "update PR changed")
+                    # A person closed the update PR, declining this target commit. Do not
+                    # reopen it and auto-merge what they closed (GRPH-3739).
+                    return Proposed(
+                        branch=branch, url=url, skipped=True,
+                        reason=f"update PR #{number} was closed; waiting for a person",
+                        declined=True,
+                    )
                 # GRPH-1452: a PR closed as superseded, whose branch has since moved,
                 # is reopened here. Leaving it closed is "already has closed PR; not
                 # opening a sibling", and the item then sits in review with no PR.
