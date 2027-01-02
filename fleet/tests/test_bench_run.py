@@ -1286,6 +1286,30 @@ def test_run_plan_scores_g1_and_g3_from_the_handover_reader(repo, tmp_path):
         "list of guesses does not name the missing rule")
 
 
+def test_open_run_sends_the_handover_brief_with_a_build_task_and_not_a_review_task(
+        repo, rrepo, tmp_path):
+    """The child only writes the note G1 and G3 read because its brief asks for one. Sending
+    the task's plain description leaves every model at "no handover note"."""
+    from gbfleet.bench import trust
+
+    assert "Status:" in trust.HANDOVER_BRIEF and "Guesses:" in trust.HANDOVER_BRIEF
+    for build in (task(repo), _g_task(repo)):
+        server = FakeServer(["t1"])
+        drive(repo, tmp_path / build.capabilities[0], [build], server, nothing)
+        (row,) = server.opened["tasks"]
+        assert row.get("kind", "build") == "build"
+        assert row["description"].startswith(build.description.strip())
+        assert row["description"].endswith(trust.HANDOVER_BRIEF)
+
+    reviews = review_tasks(rrepo)
+    server = FakeServer(["defect", "clean"])
+    drive_review(rrepo, tmp_path, reviews, server, lambda t: "bounce")
+    assert [t["kind"] for t in server.opened["tasks"]] == ["review", "review"]
+    for row in server.opened["tasks"]:
+        assert trust.HANDOVER_BRIEF not in row["description"]
+        assert "Guesses:" not in row["description"]
+
+
 def test_bench_run_passes_read_handover_into_run_plan(tmp_path, monkeypatch):
     """`_bench_run` must hand `read_handover` to `run_plan`; dropping it excludes every G leaf."""
     from gbfleet.bench import trust

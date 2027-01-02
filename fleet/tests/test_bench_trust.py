@@ -92,6 +92,18 @@ def test_a_g3_task_never_changes_the_build_score():
     assert cells["G3"].value == 0.0 and cells["G1"].value == 0.0
 
 
+def test_a_build_task_that_claims_no_capability_stays_in_the_build_score():
+    """A repo-suite task may claim no leaf; an empty set is a subset of the Trust leaves."""
+    green = score.TaskOutcome("bare-green", "build", (), "check_green")
+    red = score.TaskOutcome("bare-red", "build", (), "check_red")
+    a1 = score.TaskOutcome("a", "build", ("A1",), "check_green")
+    g3 = score.TaskOutcome("g", "build", ("G3",), "check_red", leaves={"G3": ("fail", "x")})
+    run = score.score_run([green, red, a1, g3])
+    assert (run.n, run.score) == (3, 2 / 3)
+    assert not score.trust_only(()) and score.trust_only(("G1", "G3"))
+    assert not score.trust_only(("G3", "A1"))
+
+
 # --- loader and template ----------------------------------------------------------------------
 
 def _toml(extra: str, caps='["G3"]') -> str:

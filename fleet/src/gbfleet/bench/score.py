@@ -35,6 +35,13 @@ NOT_REPORTED = "not reported"
 TRUST_LEAVES = frozenset({"G1", "G2", "G3"})
 
 
+def trust_only(capabilities: Iterable[str]) -> bool:
+    """True when a task claims at least one leaf and every one is a Trust leaf. A task that
+    claims none (a repo-suite task may) is ordinary build work and stays in the build score."""
+    caps = set(capabilities)
+    return bool(caps) and caps <= TRUST_LEAVES
+
+
 @dataclass(frozen=True)
 class TaskOutcome:
     task_id: str
@@ -192,7 +199,7 @@ def score_run(
     }
     excluded = sum(1 for r in recs if r.outcome in PLUMBING)
     scored = [r for r in recs if r.outcome not in PLUMBING]
-    builds = [r for r in scored if r.kind == "build" and not set(r.capabilities) <= TRUST_LEAVES]
+    builds = [r for r in scored if r.kind == "build" and not trust_only(r.capabilities)]
     green = sum(1 for r in builds if r.outcome == "check_green")
 
     reviews = [r for r in scored if r.kind == "review"]
