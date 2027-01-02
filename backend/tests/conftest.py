@@ -256,7 +256,7 @@ PROJECT_GUARD_FILES = frozenset({
     "test_key_route_reach.py", "test_lean_projection.py", "test_linear_adapter.py",
     "test_live.py", "test_llm_meter.py", "test_lock_constraints.py", "test_mcp_annotations.py",
     "test_mcp_contract_snapshot.py", "test_mcp_errors.py", "test_mcp_footprint.py",
-    "test_mcp_role_manifest.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
+    "test_mcp_role_manifest.py", "test_negotiation_key.py", "test_origin_app.py", "test_phase4.py", "test_playbooks.py",
     "test_prd_coverage.py", "test_prd_key_own_wave.py", "test_prd_key_routes.py",
     "test_prd_sync.py", "test_presence_no_write_path.py", "test_project_delete.py",
     "test_project_link_consent.py", "test_project_link_reach.py",

@@ -464,6 +464,9 @@ def renew_idle_key(db: Session, user: User, session_id: str | None,
     new.arbiter_question_id = row.arbiter_question_id
     new.spec_review_seat_id = row.spec_review_seat_id
     new.spec_review_slug = row.spec_review_slug
+    new.negotiation_id = row.negotiation_id
+    new.negotiation_side = row.negotiation_side
+    new.negotiation_round = row.negotiation_round
     new.build_only = bool(getattr(row, "build_only", False))
     # Dropping this would let the successor outlive the key that asked for the old one.
     new.minted_by_key_id = row.minted_by_key_id
@@ -809,6 +812,20 @@ def spec_review_key_alive(db: Session, row: ApiKey) -> bool:
     return seat is not None and enrolment_state(seat) in ("unused", "consumed")
 
 
+def negotiation_key_alive(db: Session, row: ApiKey) -> bool:
+    """Whether a negotiation key still grants anything (GRPH-3670): while the negotiation is
+    open, it is still this key's side's turn, and no turn has been stored since the key was
+    minted. Taking the turn, a stop, or any later round ends it; so does expiry (20 minutes,
+    set at mint)."""
+    from app.models import ContractNegotiation
+    from app.services.negotiations import TURN_STATES
+
+    neg = db.get(ContractNegotiation, row.negotiation_id)
+    return (neg is not None and neg.state in TURN_STATES
+            and neg.turn_side == row.negotiation_side
+            and neg.rounds == row.negotiation_round)
+
+
 def _minting_key_alive(db: Session, row: ApiKey) -> bool:
     parent = db.get(ApiKey, row.minted_by_key_id)
     if parent is None or parent.revoked:
@@ -859,6 +876,9 @@ def _verified(db: Session, facts: tuple | None) -> ApiKey | None:
         return None
     # A spec-review key dies with its seat (GRPH-3467), derived on every call.
     if row.spec_review_seat_id and not spec_review_key_alive(db, row):
+        return None
+    # A negotiation key dies with its turn (GRPH-3670), derived on every call.
+    if row.negotiation_id and not negotiation_key_alive(db, row):
         return None
     # A key minted on another key's say dies with that key: revoked, expired or gone.
     if row.minted_by_key_id and not _minting_key_alive(db, row):
