@@ -36,6 +36,7 @@ def upgrade() -> None:
         sa.Column("target_commit", sa.String(), nullable=True),
         sa.Column("title", sa.String(), nullable=True),
         sa.Column("description", sa.Text(), nullable=True),
+        sa.Column("failure_reason", sa.Text(), nullable=True),
         sa.Column("files", sa.JSON(), nullable=False, server_default="[]"),
         sa.Column("size", sa.Integer(), nullable=False, server_default="0"),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),

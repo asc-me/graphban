@@ -5934,8 +5934,8 @@ export interface ContributionWrite {
 }
 
 /** A contribution request's state (GRPH-3566, P170): picked and waiting for the watcher,
- * or built with a preview ready for a person to check. */
-export type ContributionRequestStatus = "requested" | "prepared";
+ * built with a preview ready for a person to check, or failed with a plain reason. */
+export type ContributionRequestStatus = "requested" | "prepared" | "failed";
 
 /** One file changed in a prepared contribution preview. */
 export interface ContributionPreviewFile {
@@ -5974,6 +5974,8 @@ export interface ContributionRequest {
   /** Picked tickets that depend on tickets not picked; named in the preview. */
   dependencies: ContributionTicketRef[];
   preview: ContributionPreview | null;
+  /** Plain reason the watcher could not prepare the branch, when status is `failed`. */
+  failure_reason?: string;
   /** The exact blob version of every file sent with this contribution. */
   file_versions: Record<string, string>;
   created_at: string | null;

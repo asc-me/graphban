@@ -218,6 +218,8 @@ _CONTRIBUTION_UPDATE_PROBLEM_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/update-problem$")
 _CONTRIBUTION_PREVIEW_RE = re.compile(
     r"^/api/projects/[^/]+/contributions/requests/[^/]+/preview$")
+_CONTRIBUTION_FAILURE_RE = re.compile(
+    r"^/api/projects/[^/]+/contributions/requests/[^/]+/failure$")
 
 
 def _is_contribution_target_report(path: str) -> bool:
@@ -234,6 +236,10 @@ def _is_contribution_update_problem(path: str) -> bool:
 
 def _is_contribution_preview(path: str) -> bool:
     return bool(_CONTRIBUTION_PREVIEW_RE.match(path))
+
+
+def _is_contribution_failure(path: str) -> bool:
+    return bool(_CONTRIBUTION_FAILURE_RE.match(path))
 
 
 def _is_bench_request_act(path: str) -> bool:
@@ -1942,6 +1948,21 @@ class Graphban:
             raise ObservationRefused(f"{path}: empty reply")
         return got
 
+    def post_contribution_failure(
+        self, *, request_id: str, repo: str, reason: str,
+        project_id: str = "", timeout: float = 10.0,
+    ) -> dict:
+        """Report that a contribution could not be prepared, with a plain reason
+        (GRPH-3566, P170). Raises ObservationRefused when it did not land."""
+        project = project_id or self.project_id
+        path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
+                + f"/{request_id}/failure")
+        payload: dict[str, Any] = {"repo": repo, "reason": reason}
+        got = self._post(path, payload, timeout=timeout, strict=True)
+        if not isinstance(got, dict):
+            raise ObservationRefused(f"{path}: empty reply")
+        return got
+
     def post_target_report(self, *, repo: str, target_repo: str, readable: bool,
                            checked_at: str, can_open_pr: bool | None = None,
                            branches: list[dict] | None = None,
@@ -2067,6 +2088,7 @@ class Graphban:
                 and not _is_contribution_look_report(path)
                 and not _is_contribution_update_problem(path)
                 and not _is_contribution_preview(path)
+                and not _is_contribution_failure(path)
                 and path not in (ARBITER_STARTS_PATH, ARBITER_SERVER_TRIES_PATH)):
             raise NotPermitted(
                 f"this client may not POST {path!r}. Permitted: {sorted(ALLOWED_PATHS)}. "

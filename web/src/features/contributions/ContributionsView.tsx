@@ -39,11 +39,22 @@ function RequestCard({ request }: { request: ContributionRequest }) {
     >
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="text-base font-medium">
-          {preview ? preview.title : "Contribution requested"}
+          {preview
+            ? preview.title
+            : request.status === "failed"
+              ? "Contribution could not be prepared"
+              : "Contribution requested"}
         </h2>
         <span className="font-mono text-xs text-muted">{request.repo}</span>
       </div>
-      {!preview ? (
+      {request.status === "failed" ? (
+        <p
+          data-testid={`contribution-request-${request.id}-failed`}
+          className="text-sm text-red-600"
+        >
+          {request.failure_reason || "The watcher could not prepare this branch."}
+        </p>
+      ) : !preview ? (
         <p data-testid={`contribution-request-${request.id}-waiting`} className="text-sm text-muted">
           Waiting for the watcher to prepare this branch.
         </p>

@@ -6363,7 +6363,7 @@ class Contribution(Base):
     repo: Mapped[str] = mapped_column(String, nullable=False)
     target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
     target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
-    #: requested | prepared (services/contributions.CONTRIBUTION_REQUEST_STATES)
+    #: requested | prepared | failed (services/contributions.CONTRIBUTION_REQUEST_STATES)
     status: Mapped[str] = mapped_column(
         String, nullable=False, default="requested", server_default="requested")
     requested_by: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -6376,6 +6376,8 @@ class Contribution(Base):
     target_commit: Mapped[str | None] = mapped_column(String, nullable=True)
     title: Mapped[str | None] = mapped_column(String, nullable=True)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    #: Plain reason the watcher could not prepare the branch (status `failed`).
+    failure_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     #: [{path, additions, deletions}] changed in the prepared branch.
     files: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default="[]")
     #: Total changed lines (additions + deletions) in the prepared branch.

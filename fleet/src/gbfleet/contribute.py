@@ -2,10 +2,12 @@
 
 A person picks finished tickets on the Contributions page. The server stores that request
 and the watcher, on this machine, builds a branch from the current target branch with
-those tickets' commits replayed onto it. Never-sent paths and the files Graphban writes
-into a checkout are left out of the prepared tree. The watcher reports the file list,
-size, plain-language title and description, and the exact version of every file, so the
-server can show the preview and remember what was sent.
+those tickets' changes applied on top. Never-sent paths and the files Graphban writes
+into a checkout are left out. The prepared branch is one commit whose parent is the
+target commit and whose message is the plain-language preview, so no ticket commit
+message or private file content stays in the branch history. The watcher reports the file
+list, size, plain-language title and description, and the exact version of every file, so
+the server can show the preview and remember what was sent.
 """
 from __future__ import annotations
 
@@ -19,28 +21,53 @@ from typing import Callable
 
 from . import upstream_sync
 
-#: Files Graphban writes into a checkout (see cli/src/gban/gitignore.py). They are state
-#: and credentials for the local tool, never part of a contribution.
+#: Files Graphban writes into a checkout (see cli/src/gban/gitignore.py and the skill,
+#: agent and playbook installers). They are state, credentials or Graphban's own prose,
+#: never part of a contribution.
 GRAPH_BAN_FILES = (
     ".mcp.json",
     ".cursor/mcp.json",
     ".cursor/graphban-claim.json",
+    ".cursor/hooks.json",
+    ".cursor/rules/graphban.mdc",
     ".grok/config.toml",
     ".grok/mcp.json",
     ".agents/mcp_config.json",
+    ".claude/settings.local.json",
+    ".gbagent.toml",
 )
 GRAPH_BAN_PREFIXES = (
     ".graphban/",
     ".gbfleet-",
     ".cursor/hooks/",
+    ".cursor/plugins/graphban/",
     ".grok/hooks/",
     ".swamp/",
     "graphban-swamp/",
 )
+#: Skill directories the Graphban installers write to (gban setup, the playbook pack and
+#: the sub-agent generator).
+GRAPH_BAN_SKILL_DIRS = (
+    ".claude/skills",
+    ".agents/skills",
+    ".codex/skills",
+    ".cursor/skills",
+    ".grok/skills",
+)
+#: Skill slugs Graphban owns. Other project skills a checkout carries are the project's.
+GRAPH_BAN_SKILL_SLUGS = ("graphban-*", "watch-wave")
+#: Agent directories the sub-agent installer writes to.
+GRAPH_BAN_AGENT_DIRS = (
+    ".claude/agents",
+    ".codex/agents",
+    ".cursor/agents",
+    ".agents/agents",
+    ".grok/agents",
+)
 
 
 class ContributeError(RuntimeError):
-    """A contribution could not be prepared; the message says why, locally."""
+    """A contribution could not be prepared; the message is a plain reason for the page."""
 
 
 def _git(repo_path: Path | str, *args: str, env: dict | None = None, timeout: float = 120.0):
@@ -68,85 +95,291 @@ def _matches_path(path: str, pattern: str) -> bool:
     return False
 
 
+def _is_graphban_skill(path: str) -> bool:
+    parts = path.split("/")
+    if len(parts) < 3:
+        return False
+    if f"{parts[0]}/{parts[1]}" not in GRAPH_BAN_SKILL_DIRS:
+        return False
+    slug = parts[2]
+    return any(fnmatch.fnmatchcase(slug, pattern) for pattern in GRAPH_BAN_SKILL_SLUGS)
+
+
+def _is_graphban_agent(path: str) -> bool:
+    parts = path.split("/")
+    if len(parts) < 3:
+        return False
+    if f"{parts[0]}/{parts[1]}" not in GRAPH_BAN_AGENT_DIRS:
+        return False
+    name = parts[2]
+    return name.startswith("gb-") or name == "README.md"
+
+
 def is_excluded(path: str, never_sent: list[str] | tuple[str, ...]) -> bool:
     """Whether `path` is a never-sent path or one of Graphban's own checkout files."""
     if any(_matches_path(path, pattern) for pattern in (never_sent or ())):
         return True
     if path in GRAPH_BAN_FILES:
         return True
-    return any(path == prefix.rstrip("/") or path.startswith(prefix)
-               for prefix in GRAPH_BAN_PREFIXES)
+    if any(path == prefix.rstrip("/") or path.startswith(prefix)
+           for prefix in GRAPH_BAN_PREFIXES):
+        return True
+    if _is_graphban_skill(path) or _is_graphban_agent(path):
+        return True
+    return False
 
 
 def _names(subject: str, key: str) -> bool:
-    return re.search(rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_])",
-                     subject or "") is not None
+    """A subject names `key` only as a leading `KEY:` or a trailing `(KEY)` (then `(#n)`)."""
+    text = str(subject or "").strip()
+    if text.startswith(f"{key}:"):
+        return True
+    return re.search(rf"\({re.escape(key)}\)(?:\s*\(#\d+\))?\s*$", text) is not None
+
+
+def _subject_key(subject: str) -> str:
+    """The ticket key a commit subject names under the same convention, or ""."""
+    text = str(subject or "").strip()
+    match = re.match(r"^([A-Za-z][A-Za-z0-9]*-\d+):", text)
+    if match:
+        return match.group(1)
+    match = re.search(r"\(([A-Za-z][A-Za-z0-9]*-\d+)\)(?:\s*\(#\d+\))?\s*$", text)
+    return match.group(1) if match else ""
 
 
 def ticket_commits(repo_path: Path | str, integration_ref: str,
-                   item_keys: list[str]) -> tuple[list[str], list[str]]:
+                   item_keys: list[str],
+                   recorded: dict[str, str] | None = None) -> tuple[list[str], list[str]]:
     """The integration commits belonging to the picked tickets, oldest first, and any keys
-    with no commit naming them. Read from commit subjects, the same convention the ledger
-    and the supervisor use to attribute work."""
+    with no commit naming them.
+
+    A ticket with a recorded merge commit uses that commit only. Without one, a subject
+    names a key only when it starts with `KEY:` or ends with `(KEY)` before an optional
+    `(#n)` — so `UNB-2: builds on UNB-1` is not work on UNB-1.
+    """
     done = _git(repo_path, "log", "--reverse", "--format=%H%x09%s", integration_ref)
     if done.returncode != 0:
         raise ContributeError("the integration branch commits could not be read")
-    selected: list[str] = []
-    found: set[str] = set()
+    history: list[tuple[str, str]] = []
     for line in (done.stdout or "").splitlines():
         sha, _, subject = line.partition("\t")
+        if sha:
+            history.append((sha, subject))
+    order = {sha: index for index, (sha, _subject) in enumerate(history)}
+    selected: list[str] = []
+    found: set[str] = set()
+
+    def add(sha: str) -> None:
+        if sha and sha not in selected:
+            selected.append(sha)
+
+    recorded = recorded or {}
+    fallback: list[str] = []
+    for key in item_keys:
+        sha = str(recorded.get(key) or "").strip()
         if not sha:
+            fallback.append(key)
             continue
-        named = [key for key in item_keys if _names(subject, key)]
+        present = _git(repo_path, "cat-file", "-e", f"{sha}^{{commit}}")
+        if present.returncode != 0:
+            raise ContributeError(
+                f"the recorded merge commit for {key} is not in this checkout")
+        add(sha)
+        found.add(key)
+    for sha, subject in history:
+        named = [key for key in fallback if _names(subject, key)]
         if not named:
             continue
         found.update(named)
-        if sha not in selected:
-            selected.append(sha)
+        add(sha)
+    selected.sort(key=lambda sha: order.get(sha, len(order) + 1))
     missing = [key for key in item_keys if key not in found]
     return selected, missing
 
 
-def _strip_box_links(text: str, box_url: str = "") -> str:
-    base = (box_url or "").rstrip("/")
-    if base:
-        def replace(match: re.Match) -> str:
-            label, url = match.group(1), match.group(2)
-            if url.startswith(base) or url.startswith("/"):
-                return label
-            return match.group(0)
-        text = re.sub(r"\[([^\]]+)\]\(([^)]+)\)", replace, text)
-        text = text.replace(base, "")
+# ---- plain language for the target ---------------------------------------------------------
+
+_CONTEXT_HEADING = re.compile(
+    r"(?im)^[ \t]*#{1,6}[ \t]+(?:Acceptance|Context from)\b.*$")
+_MARKDOWN_LINK = re.compile(
+    r"!?\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_URL = re.compile(r"<?(?:https?://|www\.)[^\s<>()\[\]\"']+>?")
+_RELATIVE_URL = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:items(?:/[^\s<>()\[\]\"']*)?|"
+    r"p/[A-Za-z0-9_-]+(?:/[^\s<>()\[\]\"']*)?|"
+    r"tracker(?:/[^\s<>()\[\]\"']*)?)")
+
+
+def _split_url(raw: str) -> tuple[str, str]:
+    """`(host, path)` of an absolute or scheme-less URL, without a network parser."""
+    text = str(raw or "").strip().strip("<>")
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    elif text.startswith("//"):
+        text = text[2:]
+    authority, slash, rest = text.partition("/")
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0].lstrip("[")
     else:
-        text = re.sub(
-            r"\[([^\]]+)\]\((?:(?:https?://[^)]*graphban[^)]*)|(?:/[^)]*))\)",
-            r"\1", text,
-        )
-    return text
+        host = authority.split(":", 1)[0]
+    host = host.strip().casefold()
+    path = ("/" + rest) if slash else ""
+    if "?" in path:
+        path = path.split("?", 1)[0]
+    if "#" in path:
+        path = path.split("#", 1)[0]
+    return host, path
 
 
-def plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
-               box_url: str = "") -> str:
-    """Plain language for the target: no ticket ids and no links back to this box."""
-    value = _strip_box_links(str(text or ""), box_url)
-    tags = sorted({key.rsplit("-", 1)[0] for key in keys if "-" in key})
-    for key in sorted(set(keys), key=len, reverse=True):
-        value = re.sub(
-            rf"(?<![A-Za-z0-9_-]){re.escape(key)}(?![A-Za-z0-9_])", "", value)
-    for tag in tags:
-        value = re.sub(rf"(?<![A-Za-z0-9_]){re.escape(tag)}-[A-Z]?\d+\b", "", value)
+def _box_hosts(box_url: str, box_names: list[str] | tuple[str, ...]) -> set[str]:
+    hosts: set[str] = {"localhost", "127.0.0.1", "0.0.0.0"}  # nosec B104 — URL host text, not a bind address
+    names = list(box_names or ())
+    if box_url:
+        names.append(box_url)
+    for name in names:
+        raw = str(name or "").strip()
+        if not raw:
+            continue
+        host, _path = _split_url(raw if "://" in raw else "//" + raw)
+        if host:
+            hosts.add(host)
+            hosts.add(host[4:] if host.startswith("www.") else "www." + host)
+    return hosts
+
+
+def _is_box_url(url: str, hosts: set[str], tags: set[str]) -> bool:
+    raw = str(url or "").strip().strip("<>")
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        if raw.startswith("/items/"):
+            return True
+        if re.match(r"^/p/[A-Za-z0-9_-]+(?:/|$)", raw):
+            return True
+        return any(raw == f"/p/{tag}" or raw.startswith(f"/p/{tag}/") for tag in tags)
+    host, path = _split_url(raw)
+    if (host in hosts or (host.startswith("www.") and host[4:] in hosts)
+            or ("www." + host) in hosts):
+        return True
+    if re.match(r"^/p/[A-Za-z0-9_-]+(?:/|$)", path):
+        return True
+    return any(path == f"/p/{tag}" or path.startswith(f"/p/{tag}/") for tag in tags)
+
+
+def _strip_trailing(url: str) -> tuple[str, str]:
+    core = url.strip("<>")
+    trailing = ""
+    while core and core[-1] in ".,;:!?":
+        trailing = core[-1] + trailing
+        core = core[:-1]
+    return core, trailing
+
+
+def _strip_box_links(text: str, *, box_url: str = "",
+                     box_names: list[str] | tuple[str, ...] = (),
+                     tags: set[str] | None = None) -> str:
+    hosts = _box_hosts(box_url, box_names)
+    known = {str(tag) for tag in (tags or set()) if tag}
+
+    def replace_markdown(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2)
+        if _is_box_url(url, hosts, known):
+            return label
+        return match.group(0)
+
+    value = _MARKDOWN_LINK.sub(replace_markdown, text)
+
+    def replace_absolute(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _strip_trailing(raw)
+        if _is_box_url(core, hosts, known):
+            return trailing
+        return raw
+
+    value = _URL.sub(replace_absolute, value)
+
+    def replace_relative(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _strip_trailing(raw)
+        if _is_box_url(core, hosts, known):
+            return trailing
+        return raw
+
+    value = _RELATIVE_URL.sub(replace_relative, value)
+
+    # A URL written without a scheme, e.g. `box.local/items/GRPH-1`.
+    for host in hosts:
+        if host in ("localhost", "127.0.0.1", "0.0.0.0"):  # nosec B104 — URL host text, not a bind address
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9@.-]){re.escape(host)}(?::\d+)?/[^\s<>()\[\]\"']*",
+            re.IGNORECASE)
+        value = pattern.sub(replace_relative, value)
+    return value
+
+
+def _tidy(value: str) -> str:
+    value = re.sub(r"(?i)\bCopied from(?:\s+at)?\s*", "", value)
+    value = re.sub(r"\[\s*\]", "", value)
     value = re.sub(r"\(\s*\)", "", value)
-    value = re.sub(r"[ \t]+([,.;:])", r"\1", value)
+    value = re.sub(r"[ \t]+([,.;:!?])", r"\1", value)
+    value = re.sub(r"([,;:])[ \t]*(?=[,;:])", "", value)
+    value = re.sub(r"(?m)^([ \t]*)[:;|,]+[ \t]*", r"\1", value)
+    value = re.sub(r"(?m)^([ \t]*)[•]+[ \t]*", r"\1", value)
     value = re.sub(r"[ \t]{2,}", " ", value)
     value = re.sub(r" *\n *", "\n", value)
     value = re.sub(r"\n{3,}", "\n\n", value)
     return value.strip()
 
 
-def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "") -> str:
+def plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
+               box_url: str = "", project_tags: list[str] | tuple[str, ...] = (),
+               box_names: list[str] | tuple[str, ...] = (),
+               tags: list[str] | tuple[str, ...] = ()) -> str:
+    """Plain language for the target: no ticket ids and no links back to this box."""
+    value = str(text or "")
+    heading = _CONTEXT_HEADING.search(value)
+    if heading:
+        value = value[:heading.start()]
+    value = re.sub(r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", value)
+
+    tag_set: set[str] = {
+        str(tag).strip()
+        for tag in list(project_tags or ()) + list(tags or ())
+        if str(tag or "").strip()
+    }
+    for key in keys:
+        if "-" in str(key):
+            tag_set.add(str(key).rsplit("-", 1)[0])
+    value = _strip_box_links(value, box_url=box_url, box_names=box_names, tags=tag_set)
+    for tag in sorted(tag_set, key=len, reverse=True):
+        value = re.sub(
+            rf"(?<![A-Za-z0-9_-]){re.escape(tag)}-(?:[A-Z]?\d+)(?![A-Za-z0-9_])",
+            "", value)
+    value = _tidy(value)
+    return value
+
+
+def _title_text(title: str, *, keys: list[str], box_url: str,
+                project_tags: list[str], box_names: list[str]) -> str:
+    cleaned = plain_text(title, keys=keys, box_url=box_url,
+                         project_tags=project_tags, box_names=box_names)
+    return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
+
+
+def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "",
+                  project_tags: list[str] | tuple[str, ...] = (),
+                  box_names: list[str] | tuple[str, ...] = (),
+                  box_urls: list[str] | tuple[str, ...] = (),
+                  tags: list[str] | tuple[str, ...] = ()) -> str:
     keys = [str(item.get("id") or "") for item in items if item.get("id")]
+    tag_list = list(project_tags or ()) + list(tags or ())
+    names = list(box_names or ()) + list(box_urls or ())
     titles = [
-        plain_text(str(item.get("title") or ""), keys=keys, box_url=box_url).strip()
+        _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
+                    project_tags=tag_list, box_names=names)
         for item in items
     ]
     titles = [title for title in titles if title]
@@ -157,13 +390,20 @@ def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "") -
     return f"{titles[0]} and {len(titles) - 1} more"
 
 
-def preview_description(items: list[dict], *, box_url: str = "") -> str:
+def preview_description(items: list[dict], *, box_url: str = "",
+                        project_tags: list[str] | tuple[str, ...] = (),
+                        box_names: list[str] | tuple[str, ...] = (),
+                        box_urls: list[str] | tuple[str, ...] = (),
+                        tags: list[str] | tuple[str, ...] = ()) -> str:
     keys = [str(item.get("id") or "") for item in items if item.get("id")]
+    tag_list = list(project_tags or ()) + list(tags or ())
+    names = list(box_names or ()) + list(box_urls or ())
     sections: list[str] = []
     for item in items:
-        title = plain_text(str(item.get("title") or ""), keys=keys, box_url=box_url).strip()
+        title = _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
+                            project_tags=tag_list, box_names=names)
         body = plain_text(str(item.get("description") or ""), keys=keys,
-                          box_url=box_url).strip()
+                          box_url=box_url, project_tags=tag_list, box_names=names).strip()
         if title and body:
             sections.append(f"{title}\n\n{body}")
         elif title or body:
@@ -171,41 +411,67 @@ def preview_description(items: list[dict], *, box_url: str = "") -> str:
     return "\n\n".join(sections)
 
 
-def _changed_paths(repo_path: Path | str, target: str, head: str = "HEAD") -> list[str]:
-    done = _git(repo_path, "diff", "--name-only", "-z", "--no-renames", target, head)
+# ---- replaying the picked work -------------------------------------------------------------
+
+def _changed_paths(repo_path: Path | str, target: str, head: str | None = None) -> list[str]:
+    args = ["diff", "--name-only", "-z", "--no-renames", target]
+    if head is not None:
+        args.append(head)
+    done = _git(repo_path, *args)
     if done.returncode != 0:
         raise ContributeError("the prepared changes could not be read")
     return [path for path in (done.stdout or "").split("\0") if path]
 
 
-def _filter_excluded(repo_path: Path | str, target_commit: str,
-                     never_sent: list[str] | tuple[str, ...], env: dict) -> None:
-    removed: list[str] = []
-    for path in _changed_paths(repo_path, target_commit):
-        if is_excluded(path, never_sent):
-            removed.append(path)
-    if not removed:
-        return
-    for path in removed:
-        exists = _git(repo_path, "cat-file", "-e", f"{target_commit}:{path}")
-        if exists.returncode == 0:
-            restored = _git(repo_path, "checkout", target_commit, "--", path, env=env)
-        else:
-            restored = _git(repo_path, "rm", "-f", "--ignore-unmatch", "-q", "--", path,
-                            env=env)
-        if restored.returncode != 0:
-            raise ContributeError(f"could not leave {path} out of the prepared branch")
-    staged = _git(repo_path, "diff", "--cached", "--quiet", env=env)
-    if staged.returncode != 0:
-        amended = _git(repo_path, "-c", "commit.gpgsign=false", "commit", "--amend",
-                       "--no-edit", "--allow-empty", env=env)
-        if amended.returncode != 0:
-            tail = ((amended.stderr or amended.stdout or "").strip().splitlines() or [""])[-1]
-            raise ContributeError(f"could not finish the prepared branch: {tail[:160]}")
+def _unmerged_paths(repo_path: Path | str) -> list[str]:
+    done = _git(repo_path, "diff", "--name-only", "-z", "--diff-filter=U")
+    if done.returncode != 0:
+        return []
+    return [path for path in (done.stdout or "").split("\0") if path]
 
 
-def _numstat(repo_path: Path | str, target: str, head: str = "HEAD") -> list[dict]:
-    done = _git(repo_path, "diff", "--numstat", "-z", "--no-renames", target, head)
+def _restore_target_path(repo_path: Path | str, target_commit: str, path: str,
+                         env: dict) -> None:
+    exists = _git(repo_path, "cat-file", "-e", f"{target_commit}:{path}")
+    if exists.returncode == 0:
+        restored = _git(repo_path, "checkout", target_commit, "--", path, env=env)
+    else:
+        restored = _git(repo_path, "rm", "-f", "--ignore-unmatch", "-q", "--", path,
+                        env=env)
+    if restored.returncode != 0:
+        raise ContributeError(f"could not leave {path} out of the prepared branch")
+
+
+def _is_merge_commit(repo_path: Path | str, sha: str) -> bool:
+    parents = _git(repo_path, "rev-list", "--parents", "-n", "1", sha)
+    if parents.returncode != 0:
+        return False
+    parts = (parents.stdout or "").split()
+    return len(parts) > 2
+
+
+def _last_unpicked_ticket(repo_path: Path | str, integration_ref: str, path: str,
+                          picked_shas: list[str], picked_keys: list[str]) -> str:
+    log = _git(repo_path, "log", "--format=%H%x09%s", integration_ref, "--", path)
+    if log.returncode != 0:
+        return ""
+    picked = set(picked_shas)
+    keys = set(picked_keys)
+    for line in (log.stdout or "").splitlines():
+        sha, _, subject = line.partition("\t")
+        if not sha or sha in picked:
+            continue
+        key = _subject_key(subject)
+        if key and key not in keys:
+            return key
+    return ""
+
+
+def _numstat(repo_path: Path | str, target: str, head: str | None = None) -> list[dict]:
+    args = ["diff", "--numstat", "-z", "--no-renames", target]
+    if head is not None:
+        args.append(head)
+    done = _git(repo_path, *args)
     if done.returncode != 0:
         raise ContributeError("the prepared change sizes could not be read")
     files: list[dict] = []
@@ -231,18 +497,41 @@ def _blob_version(repo_path: Path | str, revision: str, path: str) -> str:
     return (done.stdout or "").strip() if done.returncode == 0 else "deleted"
 
 
+def _commit_env(repo_path: Path | str, target_commit: str, env: dict) -> dict:
+    who = _git(repo_path, "show", "-s", "--format=%an%x00%ae", target_commit)
+    name, email = "Graphban", "graphban@localhost"
+    if who.returncode == 0 and "\0" in (who.stdout or ""):
+        raw_name, raw_email = (who.stdout or "").split("\0", 1)
+        raw_name, raw_email = raw_name.strip(), raw_email.strip()
+        if raw_name and raw_email:
+            name, email = raw_name, raw_email
+    out = dict(env)
+    out.update({
+        "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
+        "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
+    })
+    return out
+
+
 def branch_name(contribution_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9._-]+", "-", str(contribution_id or "")).strip("-")
     return f"gbfleet/contribute/{safe or 'request'}"
+
+
+def _restore_excluded(worktree: Path, target_commit: str, never_sent: list[str],
+                      env: dict) -> None:
+    for path in _changed_paths(worktree, target_commit):
+        if is_excluded(path, never_sent):
+            _restore_target_path(worktree, target_commit, path, env)
 
 
 def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
                   integration_branch: str, box_url: str = "") -> dict:
     """Build the contribution branch and the preview for one stored request.
 
-    The branch is created locally pointing at a tree built from the fetched target commit
-    with only the picked tickets' commits replayed onto it. Never-sent paths and Graphban's
-    own files are absent from the resulting tree.
+    The branch is created locally as exactly one commit whose parent is the fetched target
+    commit and whose tree is the target with only the picked tickets' changes replayed
+    onto it. Never-sent paths and Graphban's own files are absent from the resulting tree.
     """
     repo = Path(repo_path)
     target_repo = str(setting.get("target_repo") or request.get("target_repo") or "")
@@ -274,11 +563,34 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
     item_keys = [str(entry.get("id") or "") for entry in items if entry.get("id")]
     if not item_keys:
         raise ContributeError("the request has no tickets")
-    commits, missing = ticket_commits(repo, integration_ref, item_keys)
+    recorded = {
+        str(entry.get("id")): str(entry.get("merge_commit"))
+        for entry in items
+        if entry.get("id") and entry.get("merge_commit")
+    }
+    commits, missing = ticket_commits(repo, integration_ref, item_keys, recorded)
     if missing:
         raise ContributeError("no commit names " + ", ".join(missing))
     if not commits:
         raise ContributeError("the picked tickets have no commits")
+
+    project_tags = [
+        str(tag) for tag in
+        list(request.get("project_tags") or []) + list(request.get("tags") or [])
+        if tag
+    ]
+    box_names: list[str] = []
+    for field in ("box_names", "box_urls"):
+        for entry in (request.get(field) or []):
+            if entry:
+                box_names.append(str(entry))
+    if box_url:
+        box_names.append(str(box_url))
+    title = preview_title(items, box_url=box_url,
+                          fallback=f"Contribution to {target_repo}",
+                          project_tags=project_tags, box_names=box_names)
+    description = preview_description(items, box_url=box_url,
+                                      project_tags=project_tags, box_names=box_names)
 
     never_sent = list(setting.get("never_sent_paths") or [])
     env = _git_env()
@@ -292,31 +604,56 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
             tail = ((added.stderr or added.stdout or "").strip().splitlines() or [""])[-1]
             raise ContributeError(f"could not start from the target commit: {tail[:160]}")
         for sha in commits:
-            picked = _git(worktree, "-c", "commit.gpgsign=false", "cherry-pick", "--ff",
-                          "--allow-empty", sha, env=env)
+            merge_args = ["-m", "1"] if _is_merge_commit(worktree, sha) else []
+            picked = _git(worktree, "-c", "commit.gpgsign=false", "cherry-pick",
+                          "--no-commit", "--allow-empty", *merge_args, sha, env=env)
+            unmerged = _unmerged_paths(worktree)
             if picked.returncode != 0:
-                _git(worktree, "cherry-pick", "--abort", env=env)
                 text = f"{picked.stdout or ''}\n{picked.stderr or ''}"
-                if "CONFLICT" in text or "could not apply" in text:
+                if unmerged or "CONFLICT" in text or "could not apply" in text:
+                    for path in unmerged:
+                        if is_excluded(path, never_sent):
+                            _restore_target_path(worktree, target_commit, path, env)
+                    remaining = _unmerged_paths(worktree)
+                    if remaining:
+                        path = remaining[0]
+                        key = _last_unpicked_ticket(
+                            repo, integration_ref, path, commits, item_keys)
+                        if key:
+                            raise ContributeError(
+                                f"{path} conflicts with {key}: needs one that was not picked")
+                        raise ContributeError(f"{path} conflicts with the target branch")
+                else:
+                    lines = [line.strip() for line in text.splitlines() if line.strip()]
                     raise ContributeError(
-                        f"commit {sha[:12]} conflicts on the target branch")
-                lines = [line.strip() for line in text.splitlines() if line.strip()]
-                raise ContributeError(
-                    f"could not replay {sha[:12]}: "
-                    f"{(lines[-1] if lines else str(picked.returncode))[:160]}")
-        _filter_excluded(worktree, target_commit, never_sent, env)
+                        f"could not replay {sha[:12]}: "
+                        f"{(lines[-1] if lines else str(picked.returncode))[:160]}")
+            _restore_excluded(worktree, target_commit, never_sent, env)
 
-        head = _git(worktree, "rev-parse", "HEAD")
-        head_sha = (head.stdout or "").strip()
-        if head.returncode != 0 or not head_sha:
-            raise ContributeError("the prepared branch has no commit")
-        updated = _git(repo, "update-ref", f"refs/heads/{branch}", head_sha)
+        files = _numstat(worktree, target_commit)
+        if not files:
+            raise ContributeError("nothing to send")
+        tree = _git(worktree, "write-tree", env=env)
+        tree_sha = (tree.stdout or "").strip()
+        if tree.returncode != 0 or not tree_sha:
+            tail = ((tree.stderr or tree.stdout or "").strip().splitlines() or [""])[-1]
+            raise ContributeError(f"could not write the prepared tree: {tail[:160]}")
+        message_args = ["-m", title]
+        if description:
+            message_args += ["-m", description]
+        commit_env = _commit_env(worktree, target_commit, env)
+        made = _git(worktree, "-c", "commit.gpgsign=false", "commit-tree",
+                    tree_sha, "-p", target_commit, *message_args, env=commit_env)
+        new_sha = (made.stdout or "").strip()
+        if made.returncode != 0 or not new_sha:
+            tail = ((made.stderr or made.stdout or "").strip().splitlines() or [""])[-1]
+            raise ContributeError(f"could not make the prepared commit: {tail[:160]}")
+        updated = _git(repo, "update-ref", f"refs/heads/{branch}", new_sha)
         if updated.returncode != 0:
             raise ContributeError("the prepared branch could not be named")
 
-        files = _numstat(worktree, target_commit)
         versions = {
-            entry["path"]: _blob_version(worktree, "HEAD", entry["path"])
+            entry["path"]: _blob_version(worktree, new_sha, entry["path"])
             for entry in files
         }
         size = sum(entry["additions"] + entry["deletions"] for entry in files)
@@ -326,9 +663,8 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
             "target_commit": target_commit,
             "files": files,
             "size": size,
-            "title": preview_title(items, box_url=box_url,
-                                   fallback=f"Contribution to {target_repo}"),
-            "description": preview_description(items, box_url=box_url),
+            "title": title,
+            "description": description,
             "dependencies": [
                 {"id": entry.get("id"), "title": entry.get("title") or ""}
                 for entry in (request.get("dependencies") or [])
@@ -354,8 +690,9 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
                     log: Callable[[str], None] = print) -> list[str]:
     """Prepare every contribution request waiting for this checkout's repository.
 
-    Called by the watcher. A request that cannot be prepared is logged and left for the
-    next cycle; one failure never stops the others.
+    Called by the watcher. A request that cannot be prepared is reported as failed with
+    its plain reason, so the page does not wait for ever; one failure never stops the
+    others.
     """
     origin = upstream_sync.local_origin(repo)
     if not origin:
@@ -363,7 +700,7 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
         return []
     project = _project_id(client, project_id)
     got = client.get_contribution_requests(project, repo=origin, status="requested")
-    rows = [row for row in (got.get("requ" "ests") or []) if isinstance(row, dict)]
+    rows = [row for row in (got.get("requests") or []) if isinstance(row, dict)]
     if not rows:
         return []
     settings = client.get_contributions(project, repo=origin).get("contributions") or []
@@ -375,6 +712,7 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
         request_id = str(request.get("id") or "")
         if not request_id:
             continue
+        repo_name = str(request.get("repo") or origin)
         try:
             preview = build_preview(repo, request, setting,
                                     integration_branch=integration, box_url=box_url)
@@ -385,8 +723,27 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
                 description=preview["description"], dependencies=preview["dependencies"],
                 file_versions=preview["file_versions"], project_id=project,
             )
+        except ContributeError as exc:
+            reason = str(exc) or "could not prepare the branch"
+            log(f"watcher: contribution {request_id} was not prepared ({reason})")
+            try:
+                client.post_contribution_failure(
+                    request_id=request_id, repo=repo_name, reason=reason,
+                    project_id=project)
+            except Exception as post_exc:  # noqa: BLE001 — never stop the other picks
+                log(f"watcher: contribution {request_id} failure was not reported "
+                    f"({post_exc})")
+            continue
         except Exception as exc:  # noqa: BLE001 — one failed request never stops the rest
+            reason = "could not prepare the branch"
             log(f"watcher: contribution {request_id} was not prepared ({exc})")
+            try:
+                client.post_contribution_failure(
+                    request_id=request_id, repo=repo_name, reason=reason,
+                    project_id=project)
+            except Exception as post_exc:  # noqa: BLE001 — never stop the other picks
+                log(f"watcher: contribution {request_id} failure was not reported "
+                    f"({post_exc})")
             continue
         prepared.append(request_id)
         log(f"watcher: contribution {request_id} prepared on {preview['branch']} "

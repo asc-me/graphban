@@ -1663,8 +1663,8 @@ def test_the_prepared_contributions_migration_upgrade_and_downgrade_round_trip()
     cols = {c["name"] for c in inspect(eng).get_columns("contributions")}
     assert {
         "project_id", "repo", "target_repo", "target_branch", "status", "items",
-        "dependencies", "branch", "target_commit", "title", "description", "files",
-        "size", "created_at", "prepared_at",
+        "dependencies", "branch", "target_commit", "title", "description",
+        "failure_reason", "files", "size", "created_at", "prepared_at",
     } <= cols
     _run(eng, mod.downgrade)
     assert "contributions" not in inspect(eng).get_table_names()
@@ -1673,3 +1673,101 @@ def test_the_prepared_contributions_migration_upgrade_and_downgrade_round_trip()
     revision = script.get_revision(mod.revision)
     assert revision is not None
     assert revision.down_revision == f"{int(revision.revision) - 1:04d}"
+
+
+def test_a_request_records_each_picked_tickets_merge_commit_and_project_metadata(db):
+    finished = _request_fixture(db)
+    receipt_sha = "a" * 40
+    forge_sha = "b" * 40
+    receipt = finished("Receipt merged")
+    receipt.evidence = [{
+        "kind": "url",
+        "url": "https://github.com/acme/app/pull/103",
+        "commit": receipt_sha,
+        "detail": "merged by gbfleet: squash of #103 landed as " + receipt_sha,
+    }]
+    forge = finished("Forge merged")
+    forge.evidence = [
+        {"kind": "url", "url": "https://github.com/acme/app/pull/104"},
+        {"kind": "note", "url": "https://github.com/acme/app/pull/104",
+         "detail": "forge: pull request #104 merged on GitHub at 2026-01-01T00:00:00Z "
+                   f"— merge commit {forge_sha} (GitHub's answer)"},
+    ]
+    db.commit()
+    saved = contrib.request_contribution(db, "core", REPO, [receipt.key, forge.key])
+    commits = {item["id"]: item["merge_commit"] for item in saved["items"]}
+    assert commits == {receipt.key: receipt_sha, forge.key: forge_sha}
+    assert {"CP", "WA", "INFR"} <= set(saved["project_tags"])
+    assert saved["box_urls"]
+    assert saved["failure_reason"] == ""
+    listed = contrib.list_contributions(db, "core", status="requested")
+    assert listed[0]["items"][0]["merge_commit"] == receipt_sha
+
+
+def test_unpicked_dependencies_skip_accepted_and_unfinished_tickets(db):
+    from app.models import Link
+
+    finished = _request_fixture(db)
+    needed = finished("Needed and sendable")
+    accepted = finished("Already accepted upstream")
+    accepted.contribution_state = "accepted"
+    unfinished = items_svc.create_item(db, title="Not finished", project_id="core")
+    picked = finished("Picked work")
+    for dependency in (needed, accepted, unfinished):
+        db.add(Link(project_id="core", a=picked.id, b=dependency.id, type="dependency",
+                    reason="builds on"))
+    db.commit()
+
+    alone = contrib.request_contribution(db, "core", REPO, [picked.key])
+    assert alone["dependencies"] == [{"id": needed.key, "title": "Needed and sendable"}]
+
+
+def test_a_failed_contribution_records_and_returns_its_plain_reason(db):
+    finished = _request_fixture(db)
+    item = finished("Add a feature", description="Adds it.")
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    failed = contrib.record_contribution_failure(
+        db, "core", saved["id"], repo=REPO,
+        reason="src/a.py conflicts with GRPH-9: needs one that was not picked",
+    )
+    assert failed["status"] == "failed"
+    assert failed["preview"] is None
+    assert failed["failure_reason"] == (
+        "src/a.py conflicts with GRPH-9: needs one that was not picked")
+    listed = contrib.list_contributions(db, "core", status="failed")
+    assert [row["id"] for row in listed] == [saved["id"]]
+    with pytest.raises(Validation):
+        contrib.record_contribution_failure(
+            db, "core", saved["id"], repo=REPO, reason=" ")
+    with pytest.raises(Validation):
+        contrib.record_contribution_failure(
+            db, "core", saved["id"], repo="github.com/acme/other", reason="conflict")
+
+
+def test_the_contribution_failure_route_marks_a_request_failed(client, auth, db):
+    from app.models import utcnow
+
+    project = db.get(Project, "core")
+    project.repo_url = REPO
+    db.commit()
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    item = items_svc.create_item(db, title="Ready work", project_id="core")
+    item.status = "done"
+    item.done_at = utcnow()
+    db.commit()
+
+    created = client.post(
+        "/api/projects/core/contributions/requests",
+        json={"repo": REPO, "items": [item.key]}, headers=auth)
+    assert created.status_code == 200, created.text
+    request_id = created.json()["id"]
+    failed = client.post(
+        f"/api/projects/core/contributions/requests/{request_id}/failure",
+        json={"repo": REPO, "reason": "nothing to send"}, headers=auth)
+    assert failed.status_code == 200, failed.text
+    assert failed.json()["status"] == "failed"
+    assert failed.json()["failure_reason"] == "nothing to send"
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "failed"}, headers=auth)
+    assert [row["id"] for row in listed.json()["requests"]] == [request_id]

@@ -22,7 +22,8 @@ from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from app.errors import Validation
-from app.models import Contribution, ContributionSentFile, Item, RepoContribution, utcnow
+from app.models import (
+    Contribution, ContributionSentFile, Item, Project, RepoContribution, utcnow)
 from app.services.projects import normalize_repo_url
 
 METHODS = ("own", "fork", "follow", "shared")
@@ -1152,9 +1153,9 @@ def file_update_problem(
 
 # ---- Preparing a contribution (GRPH-3566, P170) ----------------------------------------------
 
-#: A contribution request waits for the watcher (`requested`) and then carries its built
-#: branch and preview (`prepared`).
-CONTRIBUTION_REQUEST_STATES = ("requested", "prepared")
+#: A contribution request waits for the watcher (`requested`), then carries its built
+#: branch and preview (`prepared`) or the plain reason it could not be prepared (`failed`).
+CONTRIBUTION_REQUEST_STATES = ("requested", "prepared", "failed")
 
 
 def _request_keys(raw) -> list[str]:
@@ -1198,8 +1199,16 @@ def _unpicked_dependencies(db: Session, project_id: str, selected_ids: list[str]
     named: dict[str, dict] = {}
     for item_id in far_ids:
         item = items.get(item_id)
-        key = keys.get(item_id) or (item.key if item is not None else item_id)
-        named[key] = {"id": key, "title": item.title if item is not None else ""}
+        if item is None:
+            continue
+        # The target already has accepted work, and an unfinished ticket has no work to
+        # send yet, so neither is a missing prerequisite.
+        if item.contribution_state == "accepted" or item.status != "done":
+            continue
+        if (item.resolution or {}).get("kind") == "framing":
+            continue
+        key = keys.get(item_id) or item.key
+        named[key] = {"id": key, "title": item.title}
     return [named[key] for key in sorted(named)]
 
 
@@ -1216,8 +1225,19 @@ def _contribution_versions(db: Session, row: Contribution) -> dict[str, str]:
     return {entry.path: entry.file_version for entry in rows if entry.path and entry.file_version}
 
 
+def _project_tags(db: Session) -> list[str]:
+    """Every project tag this box knows, so plain-language text strips any project's ids."""
+    return sorted({
+        str(tag).strip()
+        for tag in db.scalars(select(Project.tag)).all()
+        if str(tag or "").strip()
+    })
+
+
 def contribution_view(db: Session, row: Contribution) -> dict:
     """The public shape of a contribution request and its prepared preview."""
+    from app.config import settings
+
     preview = None
     if row.status == "prepared":
         preview = {
@@ -1239,6 +1259,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
                 "id": entry.get("id"),
                 "title": entry.get("title") or "",
                 "description": entry.get("description") or "",
+                "merge_commit": entry.get("merge_commit") or "",
             }
             for entry in (row.items or [])
             if isinstance(entry, dict) and entry.get("id")
@@ -1249,6 +1270,9 @@ def contribution_view(db: Session, row: Contribution) -> dict:
             if isinstance(entry, dict) and entry.get("id")
         ],
         "preview": preview,
+        "failure_reason": row.failure_reason or "",
+        "project_tags": _project_tags(db),
+        "box_urls": [settings.app_base_url] if settings.app_base_url else [],
         "file_versions": _contribution_versions(db, row),
         "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
         "prepared_at": _aware(row.prepared_at).isoformat() if row.prepared_at else None,
@@ -1269,6 +1293,7 @@ def request_contribution(
     the page and the server never keep two different ideas of what is ready. Dependencies
     of a picked ticket that were not picked are named now and carried into the preview.
     """
+    from app.services import audit_export as audit_svc
     from app.services import items as items_svc
 
     normalized = _key(repo)
@@ -1318,6 +1343,7 @@ def request_contribution(
                 "item_id": item.id,
                 "title": item.title,
                 "description": item.description or "",
+                "merge_commit": audit_svc.merge_commit(item),
             }
             for key, item in zip(wanted, picked)
         ],
@@ -1469,6 +1495,7 @@ def record_contribution_preview(
             known.add(entry["id"])
 
     row.status = "prepared"
+    row.failure_reason = None
     row.branch = branch_name
     row.target_commit = commit
     row.title = plain_title
@@ -1494,5 +1521,38 @@ def record_contribution_preview(
             path=path,
             file_version=versions[path],
         ))
+    db.flush()
+    return contribution_view(db, row)
+
+
+def record_contribution_failure(
+    db: Session,
+    project_id: str,
+    contribution_id: str,
+    *,
+    repo: str,
+    reason: str,
+) -> dict:
+    """Store that the watcher could not prepare a contribution, with its plain reason.
+
+    A failed request is not retried for ever and never keeps saying it is waiting: the page
+    shows `failure_reason` instead. The reason is a short plain-language explanation from
+    the watcher, never raw Git output or file contents.
+    """
+    row = db.get(Contribution, contribution_id)
+    if row is None or row.project_id != project_id:
+        raise Validation(f"no contribution {contribution_id!r} in this project")
+    normalized = _key(repo)
+    if normalized != row.repo:
+        raise Validation(
+            f"this failure was for {normalized}, and the contribution is for {row.repo}"
+        )
+    plain_reason = str(reason or "").strip()
+    if not plain_reason:
+        raise Validation("a failed contribution needs a reason")
+    if len(plain_reason) > 500:
+        plain_reason = plain_reason[:497] + "..."
+    row.status = "failed"
+    row.failure_reason = plain_reason
     db.flush()
     return contribution_view(db, row)

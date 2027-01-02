@@ -1064,6 +1064,42 @@ def report_contribution_preview(
     return saved
 
 
+class ContributionFailureReport(BaseModel):
+    """The watcher could not prepare a contribution, with a plain reason (GRPH-3566)."""
+
+    model_config = ConfigDict(extra="forbid")
+    repo: str
+    reason: str
+
+
+@router.post("/{project_id}/contributions/requests/{contribution_id}/failure")
+def report_contribution_failure(
+    project_id: str,
+    contribution_id: str,
+    body: ContributionFailureReport,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """The watcher reports that a contribution could not be prepared (GRPH-3566, P170).
+
+    Marks the request `failed` with a plain reason, so the page stops saying it is waiting
+    and the watcher does not retry for ever. An API key with write reach or a signed-in
+    writer may report.
+    """
+    if isinstance(who, User):
+        authz.require_writable(db, who.id, project_id)
+    elif project_id not in authz.key_writable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    try:
+        saved = contributions_svc.record_contribution_failure(
+            db, project_id, contribution_id, repo=body.repo, reason=body.reason,
+        )
+    except Validation as e:
+        raise HTTPException(422, str(e)) from e
+    db.commit()
+    return saved
+
+
 @router.put("/{project_id}/contributions")
 def set_contribution(
     project_id: str,

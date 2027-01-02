@@ -251,6 +251,34 @@ describe("ContributionsView", () => {
     );
   });
 
+  it("shows the plain reason when a contribution could not be prepared", async () => {
+    ready.mockResolvedValue({ groups: [] });
+    contributions.mockResolvedValue({ contributions: [setting("fork")] });
+    requests.mockResolvedValue({
+      requests: [
+        {
+          id: "req3",
+          repo: "github.com/acme/app",
+          status: "failed",
+          target_repo: "github.com/upstream/project",
+          target_branch: "trunk",
+          items: [{ id: "GRPH-1", title: "Add a feature" }],
+          dependencies: [],
+          preview: null,
+          failure_reason: "src/a.py conflicts with GRPH-9: needs one that was not picked",
+          file_versions: {},
+          created_at: null,
+          prepared_at: null,
+        },
+      ],
+    });
+    show();
+    expect(await screen.findByTestId("contribution-request-req3-failed")).toHaveTextContent(
+      "src/a.py conflicts with GRPH-9: needs one that was not picked",
+    );
+    expect(screen.queryByTestId("contribution-request-req3-waiting")).not.toBeInTheDocument();
+  });
+
   it("says a requested contribution is waiting for the watcher", async () => {
     ready.mockResolvedValue({ groups: [] });
     contributions.mockResolvedValue({ contributions: [setting("fork")] });

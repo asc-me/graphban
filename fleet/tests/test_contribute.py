@@ -9,6 +9,8 @@ Sabotage:
 """
 from __future__ import annotations
 
+import importlib.util
+import json
 import subprocess
 from pathlib import Path
 
@@ -111,14 +113,56 @@ def _setting(**overrides):
 @pytest.mark.parametrize("path", [
     "vendor/lib.txt", "notes.lock", ".gbfleet-instruction", ".cursor/mcp.json",
     ".graphban/adopt/x/manifest.json", ".mcp.json", ".agents/mcp_config.json",
+    ".gbagent.toml", ".claude/settings.local.json",
+    ".claude/skills/graphban-work/SKILL.md", ".agents/skills/watch-wave/SKILL.md",
+    ".codex/skills/graphban-review/SKILL.md", ".cursor/skills/graphban-orient/SKILL.md",
+    ".grok/skills/graphban-prd/SKILL.md",
+    ".claude/agents/gb-implementer.md", ".cursor/agents/gb-planner.md",
+    ".codex/agents/gb-scout.toml", ".cursor/agents/README.md",
+    ".cursor/rules/graphban.mdc", ".cursor/hooks.json",
+    ".grok/hooks/graphban-claim-manifest.json",
+    ".cursor/plugins/graphban/skills/why-graphban/SKILL.md",
 ])
 def test_never_sent_and_graphban_files_are_excluded(path):
     assert contribute.is_excluded(path, ["vendor/", "*.lock"])
 
 
-@pytest.mark.parametrize("path", ["src/a.py", "docs/readme.md", "vendorish/file.txt"])
+@pytest.mark.parametrize("path", [
+    "src/a.py", "docs/readme.md", "vendorish/file.txt",
+    ".claude/skills/my-project-skill/SKILL.md",
+    ".claude/agents/my-agent.md", ".cursor/rules/project.mdc",
+])
 def test_ordinary_files_are_sent(path):
     assert not contribute.is_excluded(path, ["vendor/", "*.lock"])
+
+
+def test_every_path_graphban_installers_write_is_excluded():
+    """A new path an installer starts writing fails here until the exclusion list knows it."""
+    root = Path(__file__).resolve().parents[2]
+    manifest = json.loads(
+        (root / "backend" / "scripts" / "gban_playbooks.json").read_text(encoding="utf-8"))
+    paths: list[str] = []
+    for entry in manifest["files"]:
+        rel = entry["path"]
+        paths.append(rel)
+        if entry.get("kind") == "skill" and rel.startswith(".claude/skills/"):
+            tail = rel[len(".claude/skills/"):]
+            for base in (".claude/skills", ".agents/skills", ".codex/skills",
+                         ".cursor/skills", ".grok/skills"):
+                paths.append(f"{base}/{tail}")
+    for skill in (root / "cli" / "src" / "gban" / "skills").glob("*/SKILL.md"):
+        for base in (".claude/skills", ".agents/skills"):
+            paths.append(f"{base}/{skill.parent.name}/SKILL.md")
+    spec = importlib.util.spec_from_file_location(
+        "gen_subagents_for_contribute_test", root / "scripts" / "gen_subagents.py")
+    generator = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(generator)
+    paths.extend(generator.render_files().keys())
+    paths.append(".claude/settings.local.json")
+    assert paths
+    missed = sorted(path for path in set(paths)
+                    if not contribute.is_excluded(path, []))
+    assert not missed, f"Graphban installer paths not excluded from a contribution: {missed}"
 
 
 def test_prepared_branch_starts_at_target_and_holds_only_picked_tickets(tmp_path, monkeypatch):
@@ -234,3 +278,245 @@ def test_the_watcher_cycle_prepares_contributions(monkeypatch, tmp_path):
         object(), repo=tmp_path, event=watcher.TARGET_MOVED, log=lambda _line: None)
     assert saved is None
     assert calls and calls[0]["repo"] == tmp_path
+
+
+def _simple_repos(tmp_path: Path, target_files: dict[str, str] | None = None):
+    origin = tmp_path / "simple-origin.git"
+    target_bare = tmp_path / "simple-target.git"
+    for bare, branch in ((origin, "main"), (target_bare, "trunk")):
+        subprocess.run(["git", "init", "--bare", "-q", "-b", branch, str(bare)], check=True)
+    target_work = tmp_path / "simple-target-work"
+    subprocess.run(["git", "init", "-q", "-b", "trunk", str(target_work)], check=True)
+    _run(target_work, "config", "user.email", "test@example.com")
+    _run(target_work, "config", "user.name", "Test")
+    _run(target_work, "remote", "add", "origin", str(target_bare))
+    target_base = _commit(target_work, target_files or {"README.md": "upstream\n"},
+                          "Upstream base")
+    _run(target_work, "push", "-q", "origin", "HEAD:refs/heads/trunk")
+    repo = tmp_path / "simple-repo"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True)
+    _run(repo, "config", "user.email", "test@example.com")
+    _run(repo, "config", "user.name", "Test")
+    _commit(repo, {"README.md": "ours\n"}, "Initial")
+    _run(repo, "remote", "add", "origin", str(origin))
+    return repo, target_bare, target_work, target_base
+
+
+def _push_main(repo: Path) -> None:
+    _run(repo, "push", "-q", "origin", "main:refs/heads/main")
+
+
+def _use_target(monkeypatch, target_bare: Path) -> None:
+    monkeypatch.setattr(
+        upstream_sync, "fetch_target",
+        lambda repo_path, target_repo, target_branch, **kw: _local_fetch(
+            repo_path, target_bare, target_branch),
+    )
+
+
+def test_prepared_branch_is_one_commit_with_no_private_content_ticket_id_or_token(
+    tmp_path, monkeypatch,
+):
+    repo, target_bare, _target_work, target_base = _simple_repos(tmp_path)
+    _commit(repo, {
+        "feature.py": "ok = 1\n",
+        "vendor/secret.txt": "PRIVATE-CONTENT-XYZ\n",
+        ".mcp.json": '{"token": "SECRET-TOKEN-42"}\n',
+    }, "UNB-1: Add feature see http://box.local/session/abc123")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    request = _request(
+        items=[{"id": "UNB-1", "title": "UNB-1: Add feature",
+                "description": "Adds the feature. Refers to UNB-1."}],
+        dependencies=[],
+    )
+    preview = contribute.build_preview(
+        repo, request, _setting(never_sent_paths=["vendor/"]),
+        integration_branch="main", box_url="http://box.local")
+
+    branch = preview["branch"]
+    history = _run(repo, "log", "-p", f"{target_base}..{branch}")
+    assert "PRIVATE-CONTENT-XYZ" not in history
+    assert "SECRET-TOKEN-42" not in history
+    assert "UNB-1" not in history
+    assert "session/abc123" not in history
+    assert _run(repo, "rev-list", "--count", f"{target_base}..{branch}") == "1"
+    assert _run(repo, "rev-parse", f"{branch}^") == target_base
+    assert _run(repo, "diff", "--name-only", f"{target_base}..{branch}") == "feature.py"
+    message = _run(repo, "log", "-1", "--format=%B", branch)
+    assert "Add feature" in message
+    assert "UNB-1" not in message
+
+
+def test_only_picked_ticket_commits_are_replayed_and_recorded_merge_commit_wins(
+    tmp_path, monkeypatch,
+):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"one.py": "1\n"}, "UNB-1: Add one")
+    _commit(repo, {"two.py": "2\n"}, "UNB-2: builds on UNB-1")
+    _commit(repo, {"three.py": "3\n"}, "Add three (UNB-1) (#12)")
+    _commit(repo, {"noise.py": "noise\n"}, "UNB-5: an older subject for the same key")
+    recorded = _commit(repo, {"recorded.py": "ok\n"}, "Landed work for UNB-5")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Add one",
+                               "description": "Adds one."}], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    changed = _run(
+        repo, "diff", "--name-only", f"{preview['target_commit']}..{preview['branch']}"
+    ).splitlines()
+    assert changed == ["one.py", "three.py"]
+    assert "two.py" not in changed
+
+    recorded_preview = contribute.build_preview(
+        repo, _request(items=[{
+            "id": "UNB-5", "title": "UNB-5: Recorded", "description": "",
+            "merge_commit": recorded,
+        }], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    recorded_changed = _run(
+        repo, "diff", "--name-only",
+        f"{recorded_preview['target_commit']}..{recorded_preview['branch']}",
+    ).splitlines()
+    assert recorded_changed == ["recorded.py"]
+
+
+def test_a_merge_commit_is_replayed_with_its_first_parent(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _run(repo, "checkout", "-q", "-b", "feature")
+    _commit(repo, {"merged.py": "merged\n"}, "UNB-1: Feature branch commit")
+    _run(repo, "checkout", "-q", "main")
+    _run(repo, "merge", "--no-ff", "-q", "-m", "Merge feature (UNB-1)", "feature")
+    merge_sha = _run(repo, "rev-parse", "HEAD")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+
+    for extra in ({"merge_commit": merge_sha}, {}):
+        item = {"id": "UNB-1", "title": "UNB-1: Feature", "description": ""}
+        item.update(extra)
+        preview = contribute.build_preview(
+            repo, _request(items=[item], dependencies=[]), _setting(),
+            integration_branch="main", box_url="http://box.local")
+        changed = _run(
+            repo, "diff", "--name-only", f"{preview['target_commit']}..{preview['branch']}"
+        ).splitlines()
+        assert changed == ["merged.py"]
+
+
+def test_a_conflict_only_in_a_never_sent_path_is_resolved_to_the_target(
+    tmp_path, monkeypatch,
+):
+    repo, target_bare, target_work, _target_base = _simple_repos(
+        tmp_path, {"README.md": "upstream\n", "vendor/lib.txt": "base\n"})
+    _commit(repo, {"vendor/lib.txt": "base\n"}, "Add vendor base")
+    _commit(repo, {"vendor/lib.txt": "ours\n", "feature.py": "ok\n"},
+            "UNB-1: Touch vendor and feature")
+    _push_main(repo)
+    _commit(target_work, {"vendor/lib.txt": "target\n"}, "Move vendor upstream")
+    _run(target_work, "push", "-q", "origin", "HEAD:refs/heads/trunk")
+    _use_target(monkeypatch, target_bare)
+
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Touch vendor",
+                               "description": "Adds feature."}], dependencies=[]),
+        _setting(never_sent_paths=["vendor/"]), integration_branch="main",
+        box_url="http://box.local")
+    changed = _run(
+        repo, "diff", "--name-only", f"{preview['target_commit']}..{preview['branch']}"
+    ).splitlines()
+    assert changed == ["feature.py"]
+    assert _run(repo, "show", f"{preview['branch']}:vendor/lib.txt") == "target"
+
+
+def test_a_conflict_names_the_unpicked_ticket_and_the_watcher_reports_failure(
+    tmp_path, monkeypatch,
+):
+    repo, target_bare, target_work, _target_base = _simple_repos(
+        tmp_path, {"README.md": "upstream\n", "a.py": "base\n"})
+    _commit(repo, {"a.py": "base\n"}, "Add base file")
+    _commit(repo, {"a.py": "one\n"}, "UNB-1: Add one")
+    _commit(repo, {"a.py": "two\n"}, "UNB-2: Another change")
+    _push_main(repo)
+    _commit(target_work, {"a.py": "target\n"}, "Move a upstream")
+    _run(target_work, "push", "-q", "origin", "HEAD:refs/heads/trunk")
+    _use_target(monkeypatch, target_bare)
+    request = _request(
+        items=[{"id": "UNB-1", "title": "UNB-1: Add one", "description": "Adds one."}],
+        dependencies=[])
+    with pytest.raises(contribute.ContributeError) as exc:
+        contribute.build_preview(
+            repo, request, _setting(), integration_branch="main",
+            box_url="http://box.local")
+    assert "a.py" in str(exc.value)
+    assert "UNB-2" in str(exc.value)
+    assert "not picked" in str(exc.value)
+
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _client, _repo: "main")
+    failures: list[dict] = []
+
+    class Client:
+        project_id = "core"
+        base_url = "http://box.local"
+
+        def get_contribution_requests(self, project, *, repo=None, status=None):
+            return {"requests": [dict(request, id="req-fail")]}
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [_setting()]}
+
+        def post_contribution_preview(self, **payload):
+            raise AssertionError("preview should not be posted for a conflict")
+
+        def post_contribution_failure(self, **payload):
+            failures.append(payload)
+            return {"id": payload["request_id"], "status": "failed"}
+
+    prepared = contribute.prepare_pending(
+        Client(), repo=repo, project_id="", log=lambda _line: None)
+    assert prepared == []
+    assert len(failures) == 1
+    assert failures[0]["request_id"] == "req-fail"
+    assert failures[0]["repo"] == REPO
+    assert "a.py" in failures[0]["reason"] and "UNB-2" in failures[0]["reason"]
+
+
+def test_filtering_everything_out_fails_with_nothing_to_send(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"vendor/only.txt": "secret\n"}, "UNB-1: Only vendor")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    with pytest.raises(contribute.ContributeError, match="nothing to send"):
+        contribute.build_preview(
+            repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Only vendor",
+                                   "description": ""}], dependencies=[]),
+            _setting(never_sent_paths=["vendor/"]), integration_branch="main",
+            box_url="http://box.local")
+
+
+def test_plain_text_has_no_ids_links_or_internal_context_and_keeps_utf8_and_hashes():
+    description = (
+        "First line about GRPH-1 and OTHER-22.\n"
+        "Supports UTF-8 and hashes with SHA-256.\n"
+        "See [the ticket](http://box.local/items/OTHER-22) and "
+        "https://graphban.internal/p/OTHER/tracker?x=1 and [docs](https://example.com/doc).\n"
+        "Also http://box.local:8000/tracker?select=GRPH-1.\n"
+        "## Acceptance\n"
+        "- GRPH-1 works.\n"
+        "## Context from GRPH-P170\n"
+        "Copied from GRPH-P170 at v1.0.\n"
+    )
+    text = contribute.plain_text(
+        description, keys=["GRPH-1"], box_url="http://box.local",
+        project_tags=["GRPH", "OTHER"], box_names=["https://graphban.internal"])
+    for absent in ("GRPH-1", "OTHER-22", "box.local", "graphban.internal",
+                   "/items/", "/p/OTHER", "## Acceptance", "Context from",
+                   "Copied from"):
+        assert absent not in text, absent
+    assert "UTF-8" in text and "SHA-256" in text
+    assert "https://example.com/doc" in text
+    title = contribute.preview_title(
+        [{"id": "UNB-1", "title": "UNB-1: Show list"}], project_tags=["UNB"])
+    assert title == "Show list"
