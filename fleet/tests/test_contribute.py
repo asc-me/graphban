@@ -713,6 +713,7 @@ def test_preview_keeps_an_android_link_and_code_indentation(tmp_path, monkeypatc
 
 
 def _approved_request(preview: dict, request_id: str = "req123") -> dict:
+    preview["preview_id"] = "a" * 64
     return {
         "id": request_id,
         "repo": REPO,
@@ -722,6 +723,7 @@ def _approved_request(preview: dict, request_id: str = "req123") -> dict:
         "preview": preview,
         "approved": True,
         "approval": {
+            "preview_id": preview["preview_id"],
             "by": "u_person",
             "at": "2027-01-02T12:00:00+00:00",
             "branch": preview["branch"],
@@ -776,6 +778,8 @@ def _pr_row(preview: dict, number: int = 5, *, sha: str | None = None,
         "html_url": f"https://github.com/upstream/project/pull/{number}",
         "head": {"ref": branch or preview["branch"], "sha": sha or preview["commit"]},
         "base": {"ref": base},
+        "title": preview["title"],
+        "body": preview["description"],
     }
 
 
@@ -853,6 +857,7 @@ def test_open_approved_opens_one_pr_for_the_approved_preview(tmp_path, monkeypat
     assert "base=trunk" in joined
     assert client.posted == [{
         "request_id": "req123", "repo": REPO, "pr_number": 5,
+        "preview_id": request["approval"]["preview_id"],
         "pr_url": "https://github.com/upstream/project/pull/5", "project_id": "core",
     }]
     assert client.problems == []
@@ -1002,8 +1007,8 @@ def test_open_approved_reuses_a_closed_or_merged_matching_pr(tmp_path, monkeypat
     assert client.posted[0]["pr_number"] == 5
 
 
-@pytest.mark.parametrize("change", ["sha", "base"])
-def test_open_approved_stops_when_the_branch_has_a_pr_with_a_different_commit_or_base(
+@pytest.mark.parametrize("change", ["sha", "base", "title", "body"])
+def test_open_approved_stops_when_an_existing_pr_differs_from_the_approval(
         tmp_path, monkeypatch, change):
     repo, preview = _prepared_for_open(tmp_path, monkeypatch)
     request = _approved_request(preview)
@@ -1014,6 +1019,8 @@ def test_open_approved_stops_when_the_branch_has_a_pr_with_a_different_commit_or
         sha="d" * 40 if change == "sha" else preview["commit"],
         base="other" if change == "base" else "trunk",
     )
+    if change in ("title", "body"):
+        row[change] = "Edited on GitHub"
 
     def fake_gh(repo_path, *args, timeout=30.0):
         if "-X" in args:
@@ -1027,7 +1034,7 @@ def test_open_approved_stops_when_the_branch_has_a_pr_with_a_different_commit_or
     assert created == []
     assert client.posted == []
     assert client.problems
-    assert "different commit or base" in client.problems[0]["problem"]
+    assert "approved preview" in client.problems[0]["problem"]
 
 
 def test_open_approved_refuses_without_a_person_send(tmp_path, monkeypatch):
@@ -1073,6 +1080,7 @@ def test_open_approved_requires_the_servers_approved_true_and_a_sending_setting(
     ("target_commit", "d" * 40, "target commit"),
     ("title", "Different title", "title"),
     ("description", "Different words.", "description"),
+    ("preview_id", "b" * 64, "preview changed"),
 ])
 def test_open_approved_refuses_a_preview_that_changed_after_send(
         tmp_path, monkeypatch, field, value, phrase):

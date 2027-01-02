@@ -1089,6 +1089,7 @@ class ContributionOpenedReport(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     repo: str
+    preview_id: str = Field(min_length=1)
     pr_number: int = Field(ge=1)
     pr_url: str
 
@@ -1113,7 +1114,7 @@ def report_contribution_opened(
         raise HTTPException(404, "project not found")
     try:
         saved = contributions_svc.record_contribution_opened(
-            db, project_id, contribution_id, repo=body.repo,
+            db, project_id, contribution_id, repo=body.repo, preview_id=body.preview_id,
             pr_number=body.pr_number, pr_url=body.pr_url,
         )
     except Validation as e:

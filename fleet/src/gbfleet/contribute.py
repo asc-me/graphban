@@ -809,9 +809,7 @@ def opening_refusal(request: dict, setting: dict) -> str:
         return "the title differs from what was approved"
     if str(approval.get("description") or "") != str(preview.get("description") or ""):
         return "the description differs from what was approved"
-    if (
-        str(approval.get("preview_id") or "") != str(preview.get("preview_id") or "")
-    ):
+    if not approval.get("preview_id") or approval["preview_id"] != preview.get("preview_id"):
         return "the preview changed since it was approved"
     preview_target_repo = str(preview.get("target_repo") or "")
     if preview_target_repo and str(approval.get("target_repo") or "") != preview_target_repo:
@@ -848,7 +846,7 @@ def _pr_refusal(detail: str) -> str:
 
 
 def _pr_row_matches(
-    row: dict, *, branch: str, commit: str, base: str,
+    row: dict, *, branch: str, commit: str, base: str, title: str, description: str,
 ) -> bool:
     head = row.get("head") if isinstance(row.get("head"), dict) else {}
     base_ref = row.get("base") if isinstance(row.get("base"), dict) else {}
@@ -856,19 +854,19 @@ def _pr_row_matches(
         str(head.get("ref") or "") == branch
         and str(head.get("sha") or "") == commit
         and str(base_ref.get("ref") or "") == base
+        and row.get("title") == title
+        and (row.get("body") or "") == description
     )
 
 
 def _existing_pr(
     repo_path: Path | str, target_repo: str, head: str, *, branch: str,
-    commit: str, base: str,
+    commit: str, base: str, title: str, description: str,
 ) -> tuple[int, str] | None:
     """An existing PR for this exact approved branch commit, open or closed.
 
     Looks at all states so a lost opened report plus a closed or merged PR never opens a
-    second one. Accepts a PR only when its head branch, head commit and base branch all
-    match the approval; a PR from this head branch with a different commit or base is a
-    plain problem and stops opening another.
+    second one. The head branch, commit, base, title and body must match the approval.
     """
     slug = upstream_sync._github_slug(target_repo)
     if not slug:
@@ -899,7 +897,8 @@ def _existing_pr(
         number = row.get("number")
         url = str(row.get("html_url") or "").strip()
         if (
-            _pr_row_matches(row, branch=branch, commit=commit, base=base)
+            _pr_row_matches(row, branch=branch, commit=commit, base=base,
+                            title=title, description=description)
             and isinstance(number, int)
             and not isinstance(number, bool)
             and number > 0
@@ -908,8 +907,8 @@ def _existing_pr(
             return number, url
     if seen_head:
         raise ContributeError(
-            "a pull request from this branch exists with a different commit or base "
-            "branch than the approved preview; not opening another"
+            "a pull request from this branch exists with a different commit, base "
+            "branch, title or description than the approved preview; not opening another"
         )
     return None
 
@@ -980,7 +979,6 @@ def _push_contribution_branch(
 def _open_pr_for_request(
     repo_path: Path | str, request: dict, setting: dict, *, origin: str,
 ) -> tuple[int, str]:
-    preview = request.get("preview") or {}
     approval = request.get("approval") or {}
     # Open against the approved target stored with the preview, never the setting's.
     target_repo = str(approval.get("target_repo") or "")
@@ -1005,16 +1003,18 @@ def _open_pr_for_request(
         if not fork_owner:
             raise ContributeError("the checkout's origin does not name a GitHub fork")
         head = f"{fork_owner}:{branch}"
+    title = str(approval.get("title") or "")
+    description = str(approval.get("description") or "")
     existing = _existing_pr(
         repo_path, target_repo, head, branch=branch, commit=commit, base=target_branch,
+        title=title, description=description,
     )
     if existing is not None:
         return existing
     _push_contribution_branch(repo_path, branch, target_commit, commit)
     return _create_pr(
         repo_path, target_repo, head=head, base=target_branch,
-        title=str(approval.get("title") or preview.get("title") or ""),
-        description=str(approval.get("description") or preview.get("description") or ""),
+        title=title, description=description,
     )
 
 
@@ -1068,10 +1068,11 @@ def open_approved(client, *, repo: Path | str, project_id: str = "",
                     project_id=project, log=log)
             continue
         try:
+            preview_id = request["approval"]["preview_id"]
             number, url = _open_pr_for_request(repo, request, setting, origin=origin)
             client.post_contribution_opened(
                 request_id=request_id, repo=repo_name, pr_number=number, pr_url=url,
-                project_id=project,
+                preview_id=preview_id, project_id=project,
             )
         except ContributeError as exc:
             problem = str(exc) or "the target pull request could not be opened"

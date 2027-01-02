@@ -645,7 +645,7 @@ def test_unseen_files_bound_to_the_prepared_commit_cannot_be_sent(client, auth):
     send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
     preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
     opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
-    body = {"repo": REPO, "pr_number": 12,
+    body = {"repo": REPO, "pr_number": 12, "preview_id": old_preview["preview_id"],
             "pr_url": "https://github.com/upstream/project/pull/12"}
     sent = client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
                                         "preview_id": old_preview["preview_id"]},
@@ -679,7 +679,8 @@ def test_unseen_files_bound_to_the_prepared_commit_cannot_be_sent(client, auth):
                          headers=auth)
     assert resent.status_code == 200, resent.text
     assert resent.json()["approval"]["commit"] == "f" * 40
-    assert client.post(opened_path, json=body, headers=auth).status_code == 200
+    assert client.post(opened_path, json={**body, "preview_id": new_preview["preview_id"]},
+                       headers=auth).status_code == 200
 
 
 def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(client, auth):
@@ -687,7 +688,7 @@ def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(cl
     preview_id = _preview_of(client, auth, request_id)["preview_id"]
     key = _key(client, auth)
     path = f"/api/projects/core/contributions/requests/{request_id}/opened"
-    body = {"repo": REPO, "pr_number": 42,
+    body = {"repo": REPO, "pr_number": 42, "preview_id": preview_id,
             "pr_url": "https://github.com/upstream/project/pull/42"}
     # An API key reporting an opened PR without a person's Send is refused.
     refused = client.post(path, json=body, headers={"X-API-Key": key})
@@ -700,6 +701,9 @@ def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(cl
         f"/api/projects/core/contributions/requests/{request_id}/send",
         json={"repo": REPO, "commit": "e" * 40, "preview_id": preview_id},
         headers=auth).status_code == 200
+    missing_id = client.post(path, json={"repo": REPO, "pr_number": 42, "pr_url": body["pr_url"]},
+                             headers={"X-API-Key": key})
+    assert missing_id.status_code == 422
     opened = client.post(path, json=body, headers={"X-API-Key": key})
     assert opened.status_code == 200, opened.text
     saved = opened.json()
@@ -740,7 +744,7 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
     send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
     preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
     opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
-    body = {"repo": REPO, "pr_number": 7,
+    body = {"repo": REPO, "pr_number": 7, "preview_id": old_preview["preview_id"],
             "pr_url": "https://github.com/upstream/project/pull/7"}
     assert client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
                                         "preview_id": old_preview["preview_id"]},
@@ -752,7 +756,7 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
         "target_branch": "trunk",
         "files": [{"path": "work.py", "additions": 2, "deletions": 0}],
         "size": 2, "title": "Ready work", "description": "Adds it in plain words.",
-        "file_versions": {"work.py": "a" * 40},
+        "file_versions": {"work.py": "b" * 40 if field == "commit" else "a" * 40},
     }
     changed[field] = value
     preview = client.post(preview_path, json=changed, headers=auth)
@@ -780,9 +784,25 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
                        json={"repo": REPO, "commit": current["commit"],
                              "preview_id": current["preview_id"]},
                        headers=auth).status_code == 200
-    opened = client.post(opened_path, json=body, headers=auth)
+    # The first watcher finished after the second Send. Its PR cannot mark B's files sent.
+    delayed = client.post(opened_path, json=body, headers=auth)
+    assert delayed.status_code == 422, delayed.text
+    assert "preview" in delayed.json()["detail"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {}
+    report = {**body, "preview_id": current["preview_id"], "pr_number": 8,
+              "pr_url": "https://github.com/upstream/project/pull/8"}
+    opened = client.post(opened_path, json=report, headers=auth)
     assert opened.status_code == 200, opened.text
     assert opened.json()["status"] == "opened"
+    assert opened.json()["pr_number"] == 8
+    assert client.post(opened_path, json=body, headers=auth).status_code == 422
+    replay = client.post(opened_path, json=report, headers=auth)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["opened_at"] == opened.json()["opened_at"]
+    assert client.get("/api/projects/core/contributions/sent-files",
+                      params={"repo": REPO}, headers=auth).json()["files"] == {
+        "work.py": [changed["file_versions"]["work.py"]]}
 
 
 TARGET_CHANGED = "the target changed after this preview was made; prepare it again"
@@ -856,7 +876,7 @@ def test_changing_the_target_after_send_keeps_approved_false_and_shows_the_plain
     send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
     preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
     opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
-    old_body = {"repo": REPO, "pr_number": 8,
+    old_body = {"repo": REPO, "pr_number": 8, "preview_id": old_preview["preview_id"],
                 "pr_url": "https://github.com/upstream/project/pull/8"}
     assert client.post(send_path, json={
         "repo": REPO, "commit": "e" * 40,
@@ -902,7 +922,7 @@ def test_changing_the_target_after_send_keeps_approved_false_and_shows_the_plain
         else "https://github.com/stranger/other/pull/8"
     )
     opened = client.post(opened_path, json={
-        "repo": REPO, "pr_number": 8, "pr_url": link,
+        "repo": REPO, "pr_number": 8, "pr_url": link, "preview_id": new_preview["preview_id"],
     }, headers=auth)
     assert opened.status_code == 200, opened.text
 
@@ -946,7 +966,8 @@ def test_opened_link_must_be_the_targets_own_pull_request_url(
         headers=auth).status_code == 200
     refused = client.post(
         f"/api/projects/core/contributions/requests/{request_id}/opened",
-        json={"repo": REPO, "pr_number": pr_number, "pr_url": pr_url}, headers=auth)
+        json={"repo": REPO, "preview_id": preview_id, "pr_number": pr_number, "pr_url": pr_url},
+        headers=auth)
     assert refused.status_code == 422, refused.text
     assert "https://github.com/upstream/project/pull/" in refused.text
 
@@ -978,7 +999,7 @@ def test_an_opening_problem_stays_prepared_keeps_the_send_and_clears_on_success(
     assert listed[0]["opening_problem"] == saved["opening_problem"]
 
     opened = client.post(opened_path, json={
-        "repo": REPO, "pr_number": 21,
+        "repo": REPO, "pr_number": 21, "preview_id": preview_id,
         "pr_url": "https://github.com/upstream/project/pull/21",
     }, headers=auth)
     assert opened.status_code == 200, opened.text
@@ -1069,7 +1090,7 @@ def test_blank_target_branch_uses_the_previews_resolved_branch_through_send_and_
     assert sent.json()["approval"]["target_branch"] == "main"
     opened = client.post(
         f"/api/projects/core/contributions/requests/{request_id}/opened",
-        json={"repo": REPO, "pr_number": 31,
+        json={"repo": REPO, "pr_number": 31, "preview_id": preview["preview_id"],
               "pr_url": "https://github.com/upstream/project/pull/31"},
         headers=auth,
     )

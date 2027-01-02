@@ -647,6 +647,24 @@ def test_bench_task_outcome_sends_baseline_id_only_when_given():
     assert "baseline_id" not in bodies[1]
 
 
+def test_opened_report_sends_the_approved_preview_id():
+    seen = []
+
+    def handler(request):
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={"status": "opened"})
+
+    client = Graphban("http://graphban.invalid", "gbk_test", transport=httpx.MockTransport(handler))
+    client.post_contribution_opened(
+        project_id="core", request_id="req123", repo="github.com/acme/fork",
+        preview_id="a" * 64, pr_number=7, pr_url="https://github.com/upstream/project/pull/7",
+    )
+    assert seen == [("/api/projects/core/contributions/requests/req123/opened", {
+        "repo": "github.com/acme/fork", "preview_id": "a" * 64, "pr_number": 7,
+        "pr_url": "https://github.com/upstream/project/pull/7",
+    })]
+
+
 def test_post_model_inventory_goes_to_its_own_permitted_path():
     seen = []
 

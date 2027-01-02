@@ -2017,7 +2017,7 @@ class Graphban:
         return got
 
     def post_contribution_opened(
-        self, *, request_id: str, repo: str, pr_number: int, pr_url: str,
+        self, *, request_id: str, repo: str, preview_id: str, pr_number: int, pr_url: str,
         project_id: str = "", timeout: float = 10.0,
     ) -> dict:
         """Confirm the target pull request opened for an approved preview (GRPH-3567,
@@ -2026,7 +2026,7 @@ class Graphban:
         path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
                 + f"/{request_id}/opened")
         payload: dict[str, Any] = {
-            "repo": repo, "pr_number": int(pr_number), "pr_url": pr_url,
+            "repo": repo, "preview_id": preview_id, "pr_number": int(pr_number), "pr_url": pr_url,
         }
         got = self._post(path, payload, timeout=timeout, strict=True)
         if not isinstance(got, dict):

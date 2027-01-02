@@ -1926,10 +1926,10 @@ def _github_pull_link(target_repo: str, pr_number: int, pr_url: str) -> str:
 
 
 def record_contribution_opened(
-    db: Session, project_id: str, contribution_id: str, *, repo: str,
+    db: Session, project_id: str, contribution_id: str, *, repo: str, preview_id: str,
     pr_number: int | None = None, pr_url: str | None = None,
 ) -> dict:
-    """Confirm the target PR opened for this approved prepared branch.
+    """Confirm the target PR opened for the preview the watcher received.
 
     Marks the contribution `opened` in the same transaction as its PR number and link, which
     makes its versions eligible for squash resolution. A repeated confirmation preserves the
@@ -1938,13 +1938,16 @@ def record_contribution_opened(
     repository's own pull request URL for this number.
     """
     row = _contribution_for_report(db, project_id, contribution_id, repo)
+    if row.status not in ("prepared", "opened"):
+        raise Validation("only a prepared contribution can be opened")
+    # A second Send can replace the approval while the watcher is opening the first PR.
+    if not preview_id or preview_id != row.approved_preview_id:
+        raise Validation("the opened report does not match the preview approved by Send")
     if row.status == "opened":
         if row.opening_problem is not None:
             row.opening_problem = None
             db.flush()
         return contribution_view(db, row)
-    if row.status != "prepared":
-        raise Validation("only a prepared contribution can be opened")
     if not _approval_matches(row, row_for(db, project_id, row.repo)):
         raise Validation(
             "the contribution has no matching person's Send on this preview; "
