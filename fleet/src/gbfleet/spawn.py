@@ -668,13 +668,10 @@ def _why_kept(here: Path, root: Path, bare: bool = False) -> str:
         tips = ["--all", "--reflog"]
     else:
         rc, walked = _git(["rev-list", "-g", "HEAD"], here)
-        tips = sorted(set(walked.split())) if rc == 0 else []
-        if len(tips) > _REFLOG_TIPS:
+        tips = sorted(set(walked.split()))
+        if rc or len(tips) > _REFLOG_TIPS:
             return _UNREAD
-        if _git(["rev-parse", "--verify", "--quiet", "HEAD"], here)[0] == 0:
-            tips.append("HEAD")  # an unborn HEAD is not a commit
-        if not tips:
-            return ""
+        tips.append("HEAD")
     rc, ahead = _git(["rev-list", "-n", "1", *tips, "--not", *elsewhere], here)
     if rc:
         return _UNREAD
