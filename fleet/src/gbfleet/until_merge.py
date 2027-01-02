@@ -1612,7 +1612,10 @@ def _pr_opened(rows: list[dict], repo: Path, base: str, logged: set, *,
     waiting: list[dict] = []
     for row in rows:
         item = str(row.get("id") or "")
-        reconcile_review_branch(repo, row, planner=planner, agent_id=agent_id, logged=logged)
+        # A local-only branch without a PR is awaiting publication. Let the push
+        # report any refusal before the CI gate checks for a missing review branch.
+        if _recorded_pr_url(row):
+            reconcile_review_branch(repo, row, planner=planner, agent_id=agent_id, logged=logged)
         branch = str(row.get("branch") or "")
         superseded = bool(branch and _linked_pr(row)
                           and _linked_pr_is_superseded(repo, row, branch))
