@@ -71,6 +71,7 @@ from .spawn import (
     spawn, stop,
 )
 from .spawn import _resolved
+from .spawn import clear_child_tmp as spawn_clear_child_tmp
 from .worktree import Reaped, Worktree
 
 #: Defaults chosen to be boring. PRD-22's own risk table keeps `max_workers` at 4 on
@@ -3827,6 +3828,7 @@ def _reap_exited(wave: Wave, children: list[Child], client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        spawn_clear_child_tmp(child)
         # GRPH-2795. Its last calls moved its items after any list this pass read.
         item_cache.distrust(client)
         try:
@@ -8583,6 +8585,7 @@ def _reap_all(wave: Wave, children: list[Child], *, client: Graphban | None = No
             continue
         piece_report.final(wave, child, client)
         child.reaped = True
+        spawn_clear_child_tmp(child)
         item_cache.distrust(client)  # GRPH-2795: as in `_reap_exited`
         tree = Worktree(
             path=child.worktree, branch=child.branch, repo=_repo_of(child), base=child.base
