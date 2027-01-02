@@ -6,15 +6,15 @@ handed over at delegate time). Nullable: an attempt with no hash reads "not reco
 Reversible.
 
 Revision ID: 0389
-Revises: 0388
+Revises: 0389
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0389"
-down_revision: Union[str, None] = "0388"
+revision: str = "0390"
+down_revision: Union[str, None] = "0389"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
