@@ -1152,6 +1152,33 @@ def test_failing_cases_with_line_breaks_and_literal_escapes_stay_distinct(db):
     assert not again["created"] and not again["updated"]
 
 
+def test_non_utf8_report_files_one_ticket_naming_both_files_and_holds_ok_py(db):
+    """GRPH-3563: a name that is not valid UTF-8 arrived as a lone surrogate and broke the
+    whole report at the database flush; it is stored as its visible escape instead."""
+    from app.services import collision
+
+    _ensure_line(db)
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    sibling = items_svc.create_item(
+        db, title="Changes ok.py", project_id="core", repo=REPO, touchpoints=["ok.py"])
+    result = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40,
+        conflict_files=["ok.py", "bad\udcff.txt"],
+        failing_tests=["t/bad\udcff.py::x"],
+    )
+    assert result["created"] is True
+    ticket = db.get(Item, result["id"])
+    assert "ok.py" in ticket.description
+    assert "bad\\xff.txt" in ticket.description
+    assert "t/bad\\xff.py::x" in ticket.description
+    assert set(ticket.touchpoints) == {"ok.py", "bad\\xff.txt", "t/bad\\xff.py"}
+    holds = collision.update_ticket_holds(db, "core")
+    assert collision.item_held_by_update_ticket(sibling, holds, repo=REPO) == ticket.key
+    assert contrib._visible_surrogates("other\ud800.txt") == "other\\ud800.txt"
+
+
 def test_untrusted_names_are_quoted_escaped_and_bounded_but_all_are_held(db):
     from app.services import contributions as contrib_svc
 

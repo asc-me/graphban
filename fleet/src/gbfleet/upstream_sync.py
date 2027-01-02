@@ -1513,6 +1513,33 @@ def parse_failing_tests(detail: str) -> list[str]:
     return list(names)
 
 
+def _visible_surrogates(text: str) -> str:
+    """Turn lone surrogate code points into visible escapes so UTF-8 can encode the name.
+
+    Git paths read with surrogateescape hold raw bytes as U+DC80..U+DCFF; each becomes its
+    byte escape (`\\xff`). Any other lone surrogate becomes `\\uXXXX`. A valid surrogate
+    pair is left alone because it encodes as UTF-8.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        code = ord(text[index])
+        if (0xD800 <= code <= 0xDBFF and index + 1 < length
+                and 0xDC00 <= ord(text[index + 1]) <= 0xDFFF):
+            out.append(text[index:index + 2])
+            index += 2
+            continue
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
 def _report_update_problem(client, *, repo: str, look: TargetLook,
                            target_commit: str, conflict_files=(),
                            failing_tests=(), log: Callable[[str], None] = print) -> str:
@@ -1520,7 +1547,9 @@ def _report_update_problem(client, *, repo: str, look: TargetLook,
 
     The server owns deduplication: while the ticket is open, a newer target commit updates
     it instead of filing another. No client (a local run or a test without a server) is
-    not an error; the caller still reports that work is needed.
+    not an error; the caller still reports that work is needed. Names that are not valid
+    UTF-8 arrive as lone surrogates; each is shown as its visible escape before posting,
+    so the payload can be encoded. The merge code keeps the exact Git names.
     """
     reporter = getattr(client, "post_update_problem", None) if client is not None else None
     if not callable(reporter):
@@ -1528,8 +1557,9 @@ def _report_update_problem(client, *, repo: str, look: TargetLook,
     try:
         reply = reporter(
             repo=repo, target_repo=look.target_repo, target_branch=look.target_branch,
-            target_commit=target_commit, conflict_files=list(conflict_files),
-            failing_tests=list(failing_tests),
+            target_commit=target_commit,
+            conflict_files=[_visible_surrogates(name) for name in conflict_files],
+            failing_tests=[_visible_surrogates(name) for name in failing_tests],
         )
     except Exception as exc:  # noqa: BLE001 — an unreachable server never hides the failure
         log(f"watcher: maintenance ticket could not be filed ({exc})")

@@ -822,8 +822,39 @@ def _problem_description(
     return "\n".join(lines) + "\n"
 
 
+def _visible_surrogates(text: str) -> str:
+    """Turn lone surrogate code points into visible escapes so UTF-8 can encode the name.
+
+    A path read from Git with surrogateescape holds raw bytes as U+DC80..U+DCFF; each
+    becomes its byte escape (`\\xff`). Any other lone surrogate becomes `\\uXXXX`. A valid
+    surrogate pair is left alone because it encodes as UTF-8.
+    """
+    out: list[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        code = ord(text[index])
+        if (0xD800 <= code <= 0xDBFF and index + 1 < length
+                and 0xDC00 <= ord(text[index + 1]) <= 0xDFFF):
+            out.append(text[index:index + 2])
+            index += 2
+            continue
+        if 0xDC80 <= code <= 0xDCFF:
+            out.append(f"\\x{code - 0xDC00:02x}")
+        elif 0xD800 <= code <= 0xDFFF:
+            out.append(f"\\u{code:04x}")
+        else:
+            out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
 def _clean_problem_list(raw, field: str, *, allow_whitespace: bool = False) -> list[str]:
-    """Keep the reported names verbatim. A Git path may consist entirely of whitespace."""
+    """Keep the reported names verbatim. A Git path may consist entirely of whitespace.
+
+    A name that is not valid UTF-8 arrives as lone surrogates and is stored as its visible
+    escapes, so another client cannot break the report at the database flush.
+    """
     if raw is None:
         return []
     if not isinstance(raw, (list, tuple, set)):
@@ -832,7 +863,7 @@ def _clean_problem_list(raw, field: str, *, allow_whitespace: bool = False) -> l
     for entry in raw:
         if not isinstance(entry, str) or not entry or (not allow_whitespace and not entry.strip()):
             raise Validation(f"{field} entries must be non-empty strings")
-        out[entry] = None
+        out[_visible_surrogates(entry)] = None
     return list(out)
 
 

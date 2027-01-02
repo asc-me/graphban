@@ -2924,6 +2924,35 @@ def test_noticing_hands_every_look_to_the_server_reporter(monkeypatch, tmp_path)
     assert seen[0]["payload"]["conflict_count"] == 2
 
 
+def test_report_update_problem_escapes_non_utf8_names_before_posting():
+    """GRPH-3563: a Git path with a raw byte arrives as a lone surrogate, and the payload
+    must still be encodable as UTF-8 while naming every reported file and test."""
+    look = upstream_sync.TargetLook(
+        repo=REPO, target_repo=TARGET, target_branch="trunk",
+        integration_branch="main", looked_at=NOW.isoformat(),
+        failed=False, behind=1, conflict=True,
+        conflict_files=("ok.py", "bad\udcff.txt"), target_commit="a" * 40,
+    )
+    sent: list[dict] = []
+
+    class Client:
+        def post_update_problem(self, **kw):
+            json.dumps(kw, ensure_ascii=False).encode("utf-8")
+            sent.append(kw)
+            return {"item": "CORE-11", "created": True}
+
+    ticket = upstream_sync._report_update_problem(
+        Client(), repo=REPO, look=look, target_commit="a" * 40,
+        conflict_files=["ok.py", "bad\udcff.txt"],
+        failing_tests=["t/bad\udcff.py::x"], log=lambda _line: None,
+    )
+    assert ticket == "CORE-11"
+    assert len(sent) == 1
+    assert sent[0]["conflict_files"] == ["ok.py", "bad\\xff.txt"]
+    assert sent[0]["failing_tests"] == ["t/bad\\xff.py::x"]
+    assert upstream_sync._visible_surrogates("other\ud800.txt") == "other\\ud800.txt"
+
+
 def test_a_squash_conflict_with_no_sent_record_files_a_maintenance_ticket(
         monkeypatch, tmp_path):
     """GRPH-3563: with no row for a file, nothing was sent, so a conflict files a ticket."""
