@@ -413,7 +413,14 @@ def security_review(db: Session, *, project_id: str, slug: str,
     return {"title": "Security review", "status": "Reviewed", **_view(row), **_read_scope(db, row),
             "current_version": docs.spec_label(rows[-1]) if rows else row.spec_version,
             "changed_sections": changed,
-            "findings": [finding_view(f, details=include_details) for f in found]}
+            "findings": [finding_view(f, details=include_details) for f in found],
+            "final_check": _final_check(db, project_id, slug)}
+
+
+def _final_check(db: Session, project_id: str, slug: str) -> dict | None:
+    from app.services import spec_checks as checks
+
+    return checks.final_check_for_spec(db, project_id=project_id, slug=slug)
 
 
 def public_section(db: Session, *, project_id: str, slug: str) -> dict:

@@ -47,6 +47,7 @@ vi.mock("@/lib/api", () => ({
     items: vi.fn(async () => []),
     prdRenumbers: vi.fn(async () => []),
     specPrd: vi.fn(async () => null),
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
     updatePrd: mocks.updatePrd,
     prdWatcherOptIn: vi.fn(async () => ({ prd: "GRPH-P2", opt_in: false, merge: false, can_set: false, reason: null })),
     requestRebaseline: vi.fn(),

@@ -27,6 +27,7 @@ vi.mock("@/lib/api", () => ({
     prdRenumbers: vi.fn(async () => []),
     items: vi.fn(async () => []),
     specPrd: vi.fn(async () => null),
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
     myMemberships: mocks.myMemberships,
     updatePrd: vi.fn(),
   },

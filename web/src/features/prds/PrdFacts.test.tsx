@@ -21,6 +21,7 @@ vi.mock("@/lib/api", () => ({
     myMemberships: mocks.myMemberships,
     specLibrary: mocks.specLibrary,
     closeReport: mocks.closeReport,
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
     prdRequestSuggestions: vi.fn(async () => []),
     prdRenumbers: vi.fn(async () => []),
     prdCoverage: vi.fn(async () => ({ sections: [] })),
