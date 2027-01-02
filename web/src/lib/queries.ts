@@ -2069,6 +2069,19 @@ export function useProjectLinks(projectId: string) {
   });
 }
 
+/** The link's page (GRPH-3678): every few seconds while agents are at work, slowly otherwise. */
+export function useLinkPage(linkId: string) {
+  return useQuery({
+    queryKey: ["link-page", linkId],
+    queryFn: () => api.projectLinkPage(linkId),
+    enabled: !!linkId,
+    refetchInterval: (q) => {
+      const s = q.state.data?.state;
+      return s === "negotiating" || s === "nothing_to_agree" ? 3000 : 30000;
+    },
+  });
+}
+
 export function useCreateProjectLink(projectId: string) {
   const qc = useQueryClient();
   return useMutation({

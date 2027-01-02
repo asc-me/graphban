@@ -1301,6 +1301,18 @@ def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
     return out
 
 
+@links_router.get("/{link_id}")
+def get_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The link's page (GRPH-3678): to a person who can read either project; 404 otherwise."""
+    from app.services import negotiations as negotiations_svc
+
+    return negotiations_svc.link_page(db, _link_for_person(db, user, link_id))
+
+
 @links_router.get("/{link_id}/negotiation")
 def get_link_negotiation(
     link_id: str,
