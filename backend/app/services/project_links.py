@@ -973,99 +973,84 @@ def _point_at(link: ProjectLink, doc_id: str) -> None:
     link.contract_spec_ids = [doc_id]
 
 
+def store_contract(
+    db: Session, *, home_project_id: str, counterparty_project_id: str, body: str,
+    link_id: str | None = None, agent_id: str | None = None, key_id: str | None = None,
+    user_id: str | None = None,
+) -> dict:
+    """Store a contract version on the link, as the owning (`to`) project.
+
+    Not a tool and not a route: the last owner's signature writes the version through it
+    (`contract_signing`). `put_contract` only proposes. The same body is not a new version.
+    """
+    link = resolve_live(db, home_project_id, counterparty_project_id, link_id)
+    if not (body or "").strip():
+        raise Validation("body is empty", hint="a contract needs text")
+    if home_project_id != link.to_project_id:
+        raise Validation("only the owning project stores a contract version")
+    doc, wrote = _documents().write_contract_version(
+        db, project_id=link.to_project_id, set_id=link.id, body=body,
+        created_by=(f"user:{user_id}" if user_id else
+                    f"agent:{agent_id}" if agent_id else f"key:{key_id or ''}"),
+    )
+    _point_at(link, doc.id)
+    db.commit()
+    db.refresh(doc)
+    db.refresh(link)
+    reason = (
+        f"wrote contract version {doc.version}" if wrote else "the contract is unchanged")
+    return {
+        "edited": wrote,
+        "reason": reason,
+        "contract": _contract_payload(doc, link, attached=True, reason=reason),
+        "filed": None,
+        "audit": wrote,
+        "audit_action": "put_contract",
+        "audit_from": link.from_project_id,
+        "audit_to": link.to_project_id,
+    }
+
+
 def put_contract(
     db: Session, *, home_project_id: str, counterparty_project_id: str, body: str,
     link_id: str | None = None, agent_id: str | None = None, key_id: str | None = None,
     user_id: str | None = None, reporter: dict | None = None,
 ) -> dict:
-    """Write the contract, or file the change on the project that owns it.
+    """Send a contract text into the link's negotiation, from either project.
 
-    The `to` side of the link owns the document and stores a new version. The
-    `from` side does not write it: the call files a fix there carrying the
-    proposed text, unless an adopted rule drops `file`. The same body is not a
-    new version and files nothing; that reply is a read, so a rule that drops
-    `read` refuses it. An empty body is refused on both sides.
+    No version is stored and no item is filed: both owners sign before a version exists. A
+    negotiation is opened from the current contract when none is open. The text is kept for
+    the sender's next turn when it is the other side's turn. The same text as the contract
+    starts nothing and says so. An empty body is refused.
     """
+    from app.security.authz import refuse_if_narrowed
+    from app.services import negotiations as negotiations_svc
+
     link = resolve_live(db, home_project_id, counterparty_project_id, link_id)
     if not (body or "").strip():
         raise Validation("body is empty", hint="a contract needs text")
-    owner = home_project_id == link.to_project_id
-    if owner:
-        doc, wrote = _documents().write_contract_version(
-            db, project_id=link.to_project_id, set_id=link.id, body=body,
-            created_by=(f"user:{user_id}" if user_id else
-                        f"agent:{agent_id}" if agent_id else f"key:{key_id or ''}"),
-        )
-        _point_at(link, doc.id)
-        db.commit()
-        db.refresh(doc)
-        db.refresh(link)
-        reason = (
-            f"wrote contract version {doc.version}" if wrote else "the contract is unchanged")
-        return {
-            "edited": wrote,
-            "reason": reason,
-            "contract": _contract_payload(doc, link, attached=True, reason=reason),
-            "filed": None,
-            "audit": wrote,
-            "audit_action": "put_contract",
-            "audit_from": link.from_project_id,
-            "audit_to": link.to_project_id,
-        }
-    from app.hashing import content_hash
-    from app.security.authz import refuse_if_narrowed
-
-    current = load_contract(db, link, missing="soft")
-    if current is not None and current.content_hash == content_hash(body or ""):
-        # Nothing is filed. The reply carries the body, so this is a read.
+    side = "to" if home_project_id == link.to_project_id else "from"
+    if side == "from":
+        # The reply carries the contract in force, so it is a read.
         refuse_if_narrowed(db, link, "read")
-        reason = "the contract is unchanged"
-        return {
-            "edited": False,
-            "reason": reason,
-            "contract": _contract_payload(current, link, attached=True, reason=reason),
-            "filed": None,
-            "audit": False,
-            "audit_action": "propose_contract",
-            "audit_from": link.from_project_id,
-            "audit_to": link.to_project_id,
-        }
-    refuse_if_narrowed(db, link, "file")
-    from app.services import items as items_svc
-
-    proposed = (body or "").strip()
-    who = (f"user:{user_id}" if user_id else f"agent:{agent_id}" if agent_id
-           else f"key:{key_id or ''}")
-    description = (
-        f"Proposed contract for the link from {link.from_project_id} "
-        f"to {link.to_project_id}.\n\n"
-        f"Proposed by: {who}\nThrough link: {link.id}\n\n{proposed}\n\n"
-        "## Acceptance\n"
-        "- the linked project adopts this contract text, or records why it does not\n"
-    )
-    item = items_svc.create_item(
-        db, title="Proposed contract change", description=description, kind="fix",
-        project_id=link.to_project_id, touchpoints=[_CONTRACT_TOUCH],
-        agent_create=True, status="backlog",
-        through_link={"project_id": link.from_project_id, "agent_id": agent_id, "key_id": key_id},
-        reporter=reporter or {"name": "Agent", "handle": "mcp", "avatar": "#a78bfa"},
-    )
-    reason = (
-        f"{'a person' if user_id else 'an agent'} on {link.from_project_id} cannot edit the contract; "
-        f"the change was filed on {link.to_project_id}")
+    sent = negotiations_svc.propose(db, link, side=side, body=body, agent_id=agent_id)
+    current = load_contract(db, link, missing="soft")
     contract = (
         _contract_payload(
             current, link, attached=True,
-            reason=f"the contract on the link from {link.from_project_id} "
+            reason=f"the contract in force on the link from {link.from_project_id} "
                    f"to {link.to_project_id}")
-        if current is not None else _empty_contract("the link carries no contract", link)
-    )
+        if current is not None else _empty_contract("the link carries no contract", link))
     return {
         "edited": False,
-        "reason": reason,
+        "reason": sent["reason"],
         "contract": contract,
-        "filed": {"id": item.key, "project_id": item.project_id, "title": item.title},
-        "audit": True,
+        "filed": None,
+        "sent": sent["sent"],
+        "queued": sent["queued"],
+        "needs_signatures": sent["needs_signatures"],
+        "negotiation": sent["negotiation"],
+        "audit": sent["sent"],
         "audit_action": "propose_contract",
         "audit_from": link.from_project_id,
         "audit_to": link.to_project_id,

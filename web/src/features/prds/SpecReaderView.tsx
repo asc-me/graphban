@@ -1151,16 +1151,16 @@ export function ContractBody({ contract }: { contract: SpecContract }) {
   return <Markdown source={contract.body} />;
 }
 
-/** The one write control on a contract (GRPH-3014). The owning project sees an editor that
- *  stores a new version. The linking project sees "Propose a change": its text is filed as a
- *  fix on the owner and no version is stored, so the reply's filed item is named. */
+/** The one write control on a contract (GRPH-3014, GRPH-3674). Either project's text goes to
+ *  the agents' negotiation as a proposal; no version is stored until both owners sign. The
+ *  button and the message after sending say that, and never say "saved". */
 export function ContractWriter({ contract, owner, linkId }: { contract: SpecContract; owner: boolean; linkId: string }) {
   const { activeId } = useProjectCtx();
   const put = usePutLinkContract(activeId, linkId);
   const [open, setOpen] = React.useState(false);
   const [text, setText] = React.useState("");
   const [done, setDone] = React.useState<string | null>(null);
-  const label = owner ? (contract.attached ? "Edit contract" : "Write contract") : "Propose a change";
+  const label = owner && !contract.attached ? "Write contract" : "Propose a change";
 
   if (!open) {
     return (
@@ -1190,25 +1190,27 @@ export function ContractWriter({ contract, owner, linkId }: { contract: SpecCont
         put.mutate(text, {
           onSuccess: (r) => {
             setOpen(false);
-            setDone(r.filed ? `${r.reason}: filed ${r.filed.id} on ${r.filed.project_id}.` : `${r.reason}.`);
+            setDone(
+              r.sent === false
+                ? `${r.reason}.`
+                : "Sent to the agents. The change needs both owners' signatures before it is in force.",
+            );
           },
         });
       }}
     >
       <p className="text-small text-muted">
-        {owner
-          ? "Saving stores a new version of the contract on this project."
-          : `This project does not own the contract. Sending files your text as a fix on ${contract.project_id ?? "the owning project"}; the contract changes only when that project writes it.`}
+        Sending puts your text into the agents' negotiation. It changes nothing in force until both owners sign.
       </p>
       <textarea
-        aria-label={owner ? "Contract text" : "Proposed contract text"}
+        aria-label="Contract text"
         className="h-64 w-full rounded-[9px] border border-control bg-surface-2 p-3 font-mono text-[12px] text-fg outline-none"
         value={text}
         onChange={(e) => setText(e.target.value)}
       />
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={!text.trim() || put.isPending}>
-          {owner ? "Save version" : "Send proposal"}
+          Send to the agents
         </Button>
         <Button type="button" size="sm" variant="ghost" onClick={() => setOpen(false)}>
           Cancel
@@ -1216,7 +1218,7 @@ export function ContractWriter({ contract, owner, linkId }: { contract: SpecCont
       </div>
       {put.isError && (
         <p className="text-body text-red-500" role="alert">
-          {owner ? "Could not save the contract" : "Could not send the proposal"}: {errText(put.error)}
+          Could not send the change: {errText(put.error)}
         </p>
       )}
     </form>

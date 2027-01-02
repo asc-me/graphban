@@ -1535,8 +1535,8 @@ def put_link_contract(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """A person who can write the owning project stores a version; one who can
-    write only the linking project files the text as a fix on the owner."""
+    """A person's edit goes into the negotiation as a proposal from their side. No version is
+    stored; both owners sign first (GRPH-3674)."""
     link = _link_for_person(db, user, link_id)
     if authz.can_write(db, user.id, link.to_project_id):
         home, other = link.to_project_id, link.from_project_id

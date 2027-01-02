@@ -154,7 +154,7 @@ def test_a_clause_change_clears_standing_signatures_in_its_own_transaction(world
 
 def test_builders_get_the_earlier_version_until_the_last_signature(world):
     with SessionLocal() as s:
-        links_svc.put_contract(s, home_project_id=world["b"], counterparty_project_id=world["a"],
+        links_svc.store_contract(s, home_project_id=world["b"], counterparty_project_id=world["a"],
                                body="the old contract", link_id=world["link"])
     assert _contract(world)["signed"] is False  # from before signing: in force, not signed
     assert _contract(world)["body"] == "the old contract"

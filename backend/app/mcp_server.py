@@ -215,9 +215,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "put_contract",
         "description": (
-            "Write the contract on a link. The owning side stores a new version; "
-            "the linking side files the change as an item there. The same text is "
-            "not a new version. Both ends; not planner-only."
+            "Send a contract text into the link's negotiation; no version is "
+            "stored until both owners sign. Out of turn, it waits for yours. "
+            "Both ends; not planner-only."
         ),
         "inputSchema": {
             "type": "object",
@@ -4619,7 +4619,9 @@ def tool_put_contract(call: ToolCall) -> Any:
                 db, key, action=result["audit_action"], target_type="project_link",
                 target_id=link_id or "", project_id=project_id, meta=meta,
             )
-    out = {k: result[k] for k in ("edited", "reason", "contract", "filed")}
+    out = {k: result[k] for k in (
+        "edited", "reason", "contract", "filed", "sent", "queued", "needs_signatures",
+        "negotiation")}
     # GRPH-3011: the body as sent, checked whether or not it was stored.
     return out | citations_svc.write_feedback(db, pid, args.get("body") or "")
 

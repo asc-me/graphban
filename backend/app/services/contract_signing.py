@@ -117,8 +117,8 @@ def sign(db: Session, *, negotiation_id: str, user_id: str | None,
             from app.services import project_links
 
             neg.state, neg.turn_side, neg.updated_at = "signed", None, _now()
-            # put_contract commits the version, the pointer and this state together.
-            project_links.put_contract(
+            # store_contract commits the version, the pointer and this state together.
+            project_links.store_contract(
                 db, home_project_id=link.to_project_id,
                 counterparty_project_id=link.from_project_id,
                 body=contract_text(db, neg.id), link_id=link.id, user_id=user_id)

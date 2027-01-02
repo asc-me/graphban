@@ -6136,6 +6136,10 @@ class ContractNegotiation(Base):
     stop_reason: Mapped[str] = mapped_column(String, default="", server_default="")
     # The note an owner wrote when sending the negotiation back (GRPH-3673).
     send_back_note: Mapped[str] = mapped_column(Text, default="", server_default="")
+    # Contract texts sent by a side out of its turn: [{side, body, at}]. Used at the start
+    # of that side's next turn (GRPH-3674).
+    pending_proposals: Mapped[list] = mapped_column(
+        JSON, default=list, server_default="[]", nullable=False)
 
     __table_args__ = (
         Index("ix_contract_negotiations_link_id", "link_id"),

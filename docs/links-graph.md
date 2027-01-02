@@ -120,7 +120,7 @@ once. An API key or agent cannot. The negotiation row is locked while signing, a
 change clears the signatures in its own transaction (rows are marked, not deleted). An owner
 may send it back with a note. Reading a negotiation returns, per earlier signer, the clauses
 added, removed and reworded since. The last signature stores the next contract version
-through `project_links.put_contract`, so builders get it with their tickets; until then the
+through `project_links.store_contract` (`put_contract` only proposes, GRPH-3674: an agent's or a person's text goes into the negotiation, and is kept for the sender's next turn when sent out of turn), so builders get it with their tickets; until then the
 earlier version stays in force. A contract from before signing stays in force, `signed: false`.
 Each owner has a Triage row (`contract_signature`) until they sign or the contract changes.
 
