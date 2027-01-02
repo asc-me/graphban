@@ -227,7 +227,7 @@ def test_fleet_plan_selects_the_real_blocker_contract_and_imports():
 @pytest.mark.parametrize(("path", "readers"), [
     ("src/gbfleet/until.py", {"runs", "runs_lifecycle", "fleet_blocker_contract"}),
     ("src/gbfleet/block.py", {"blocks", "fleet_blocker_contract"}),
-    ("src/gbfleet/watcher.py", {"deploy_docs"}),
+    ("src/gbfleet/watcher.py", {"deploy_docs", "spec_review_waiting"}),
     ("src/gbfleet/until_merge.py", {"red_hold_bounce", "group_trial_search_row"}),
     ("src/gbfleet/scheduler.py", {"group_trial_search_row", "fleet_blocker_contract"}),
     ("src/gbfleet/worktree.py", {"group_trial_search_row"}),
