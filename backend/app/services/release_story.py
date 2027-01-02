@@ -227,7 +227,7 @@ def tickets_linked(db: Session, story: dict) -> bool:
     from app import tagging
     from app.models import Project
 
-    for c in story.get("cards", [])[:5]:
+    for c in story.get("cards", []):
         parsed = tagging.parse(c["ticket"])
         if not parsed or parsed[1] != "item":
             continue

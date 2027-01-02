@@ -336,6 +336,7 @@ def reset_github_state() -> None:
         _advertised["tag"] = ""
         _advertised["channel"] = ""
         _backoff["until"] = 0.0
+        _story_by_tag.clear()
 
 
 def _gh_headers(url: str, etag: str = "") -> dict:
@@ -520,25 +521,48 @@ def fetch_tag(tag: str) -> dict | None:
 
 
 STORY_ASSET = "release-story.json"
+#: tag -> parsed story, or None when that release has no usable asset. A published
+#: release's file does not change, so a second open makes no GitHub call.
+_story_by_tag: dict[str, dict | None] = {}
 
 
 def fetch_story(tag: str) -> dict | None:
     """The `release-story.json` asset of release `tag`, parsed, or None when there is none or it
-    cannot be read. Never raises."""
+    cannot be read. Never raises.
+
+    Cached per tag after the first successful read. Inside a rate-limit backoff it makes no
+    call, and a 403/429 on the asset records the same backoff as update-check."""
+    tag = _TAG_PREFIX.sub("", (tag or "").strip())
+    if not tag:
+        return None
+    if tag in _story_by_tag:
+        return _story_by_tag[tag]
+    until = backoff_until()
+    if until:
+        _note_reason(_retry_note(until))
+        return None
     rel = fetch_tag(tag)
     if not rel:
         return None
     url = str(rel.get("story_asset") or "")
     if not url:
+        _story_by_tag[tag] = None
         return None
     try:
         resp = httpx.get(url, headers={"User-Agent": "graphban-api"}, timeout=_FETCH_TIMEOUT,
                          follow_redirects=True)
+        if resp.status_code in (403, 429):
+            limited = _record_rate_limit(resp)
+            _note_reason(_retry_note(limited) if limited else
+                         f"GitHub returned {resp.status_code} — rate limited or throttled")
+            return None
         body = resp.json() if resp.status_code == 200 else None
     except (httpx.HTTPError, OSError, ValueError, TypeError) as e:
         logger.info("release story fetch failed tag=%s: %s", tag, e)
         return None
-    return body if isinstance(body, dict) else None
+    parsed = body if isinstance(body, dict) else None
+    _story_by_tag[tag] = parsed
+    return parsed
 
 
 def cached_release(tag: str) -> dict | None:

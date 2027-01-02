@@ -1,11 +1,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
 
 import { api } from "@/lib/api";
 import type { PictureTemplate, StoryCard, StoryGroup } from "@/lib/types";
-import { ReleaseStoryPage } from "./ReleaseStoryPage";
+import { ReleaseStoryPage, ticketHref } from "./ReleaseStoryPage";
 import { ReleaseStoryPicture, describePicture } from "./ReleaseStoryPicture";
 
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -25,10 +26,13 @@ function story(cards: StoryCard[]) {
   return { format_version: 1, release: "v", totals: { tickets: cards.length, by_group }, cards };
 }
 
-function show(resp: unknown) {
+function show(resp: unknown, hosted = false) {
   vi.spyOn(api, "releaseStory").mockResolvedValue(resp as never);
-  render(<QueryClientProvider client={new QueryClient()}>
-    <ReleaseStoryPage tag="v" notesView={<p>grouped notes</p>} />
+  vi.spyOn(api, "config").mockResolvedValue({ hosted_mode: hosted, signup_mode: "closed" } as never);
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <MemoryRouter>
+      <ReleaseStoryPage tag="v" notesView={<p>grouped notes</p>} />
+    </MemoryRouter>
   </QueryClientProvider>);
 }
 
@@ -71,4 +75,18 @@ it("filters by group", async () => {
 it("a release with no story shows today's notes", async () => {
   show({ state: "none", tag: "v" });
   await waitFor(() => expect(screen.getByTestId("story-none")).toHaveTextContent("grouped notes"));
+});
+
+it("links a held ticket to triage on self-host, and under /p/:tag when hosted", async () => {
+  expect(ticketHref("GRPH-1", false)).toBe("/triage?item=GRPH-1");
+  expect(ticketHref("GRPH-1", true)).toBe("/p/GRPH/triage?item=GRPH-1");
+  show({ state: "present", tag: "v", linked: true, story: story([card(1, { large: true })]) }, false);
+  const link = await screen.findByRole("link", { name: "GRPH-1" });
+  expect(link).toHaveAttribute("href", "/triage?item=GRPH-1");
+});
+
+it("hosted ticket links use /p/:tag/triage", async () => {
+  show({ state: "present", tag: "v", linked: true, story: story([card(1, { large: true })]) }, true);
+  const link = await screen.findByRole("link", { name: "GRPH-1" });
+  expect(link).toHaveAttribute("href", "/p/GRPH/triage?item=GRPH-1");
 });

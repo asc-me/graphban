@@ -165,3 +165,66 @@ def test_release_story_endpoint(client, auth, monkeypatch):
     assert r.json()["state"] == "present" and r.json()["linked"] is False
     monkeypatch.setattr(instance_update, "fetch_story", lambda tag: None)
     assert client.get("/api/platform/release-story/v", headers=auth).json()["state"] == "none"
+
+
+def test_tickets_linked_looks_past_the_first_five_cards(client, auth, proj, db):
+    from app.models import Project
+
+    r = client.post("/api/items", json={"title": "held ticket", "project_id": proj}, headers=auth)
+    assert r.status_code in (200, 201), r.text
+    held = r.json()["id"]
+    tag = db.get(Project, proj).tag
+    cards = [{"ticket": f"ZZZZ-{i}"} for i in range(1, 6)] + [{"ticket": held}]
+    assert tag  # the fixture project has a tag; the held id uses it
+    assert rs.tickets_linked(db, {"cards": cards[:5]}) is False
+    assert rs.tickets_linked(db, {"cards": cards}) is True
+
+
+def test_fetch_story_caches_and_honours_rate_limit_backoff(monkeypatch):
+    import time
+    from app.services import instance_update as svc
+
+    svc.reset_github_state()
+    calls: list[str] = []
+
+    monkeypatch.setattr(svc, "fetch_tag", lambda tag: {
+        "tag": tag, "story_asset": "https://example/release-story.json"})
+
+    class Resp:
+        def __init__(self, status, body=None, headers=None):
+            self.status_code = status
+            self._body = body
+            self.headers = headers or {}
+
+        def json(self):
+            return self._body
+
+    def get(url, **_kw):
+        calls.append(url)
+        return Resp(200, {"format_version": 1, "release": "v", "cards": []})
+
+    monkeypatch.setattr(svc.httpx, "get", get)
+    first = svc.fetch_story("2027.01.1")
+    second = svc.fetch_story("2027.01.1")
+    assert first == second == {"format_version": 1, "release": "v", "cards": []}
+    assert calls == ["https://example/release-story.json"]
+
+    svc.reset_github_state()
+    calls.clear()
+    svc._backoff["until"] = time.time() + 60
+    assert svc.fetch_story("2027.01.1") is None
+    assert calls == []
+
+    svc.reset_github_state()
+    calls.clear()
+
+    def limited(url, **_kw):
+        calls.append(url)
+        return Resp(429, None, {"x-ratelimit-remaining": "0",
+                                "x-ratelimit-reset": str(int(time.time()) + 90)})
+
+    monkeypatch.setattr(svc.httpx, "get", limited)
+    assert svc.fetch_story("2027.01.1") is None
+    assert svc.backoff_until() > time.time()
+    assert svc.fetch_story("2027.01.1") is None
+    assert calls == ["https://example/release-story.json"]
