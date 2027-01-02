@@ -1391,8 +1391,12 @@ def _plain_tidy(value: str) -> str:
     value = re.sub(r"([,;:])[ \t]*(?=[,;:])", "", value)
     value = re.sub(r"(?m)^([ \t]*)[:;|,]+[ \t]*", r"\1", value)
     value = re.sub(r"(?m)^([ \t]*)[•]+[ \t]*", r"\1", value)
-    value = re.sub(r"[ \t]{2,}", " ", value)
-    value = re.sub(r" *\n *", "\n", value)
+    value = re.sub(
+        r"(?m)^([ \t]*)(.*)$",
+        lambda match: match.group(1) + re.sub(r"[ \t]{2,}", " ", match.group(2)),
+        value,
+    )
+    value = re.sub(r"(?m)[ \t]+$", "", value)
     value = re.sub(r"\n{3,}", "\n\n", value)
     return value
 
@@ -1425,7 +1429,7 @@ def _plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
                 r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", segment)
             segment = _plain_tidy(segment)
         out.append(segment)
-    return "".join(out).strip()
+    return "".join(out).lstrip("\r\n").rstrip()
 
 
 def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),

@@ -1752,6 +1752,14 @@ def test_stored_request_text_is_cleaned_and_keeps_code_indentation_and_other_lin
     assert "Acceptance" not in plain
 
 
+def test_plain_text_keeps_nested_list_indentation():
+    text = "Intro\n  - nested\n    - deeper\n"
+    cleaned = contrib._plain_text(text)
+    assert "  - nested" in cleaned
+    assert "    - deeper" in cleaned
+    assert contrib._plain_tidy("  - nested  \n") == "  - nested\n"
+
+
 def test_unpicked_dependencies_skip_accepted_and_unfinished_tickets(db):
     from app.models import Link
 

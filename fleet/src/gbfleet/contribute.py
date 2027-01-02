@@ -371,8 +371,12 @@ def _tidy(value: str) -> str:
     value = re.sub(r"([,;:])[ \t]*(?=[,;:])", "", value)
     value = re.sub(r"(?m)^([ \t]*)[:;|,]+[ \t]*", r"\1", value)
     value = re.sub(r"(?m)^([ \t]*)[•]+[ \t]*", r"\1", value)
-    value = re.sub(r"[ \t]{2,}", " ", value)
-    value = re.sub(r" *\n *", "\n", value)
+    value = re.sub(
+        r"(?m)^([ \t]*)(.*)$",
+        lambda match: match.group(1) + re.sub(r"[ \t]{2,}", " ", match.group(2)),
+        value,
+    )
+    value = re.sub(r"(?m)[ \t]+$", "", value)
     value = re.sub(r"\n{3,}", "\n\n", value)
     return value
 
@@ -415,7 +419,7 @@ def plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
                 r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", segment)
             segment = _tidy(segment)
         out.append(segment)
-    return "".join(out).strip()
+    return "".join(out).lstrip("\r\n").rstrip()
 
 
 def _title_text(title: str, *, keys: list[str], box_url: str,
@@ -428,21 +432,20 @@ def _title_text(title: str, *, keys: list[str], box_url: str,
 def _item_title(item: dict, *, keys: list[str], box_url: str,
                 project_tags: list[str], box_names: list[str]) -> str:
     # The server cleans stored requests with every project tag it knows and sends the
-    # cleaned title next to the original; the watcher uses it directly then.
-    if "plain_title" in item:
-        cleaned = str(item.get("plain_title") or "")
-        return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
-    return _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
+    # cleaned title next to the original; the watcher still passes it through its own
+    # box_url/box_names so links the server saw under another name are removed too.
+    source = item.get("plain_title") if "plain_title" in item else item.get("title")
+    return _title_text(str(source or ""), keys=keys, box_url=box_url,
                        project_tags=project_tags, box_names=box_names)
 
 
 def _item_description(item: dict, *, keys: list[str], box_url: str,
                       project_tags: list[str], box_names: list[str]) -> str:
-    if "plain_description" in item:
-        return str(item.get("plain_description") or "").strip()
-    return plain_text(str(item.get("description") or ""), keys=keys,
+    source = (item.get("plain_description") if "plain_description" in item
+              else item.get("description"))
+    return plain_text(str(source or ""), keys=keys,
                       box_url=box_url, project_tags=project_tags,
-                      box_names=box_names).strip()
+                      box_names=box_names).rstrip()
 
 
 def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "",

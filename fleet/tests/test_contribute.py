@@ -570,6 +570,39 @@ def test_a_checkout_with_no_git_identity_fails_with_a_plain_reason(tmp_path, mon
     assert "no git identity set" in str(exc.value)
 
 
+def test_preview_cleans_server_text_against_the_watchers_own_box_url(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "UNB-1: Add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    description = (
+        "See http://ubuntu-srv:8080/items/7 and "
+        "http://ubuntu-srv:8080/p/UNB/x now."
+    )
+    preview = contribute.build_preview(
+        repo, _request(items=[{
+            "id": "UNB-1",
+            "title": "UNB-1: Show list",
+            "description": "Original description.",
+            "plain_title": "Show list at http://ubuntu-srv:8080/items/7",
+            "plain_description": description,
+        }], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://ubuntu-srv:8080")
+    assert "ubuntu-srv" not in preview["title"]
+    assert "ubuntu-srv" not in preview["description"]
+    message = _run(repo, "log", "-1", "--format=%B", preview["branch"])
+    assert "ubuntu-srv" not in message
+    assert "See" in preview["description"] and "now." in preview["description"]
+
+
+def test_plain_text_keeps_nested_list_indentation():
+    text = "Intro\n  - nested\n    - deeper\n"
+    cleaned = contribute.plain_text(text)
+    assert "  - nested" in cleaned
+    assert "    - deeper" in cleaned
+    assert contribute._tidy("  - nested  \n") == "  - nested\n"
+
+
 def test_preview_keeps_an_android_link_and_code_indentation(tmp_path, monkeypatch):
     repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
     _commit(repo, {"feature.py": "ok = 1\n"}, "UNB-1: Add feature")
