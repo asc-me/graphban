@@ -145,7 +145,7 @@ def test_other_kinds_are_not_served_here(client, auth, db, pid):
     db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
     db.commit()
     links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
-    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+    put = links_svc.store_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
                                  body="We answer within a day.")
     r = _get(client, auth, pid, put["contract"]["id"])
     assert r.status_code == 404 and "We answer" not in r.text

@@ -445,15 +445,16 @@
         "findings",
         "not_checked",
         "not_true",
+        "prd_id",
         "project_id",
         "slug",
-        "sound"
+        "sound",
+        "tests_passed",
+        "verdicts"
       ],
       "required": [
         "commit",
-        "not_checked",
-        "slug",
-        "sound"
+        "slug"
       ]
     },
     "register_agent": {

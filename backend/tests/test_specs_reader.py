@@ -296,7 +296,7 @@ def test_library_lists_reference_documents_and_live_link_contracts(client, auth,
     db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
     db.commit()
     link, _ = links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
-    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+    put = links_svc.store_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
                                  body="We answer within a day.")
     contract = put["contract"]
 
@@ -354,7 +354,7 @@ def test_specs_search_names_each_hit_kind_and_searches_contracts_only_when_named
     db.add(Project(id="prj_partner", name="Partner", tag="PTN"))
     db.commit()
     links_svc.create(db, from_project_id="prj_partner", to_project_id=pid, key_id=KEY)
-    put = links_svc.put_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
+    put = links_svc.store_contract(db, home_project_id=pid, counterparty_project_id="prj_partner",
                                  body="## Turnaround\nWe answer okapi requests within a day.")
     contract = put["contract"]
     ds_svc.put_preamble(db, pid, "## Tone\nThe okapi is calm.", base.id, created_by=KEY)

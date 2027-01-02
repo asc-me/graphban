@@ -508,46 +508,40 @@ def test_a_person_reads_and_writes_the_contract_through_the_link(client, auth):
     assert client.get(url, headers=stranger).status_code == 404
     assert client.put(url, json={"body": "x"}, headers=stranger).status_code == 404
 
-    # owner writes a version stamped user:<id>; the linking person reads it
-    put = client.put(url, json={"body": "Contract v1"}, headers=auth)
+    # the owner's edit is a proposal too: no version is stored, a negotiation opens
+    put = client.put(url, json={"body": "- Contract v1"}, headers=auth)
     assert put.status_code == 200, put.text
-    assert put.json()["edited"] is True
+    assert put.json()["edited"] is False
+    assert put.json()["sent"] is True
+    assert put.json()["needs_signatures"] is True
+    assert put.json()["negotiation"]["id"].startswith("neg_")
+    assert "filed" in put.json() and put.json()["filed"] is None
     got = client.get(url, headers=linker)
     assert got.status_code == 200, got.text
-    assert got.json()["body"] == "Contract v1"
-    assert got.json()["attached"] is True
-    from app.models import Document
+    assert got.json()["attached"] is False
+    from app.models import Document, Item
     s = SessionLocal()
     try:
-        docs = list(s.scalars(select(Document).where(Document.kind == "contract")))
-        assert [d.created_by for d in docs] == [f"user:{me}"]
+        assert list(s.scalars(select(Document).where(Document.kind == "contract"))) == []
     finally:
         s.close()
 
-    # the linking person files a fix on the owner and stores no version
-    proposed = client.put(url, json={"body": "Contract v2"}, headers=linker)
+    # the linking person's text joins the same negotiation; nothing is filed
+    s = SessionLocal()
+    try:
+        items_before = len(list(s.scalars(select(Item).where(Item.project_id == target))))
+    finally:
+        s.close()
+    proposed = client.put(url, json={"body": "- Contract v2"}, headers=linker)
     assert proposed.status_code == 200, proposed.text
-    filed = proposed.json()["filed"]
-    assert filed["project_id"] == target
+    assert proposed.json()["filed"] is None
     assert proposed.json()["edited"] is False
+    assert proposed.json()["negotiation"]["id"] == put.json()["negotiation"]["id"]
     s = SessionLocal()
     try:
-        assert s.scalar(select(Document).where(
-            Document.kind == "contract", Document.version == 2)) is None
+        assert len(list(s.scalars(select(Item).where(Item.project_id == target)))) == items_before
     finally:
         s.close()
-    assert client.get(url, headers=linker).json()["body"] == "Contract v1"
-
-    # filing does not let that person read the owner's items: the filed item
-    # itself is 404 to them and 200 to the owner
-    owner_read = client.get(f"/api/items/{filed['id']}", headers=auth)
-    assert owner_read.status_code == 200, owner_read.text
-    assert owner_read.json()["project_id"] == target
-    assert owner_read.json()["kind"] == "fix"
-    assert "Contract v2" in owner_read.json()["description"]
-    assert owner_read.json()["reporter"]["name"] == "Tess Lee"
-    linker_read = client.get(f"/api/items/{filed['id']}", headers=linker)
-    assert linker_read.status_code == 404, linker_read.text
 
 
 def test_a_person_not_on_the_owner_proposes_through_the_link_and_a_rule_refuses(client, auth):
@@ -576,33 +570,19 @@ def test_a_person_not_on_the_owner_proposes_through_the_link_and_a_rule_refuses(
     finally:
         s.close()
 
-    r = client.put(url, json={"body": "Contract from Pia"}, headers=linker)
+    r = client.put(url, json={"body": "- Contract from Pia"}, headers=linker)
     assert r.status_code == 200, r.text
-    filed = r.json()["filed"]
-    assert filed["project_id"] == target
-    item = client.get(f"/api/items/{filed['id']}", headers=auth).json()
-    assert f"user:{pia}" in item["description"]
-    assert link_id in item["description"]
+    assert r.json()["filed"] is None
+    assert r.json()["sent"] is True
+    assert r.json()["negotiation"]["id"].startswith("neg_")
 
-    # A rule that drops `file` refuses the proposal, names itself, files nothing.
-    from app.models import Item
-    s = SessionLocal()
-    try:
-        before = len(list(s.scalars(select(Item).where(Item.project_id == target))))
-    finally:
-        s.close()
+    # A rule that drops `read` refuses it: the reply carries the contract in force.
     mp = pytest.MonkeyPatch()
     mp.setattr(project_links_svc, "_active_link_rules", lambda db, lk: [
-        ("custom.nofile", frozenset({"read", "edit", "withdraw", "note"}))])
+        ("custom.noread", frozenset({"file", "edit", "withdraw", "note"}))])
     try:
-        refused = client.put(url, json={"body": "Another contract"}, headers=linker)
+        refused = client.put(url, json={"body": "- Another contract"}, headers=linker)
     finally:
         mp.undo()
     assert refused.status_code == 403, refused.text
-    assert "custom.nofile" in refused.text
-    s = SessionLocal()
-    try:
-        after = len(list(s.scalars(select(Item).where(Item.project_id == target))))
-    finally:
-        s.close()
-    assert after == before
+    assert "custom.noread" in refused.text

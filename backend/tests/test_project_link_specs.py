@@ -24,9 +24,19 @@ def _side(client, auth, project_id):
 
 
 def _put(client, key, agent, other, body):
-    return _ok(client, key, "put_contract", {
-        "counterparty_project_id": other, "body": body, "agent_id": agent,
-    })
+    """Store a version as the owner does once both have signed (`put_contract` only proposes)."""
+    from sqlalchemy import select
+
+    from app.db import SessionLocal
+    from app.models import ProjectLink
+    from app.services import project_links as links_svc
+
+    with SessionLocal() as db:
+        link = db.scalars(select(ProjectLink).where(
+            ProjectLink.from_project_id == other, ProjectLink.removed_at.is_(None))).first()
+        return links_svc.store_contract(
+            db, home_project_id=link.to_project_id, counterparty_project_id=other, body=body,
+            agent_id=agent)
 
 
 def _get(client, key, agent, other):
@@ -169,27 +179,26 @@ def test_the_linking_side_files_a_change_and_does_not_write_the_contract(client,
     assert "body is empty" in text
     assert _get(client, b_key, b_agent, w.source)["version"] == 1
 
-    proposed = V1 + " A also wants POST /teal."
-    filed = _put(client, w.worker_key, w.worker, w.target, proposed)
-    assert filed["edited"] is False
-    assert filed["contract"]["version"] == 1
-    assert "cannot edit the contract" in filed["reason"]
-    assert filed["filed"]["project_id"] == w.target
-    assert filed["filed"]["title"] == "Proposed contract change"
-
-    item = _details(client, b_key, b_agent, filed["filed"]["id"])
-    assert item["project_id"] == w.target
-    assert item["filed_from"]["project_id"] == w.source
-    assert item["filed_from"]["agent_id"] == w.worker
-    assert proposed in item["description"]
-    assert item["kind"] == "fix"
+    proposed = V1 + "\n\n- A also wants POST /teal."
+    sent = _ok(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": proposed, "agent_id": w.worker,
+    })
+    assert sent["edited"] is False
+    assert sent["filed"] is None
+    assert sent["sent"] is True
+    assert sent["needs_signatures"] is True
+    assert sent["negotiation"]["id"].startswith("neg_")
+    assert sent["contract"]["version"] == 1
+    assert "needs both owners' signatures" in sent["reason"]
     assert _get(client, b_key, b_agent, w.source)["version"] == 1
     assert "POST /teal" not in (_get(client, w.worker_key, w.worker, w.target)["body"] or "")
 
-    same = _put(client, w.worker_key, w.worker, w.target, V1)
+    same = _ok(client, w.worker_key, "put_contract", {
+        "counterparty_project_id": w.target, "body": V1, "agent_id": w.worker,
+    })
     assert same["edited"] is False
     assert same["filed"] is None
-    assert same["reason"] == "the contract is unchanged"
+    assert same["negotiation"] is not None  # the one the proposal above opened
     assert _get(client, b_key, b_agent, w.source)["version"] == 1
 
 
@@ -328,11 +337,10 @@ def test_an_adopted_link_rule_narrows_and_names_itself(client, auth):
     # Read stays, so A still sees the body. B still owns the write.
     b_key, b_agent = _side(client, auth, w.target)
     _put(client, b_key, b_agent, w.source, V1)
-    code, text = _err(client, w.worker_key, "put_contract", {
+    sent = _ok(client, w.worker_key, "put_contract", {
         "counterparty_project_id": w.target, "body": V2, "agent_id": w.worker,
     })
-    assert "custom.nofile" in text, text
-    assert "does not allow file" in text
+    assert sent["filed"] is None and sent["sent"] is True
     seen = _get(client, w.worker_key, w.worker, w.target)
     assert seen["attached"] is True
     assert seen["version"] == 1
@@ -377,11 +385,6 @@ def test_an_empty_allow_list_is_a_narrowing_that_refuses_the_read(client, auth):
     })
     assert "custom.silent" in text, text
     assert "does not allow read" in text
-    code, text = _err(client, w.worker_key, "put_contract", {
-        "counterparty_project_id": w.target, "body": V2, "agent_id": w.worker,
-    })
-    assert "custom.silent" in text, text
-    assert "does not allow file" in text
     owned = _get(client, b_key, b_agent, w.source)
     assert owned["attached"] is True
     assert owned["version"] == 1

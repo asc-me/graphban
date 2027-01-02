@@ -2822,6 +2822,11 @@ export interface ContractWriteResult {
   reason: string;
   contract: SpecContract;
   filed: { id: string; project_id: string; title: string } | null;
+  /** GRPH-3674: the text went into a negotiation; `edited` is always false now. */
+  sent?: boolean;
+  queued?: boolean;
+  needs_signatures?: boolean;
+  negotiation?: { id: string; state: string; turn_side: string | null } | null;
 }
 
 

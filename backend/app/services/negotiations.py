@@ -344,10 +344,11 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         nq.close_agent_failed(db, neg.id, reason="the turn was taken", side=side,
                               round=neg.rounds - 1, defer=defer)
         db.commit()
-        return neg
     except Exception:
         db.rollback()
         raise
+    run_pending(db, negotiation_id)
+    return db.get(ContractNegotiation, negotiation_id)
 
 
 def stop_for_link(db: Session, link_id: str, *, reason: str = "link removed",
@@ -636,3 +637,167 @@ def link_page(db: Session, link: ProjectLink) -> dict:
             "signed": project_links._is_signed(contract, link)},
         "setup_machine": state in ("no_model", "no_machine"),
     }
+
+
+# --- contract texts sent as proposals (GRPH-3674) ---------------------------------------
+
+def _norm(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def plan_turn(rows: list[ContractClause], side: str, rules: list[str]) -> tuple[list, list]:
+    """Turn the rules of a proposed contract into a turn for `side`, against the kept clauses.
+
+    An unchanged rule stays as it is (a clause waiting for the side is accepted); a changed
+    one is a counter; a new one is a proposal; a clause left out is a refusal, which sends it
+    to a person as a proposal to remove. Returns (answers, new_clauses); both empty when the
+    text changes nothing.
+    """
+    import difflib
+
+    kept = [c for c in rows if c.state in ("open", "agreed")]
+    left = list(rules)
+    unmatched: list[ContractClause] = []
+    answers: list[dict] = []
+    for c in kept:
+        hit = next((r for r in left if _norm(r) == _norm(c.text)), None)
+        if hit is None:
+            unmatched.append(c)
+            continue
+        left.remove(hit)
+        if waiting_for(c, side):
+            answers.append({"clause_id": c.id, "verb": "accept"})
+    pairs = sorted(
+        ((difflib.SequenceMatcher(None, _norm(c.text), _norm(r)).ratio(), c.position, i, c, r)
+         for c in unmatched for i, r in enumerate(left)),
+        key=lambda t: (-t[0], t[1], t[2]))
+    used_c: set[int] = set()
+    used_r: set[int] = set()
+    for ratio, _pos, i, c, r in pairs:
+        if ratio < 0.5 or c.id in used_c or i in used_r:
+            continue
+        used_c.add(c.id)
+        used_r.add(i)
+        answers.append({"clause_id": c.id, "verb": "counter", "text": r.strip()})
+    for c in unmatched:
+        if c.id not in used_c:
+            answers.append({
+                "clause_id": c.id, "verb": "refuse",
+                "reason": "the proposed contract leaves this clause out"})
+    new = [r.strip() for i, r in enumerate(left) if i not in used_r]
+    changed = [a for a in answers if a["verb"] != "accept"] or new
+    if not changed:
+        return [], []
+    return answers, new
+
+
+def _rules_of(body: str) -> list[str]:
+    return contract_rules(body)
+
+
+def _proposal_reply(neg: ContractNegotiation, *, sent: bool, queued: bool, reason: str) -> dict:
+    return {
+        "sent": sent, "queued": queued, "reason": reason,
+        "negotiation": None if neg is None else {
+            "id": neg.id, "state": neg.state, "turn_side": neg.turn_side},
+        "needs_signatures": sent,
+    }
+
+
+def propose(db: Session, link: ProjectLink, *, side: str, body: str,
+            agent_id: str | None = None) -> dict:
+    """Put a whole contract text into the link's negotiation, as `side`'s proposal.
+
+    Starts a negotiation from the current contract when none is open, even with no shared
+    work and even when the link's contract choice is off. It never stores a version: the
+    version is written when both owners have signed. Sent on the side's turn, it is a turn;
+    sent out of turn it is kept and used at the start of the side's next turn.
+    """
+    from app.services import project_links as links_svc
+
+    _check_side(side)
+    rules = _rules_of(body)
+    if not rules:
+        raise Validation("the contract has no clauses", hint="write a list or paragraphs")
+    neg = open_negotiation(db, link.id)
+    if neg is None:
+        if link.removed_at is not None:
+            raise NotFound(f"no live link {link.id}")
+        doc = links_svc.load_contract(db, link, missing="soft")
+        if doc is not None:
+            from app.services import documents as documents_svc
+
+            if ([_norm(r) for r in contract_rules(documents_svc.body_text(doc))]
+                    == [_norm(r) for r in rules]):
+                return _proposal_reply(
+                    None, sent=False, queued=False,
+                    reason="the contract is unchanged; nothing was sent")
+        try:
+            neg = ContractNegotiation(
+                id=f"neg_{uuid.uuid4().hex[:12]}", link_id=link.id, state="waiting_for_work",
+                turn_side=side, created_at=_now(), updated_at=_now())
+            db.add(neg)
+            db.flush()
+            _seed_from_contract(db, neg, link)
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            neg = open_negotiation(db, link.id)
+            if neg is None:
+                raise
+    db.refresh(neg)
+    if neg.state == "waiting_for_work":
+        neg.state, neg.turn_side, neg.updated_at = "running", side, _now()
+        db.commit()
+    if neg.state in TURN_STATES and neg.turn_side == side:
+        answers, new = plan_turn(clauses(db, neg.id), side, rules)
+        if not answers and not new:
+            return _proposal_reply(
+                neg, sent=False, queued=False,
+                reason="the negotiation already says this; nothing was sent")
+        neg = take_turn(db, negotiation_id=neg.id, side=side, answers=answers,
+                        new_clauses=new, agent_id=agent_id)
+        return _proposal_reply(
+            neg, sent=True, queued=False,
+            reason=f"sent to the negotiation {neg.id}; it needs both owners' signatures")
+    neg.pending_proposals = [*(neg.pending_proposals or []),
+                             {"side": side, "body": body, "at": _now().isoformat()}]
+    neg.updated_at = _now()
+    db.commit()
+    return _proposal_reply(
+        neg, sent=True, queued=True,
+        reason=(f"kept in the negotiation {neg.id} and used at the start of the {side} "
+                "side's next turn; it needs both owners' signatures"))
+
+
+def run_pending(db: Session, negotiation_id: str) -> None:
+    """Use the proposals kept for the side whose turn it now is. Never raises: the turn that
+    called it is already stored."""
+    try:
+        for _ in range(4):
+            neg = db.get(ContractNegotiation, negotiation_id)
+            if neg is None:
+                return
+            db.refresh(neg)
+            side = neg.turn_side
+            held = list(neg.pending_proposals or [])
+            mine = [p for p in held if p.get("side") == side]
+            if neg.state not in TURN_STATES or side is None or not mine:
+                return
+            neg.pending_proposals = [p for p in held if p.get("side") != side]
+            answers, new = plan_turn(clauses(db, neg.id), side, _rules_of(mine[-1]["body"]))
+            db.commit()
+            if not answers and not new:
+                continue
+            try:
+                take_turn(db, negotiation_id=negotiation_id, side=side, answers=answers,
+                          new_clauses=new)
+            except Exception:  # noqa: BLE001 - kept for the next turn, not lost
+                db.rollback()
+                neg = db.get(ContractNegotiation, negotiation_id)
+                neg.pending_proposals = [*(neg.pending_proposals or []), *mine]
+                db.commit()
+                raise
+            return
+    except Exception:  # noqa: BLE001
+        logging.getLogger(__name__).exception("pending proposal failed for %s", negotiation_id)

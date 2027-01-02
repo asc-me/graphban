@@ -471,7 +471,7 @@ CORE_TOKENS = 9883  # GRPH-3562: `test_command` stays on the get_context reply a
 # prd 3961 -> 3894 and misc 3541 -> 3594 (GRPH-3475): `record_spec_review` gains `prd_id`,
 # `verdicts` and `tests_passed` for the reviewer's final check, paid by trimming close_prd,
 # create_prd and request_rebaseline. CORE_TOKENS does not move.
-TIER_TOKENS = {"prd": 3894, "codegraph": 1819, "fleet": 2304, "misc": 3594}
+TIER_TOKENS = {"prd": 3894, "codegraph": 1819, "fleet": 2304, "misc": 3587}
 # misc 3328 -> 3541 (GRPH-3467): `record_spec_review`, the spec reviewer's recording.
 # fleet 2309 -> 2305 (GRPH-3535): `report_utilization` says a PRD-limited key must
 # pass `wave`, paid by trimming its own description. 2302 -> 2309 was `wave` on the schema.

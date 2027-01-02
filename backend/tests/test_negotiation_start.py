@@ -81,7 +81,7 @@ def test_prds_named_and_joined_are_found(db):
 
 
 def test_a_contract_starts_as_agreed_clauses(db):
-    pl_svc.put_contract(db, home_project_id="ns_b", counterparty_project_id="ns_a",
+    pl_svc.store_contract(db, home_project_id="ns_b", counterparty_project_id="ns_a",
                         body="# Rules\n\n- Fixes only\n- Note freely\n", link_id="pjl_ns")
     neg = neg_svc.begin_for_link(db, _link(db))
     rows = neg_svc.clauses(db, neg.id)
