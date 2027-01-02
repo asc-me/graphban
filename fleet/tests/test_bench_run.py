@@ -1223,3 +1223,12 @@ def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
     server = CappedServer(["t1"])
     drive(repo, tmp_path, [task(repo)], server, solve, binary_version=GROK_VERSION)
     assert server.posted["binary_version"] == "grok 1.0.100 (a43f92cc35ed)"
+
+
+def test_opencode_stream_fixture_gives_tokens():
+    from pathlib import Path
+    text = (Path(__file__).parent / "fixtures" / "opencode_stream.jsonl").read_text()
+    child = SimpleNamespace(stdout_text=lambda: text)
+    assert R.child_tokens(child, "opencode") == (249 + 11264 + 300 + 11500 + 100) + (40 + 10 + 60)
+    assert R.child_tokens(child, "nonesuch") is None
+    assert R.child_tokens(SimpleNamespace(), "opencode") is None

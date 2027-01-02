@@ -285,6 +285,11 @@ Compare two of your runs side by side:
 gbfleet bench compare RUN_A RUN_B --server https://graphban.example.com --project my-project
 ```
 
+It refuses two runs of different suite versions, naming both. Otherwise it shows passes and
+runs for each task, each size band and each capability, and, when one run is Sonnet (the
+comparison model), how many points the other is below it on the tasks both ran. OpenCode runs
+record tokens, read from the child's `step_finish` events.
+
 ## The published snapshot
 
 The benchmarks page on graphban.dev is built from one file: the snapshot the box returns when

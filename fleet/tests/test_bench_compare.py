@@ -65,3 +65,17 @@ def test_header_drops_the_stored_suite_id_prefix_from_the_version():
                                           ("gbfleet-template@1.0.1+repo@2", "repo v1.0.1+2")])
 def test_suite_label_never_doubles_the_v(version, want):
     assert c.suite_label("repo", version) == want
+
+
+def _sized(model, greens, size="S"):
+    outs = [{"task_id": f"t{i}", "run": 1, "size_band": size if i < 2 else "L", "capabilities": ["B7"],
+             "outcome": "check_green" if i in greens else "check_red"} for i in range(4)]
+    return {"id": "x" + model, "run_id": model, "vendor": "v", "model": model, "suite_id": "s",
+            "suite_version": "1", "outcomes": outs}
+
+
+def test_compare_shows_size_capability_and_points_below_sonnet():
+    out = "\n".join(c.compare(_sized("small", {0}), _sized("sonnet", {0, 1, 2, 3})))
+    assert "S: 1/2 | 2/2" in out and "L: 0/2 | 2/2" in out
+    assert "B7: 1/4 | 4/4" in out
+    assert "75.0 points below Sonnet" in out

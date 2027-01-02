@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from .score import PLUMBING
+
 
 class CompareRefused(Exception):
     """The two runs are not comparable."""
@@ -72,11 +74,68 @@ def compare(a: dict, b: dict) -> list[str]:
     for tid in sorted(set(ta) | set(tb)):
         x, y = ta.get(tid, "-"), tb.get(tid, "-")
         out.append(f"  {tid}: {x} | {y}" + ("" if x == y else "  *"))
-    out += ["", "per capability"]
-    ra, rb = a.get("rollups") or {}, b.get("rollups") or {}
+    out += ["", "per size (passes/runs)"]
+    out += _by_group(a, b, lambda o: [o.get("size_band") or "?"])
+    out += ["", "per capability (passes/runs)"]
+    caps = _by_group(a, b, lambda o: o.get("capabilities") or [])
+    if caps:
+        out += caps
+    else:
+        ra, rb = a.get("rollups") or {}, b.get("rollups") or {}
 
-    def fmt(r: dict | None) -> str:
-        return f"{r['green']}/{r['n']}" if r else "-"
-    for cap in sorted(set(ra) | set(rb)):
-        out.append(f"  {cap}: {fmt(ra.get(cap))} | {fmt(rb.get(cap))}")
+        def fmt(r: dict | None) -> str:
+            return f"{r['green']}/{r['n']}" if r else "-"
+        out += [f"  {cap}: {fmt(ra.get(cap))} | {fmt(rb.get(cap))}" for cap in sorted(set(ra) | set(rb))]
+    gap = _sonnet_gap(a, b)
+    if gap:
+        out += ["", *gap]
     return out
+
+
+def _tally(r: dict, keys) -> dict[str, list[int]]:
+    """group -> [passes, runs] over the run's scored outcomes (plumbing is not a run)."""
+    got: dict[str, list[int]] = {}
+    for o in r.get("outcomes") or []:
+        if o.get("outcome") in PLUMBING or o.get("kind") == "review":
+            continue
+        for k in keys(o):
+            cell = got.setdefault(k, [0, 0])
+            cell[1] += 1
+            cell[0] += o.get("outcome") == "check_green"
+    return got
+
+
+def _by_group(a: dict, b: dict, keys) -> list[str]:
+    ta, tb = _tally(a, keys), _tally(b, keys)
+
+    def fmt(c: list[int] | None) -> str:
+        return f"{c[0]}/{c[1]}" if c else "-"
+    return [f"  {k}: {fmt(ta.get(k))} | {fmt(tb.get(k))}" for k in sorted(set(ta) | set(tb))]
+
+
+def _pct(c: list[int]) -> float:
+    return 100.0 * c[0] / c[1] if c[1] else 0.0
+
+
+def _sonnet_gap(a: dict, b: dict) -> list[str]:
+    """Points the other run is below (negative) or above Sonnet on the tasks both ran (D4)."""
+    sides = [(r, str(r.get("model") or "").lower()) for r in (a, b)]
+    son = [r for r, m in sides if "sonnet" in m]
+    if len(son) != 1:
+        return []
+    ref = son[0]
+    other = b if ref is a else a
+    both = {o["task_id"] for o in ref.get("outcomes") or []} & {o["task_id"] for o in other.get("outcomes") or []}
+
+    def total(r: dict) -> list[int]:
+        cells = _tally({"outcomes": [o for o in r.get("outcomes") or [] if o.get("task_id") in both]},
+                       lambda o: ["all"])
+        return cells.get("all", [0, 0])
+    x, y = total(other), total(ref)
+    if not x[1] or not y[1]:
+        return []
+    diff = _pct(x) - _pct(y)
+    word = "below" if diff < 0 else "above" if diff > 0 else "level with"
+    return ["vs Sonnet (same tasks)",
+            f"  {_label(other)}: {x[0]}/{x[1]} | Sonnet: {y[0]}/{y[1]}",
+            f"  {abs(diff):.1f} points {word} Sonnet" if diff else "  level with Sonnet"]
