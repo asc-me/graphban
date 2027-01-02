@@ -273,6 +273,32 @@ def test_a_review_sharing_only_vendor_and_model_is_shown_as_such_and_counts(db, 
     assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
 
 
+def test_a_same_key_review_holds_at_enforce(db, pid):  # noqa: F811
+    from sqlalchemy import select
+    from app.models import ApiKey, User
+
+    user = db.scalars(select(User)).first()
+    assert user is not None
+    key = ApiKey(id="k-same-3796", user_id=user.id, project_id=pid,
+                 prefix="gb_sk_s", hashed_key="h")
+    db.add(key)
+    db.flush()
+    db.add(Agent(id="a-author", project_id=pid, number=1, api_key_id=key.id,
+                 capabilities={"vendor": "anthropic", "model": "opus", "tier": "frontier"}))
+    db.add(Agent(id="a-rev", project_id=pid, number=2, api_key_id=key.id,
+                 capabilities={"vendor": "xai", "model": "grok-4.7", "tier": "frontier"}))
+    db.commit()
+    _idea(db, pid, SPEC, by="a-author")
+    _required(db, pid, "advise")
+    out = reviews.record_review(db, project_id=pid, slug="auth-flow", commit=ACCEPT_COMMIT,
+                                sound=["a"], not_checked=["b"], agent=db.get(Agent, "a-rev"))
+    assert out["independent"] is False
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []
+    _level(db, pid, "enforce")
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not independent" in holds[0]
+
+
 def test_an_accepted_risk_past_its_end_date_holds_the_next_approval_only(db, pid):  # noqa: F811
     _idea(db, pid, SPEC)
     _review(db, pid, "critical")
