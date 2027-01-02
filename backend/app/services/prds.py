@@ -30,6 +30,7 @@ from app import errors
 from app.config import settings
 from app import providers
 from app.providers import llm_meter
+from app.providers.base import request_budget, request_has_room
 from app.services import keys
 from app.services import events as events_svc
 from app.services import platform as platform_svc
@@ -6312,8 +6313,18 @@ def approval_judge(db: Session, prd: Prd, *, completeness: list[dict],
         "MECHANICAL — coverage gaps (no items): " + (", ".join(gaps) or "none"),
     ])
     verdicts: list[dict] = []
-    with llm_meter.llm_context(feature="prd.approval_eval", project_id=prd.project_id or ""):
-        for _ in range(_EVAL_SAMPLES):
+    # DECISION (GRPH-3792): this REST pre-approval judge is not an MCP tool call, so the
+    # dispatcher's budget does not wrap it. Open the request's model-call budget here, around
+    # every sample in the loop; nested inside a tool call it reuses the outer deadline.
+    with request_budget(), llm_meter.llm_context(
+            feature="prd.approval_eval", project_id=prd.project_id or ""):
+        for sample in range(1, _EVAL_SAMPLES + 1):
+            if not request_has_room():
+                logger.warning(
+                    "approval judge: request model-call budget used up before sample "
+                    "%d/%d; returning ungraded instead of waiting past the proxy",
+                    sample, _EVAL_SAMPLES)
+                return None, "error"
             try:
                 raw = model.chat(system=_EVAL_SYSTEM, context=context,
                                  question=_EVAL_QUESTION, temperature=0)

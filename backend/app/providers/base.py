@@ -10,10 +10,14 @@ so the whole stack runs offline. Ollama / OpenAI / Anthropic adapters are opt-in
 """
 from __future__ import annotations
 
+import contextvars
 import math
+import queue
 import re
+import threading
+import time
 from contextlib import contextmanager
-from typing import Protocol, runtime_checkable
+from typing import NamedTuple, Protocol, runtime_checkable
 
 import httpx
 
@@ -57,6 +61,200 @@ def _tagged(exc, *, status: int | None, retryable: bool | None = None):
     exc.status = status
     exc.retryable = (status in RETRYABLE_STATUSES) if retryable is None else retryable
     return exc
+
+
+# ---- wall-clock budgets for a model call and for a whole request (GRPH-3792) ---------------
+#
+# DECISION: the request's budget is opened in the MCP tool dispatcher for tool calls (one
+# request) and in `prds.approval_judge` for the REST pre-approval judge, which is not a tool
+# call. It is not opened inside each low-level adapter, because one adapter call cannot see
+# the next call in the same request. The budget never extends an outer one, so a service
+# called inside the dispatcher shares the dispatcher's deadline.
+#
+# The proxy in front waits `REQUEST_WAITS x LLM_TIMEOUT_SECONDS + 30s` (GRPH-3791); the 10s
+# margin here leaves it 20s to receive and serialize Graphban's own answer instead of a 504.
+REQUEST_WAITS = 2
+REQUEST_BUDGET_MARGIN_SECONDS = 10.0
+
+#: How often a blocked stream reader wakes to check its wall-clock deadline. A stream that
+#: goes quiet after its last token is therefore cut within the limit plus this margin
+#: (checked against the monotonic clock, not a per-read socket timeout).
+STREAM_DEADLINE_MARGIN_SECONDS = 1.0
+_STREAM_POLL_SECONDS = 0.1
+
+_request_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar(
+    "gb_request_model_deadline", default=None)
+
+
+def _now() -> float:
+    """The clock every model-call budget reads (patched as one point in tests)."""
+    return time.monotonic()
+
+
+@contextmanager
+def request_budget(waits: int = REQUEST_WAITS):
+    """One wall-clock budget for every model call a single request makes.
+
+    A request that makes several model calls (the approval judge's samples, a grill answer's
+    grader calls, a retried answer) can sum past the proxy's wait even when each call is
+    bounded (GRPH-3792). Inside this block each call's deadline is capped by the request's
+    remaining time, and a call is not started once the budget is spent.
+    """
+    from app.config import settings
+
+    limit = float(settings.llm_timeout_seconds)
+    deadline = _now() + waits * limit + REQUEST_BUDGET_MARGIN_SECONDS
+    outer = _request_deadline.get()
+    if outer is not None:
+        deadline = min(deadline, outer)
+    token = _request_deadline.set(deadline)
+    try:
+        yield deadline
+    finally:
+        _request_deadline.reset(token)
+
+
+def request_deadline() -> float | None:
+    """The deadline in force for this request, or None when no budget was opened."""
+    return _request_deadline.get()
+
+
+def request_remaining() -> float | None:
+    deadline = _request_deadline.get()
+    return None if deadline is None else deadline - _now()
+
+
+def request_has_room() -> bool:
+    """Whether the request's model-call budget still allows another call to start."""
+    deadline = _request_deadline.get()
+    return deadline is None or _now() < deadline
+
+
+def request_exhausted(*, provider: str, model: str) -> errors.Unavailable:
+    """The request's model-call budget is spent.
+
+    Non-retryable on purpose: another credential or another attempt has no time left either,
+    and treating it as retryable would let a failover chain start calls that cannot finish.
+    The message avoids the word "timeout" because `prds._is_timeout` matches that word, and a
+    spent request budget is not a signal to ask the model again.
+    """
+    from app.config import settings
+
+    limit = float(settings.llm_timeout_seconds)
+    exc = errors.Unavailable(
+        f"{provider or 'model'} ran out of the request's model-call budget "
+        f"({REQUEST_WAITS} x {limit:g}s) before model {model!r} could finish",
+        hint="retry the request; if it keeps happening the provider is slower than the "
+             "configured AI limit",
+    )
+    return _tagged(exc, status=None, retryable=False)
+
+
+class ModelCallLimit(NamedTuple):
+    """The wall-clock limit for one model call: its own deadline and the seconds it may use."""
+
+    deadline: float
+    seconds: float
+    #: True when the request's budget (not `llm_timeout_seconds`) is what caps this call.
+    request_limited: bool
+
+
+def model_call_limit(*, provider: str, model: str) -> ModelCallLimit:
+    """Compute one call's limit, capped by any request budget in force.
+
+    A request whose budget is already spent raises before opening a socket, so a loop of
+    model calls stops as soon as the time for another call is gone.
+    """
+    from app.config import settings
+
+    now = _now()
+    limit = float(settings.llm_timeout_seconds)
+    per_call = now + limit
+    deadline = _request_deadline.get()
+    if deadline is not None:
+        if deadline <= now:
+            raise request_exhausted(provider=provider, model=model)
+        if deadline <= per_call:
+            return ModelCallLimit(deadline, deadline - now, True)
+    return ModelCallLimit(per_call, limit, False)
+
+
+def check_model_deadline(deadline: float, *, provider: str, model: str,
+                         request_limited: bool, seconds: float,
+                         now: float | None = None) -> None:
+    """Enforce a model call's wall-clock deadline (per-call limit or the request's budget)."""
+    current = _now() if now is None else now
+    if current < deadline:
+        return
+    if request_limited:
+        raise request_exhausted(provider=provider, model=model)
+    from app.config import settings
+
+    limit = float(settings.llm_timeout_seconds)
+    raise _tagged(errors.Unavailable(
+        f"{provider or 'openai-compat'} exceeded the {limit}s total deadline for "
+        f"model {model!r}",
+        hint="the model is generating too slowly (reasoning on?); this one IS worth "
+             "retrying, or raise LLM_TIMEOUT_SECONDS",
+    ), status=None, retryable=True)
+
+
+def iter_lines_until(iter_lines, *, deadline: float, provider: str, model: str,
+                     request_limited: bool, seconds: float):
+    """Yield lines from a blocking iterator, cutting it at a wall-clock deadline.
+
+    httpx's read timeout is per-read: a stream that sends tokens and then goes quiet waits up
+    to another full limit after the clock passes its deadline. A reader thread feeds a queue
+    and this loop checks the clock while waiting, so the deadline fires even with no line
+    arriving. `STREAM_DEADLINE_MARGIN_SECONDS` states the worst-case cut-past-deadline margin.
+    """
+    lines: queue.Queue = queue.Queue(maxsize=1)
+    stop = threading.Event()
+
+    def _pump() -> None:
+        try:
+            for line in iter_lines:
+                while not stop.is_set():
+                    try:
+                        lines.put(("line", line), timeout=_STREAM_POLL_SECONDS)
+                        break
+                    except queue.Full:
+                        continue
+                if stop.is_set():
+                    return
+        except BaseException as exc:  # noqa: BLE001 — handed to the consumer
+            while not stop.is_set():
+                try:
+                    lines.put(("error", exc), timeout=_STREAM_POLL_SECONDS)
+                    return
+                except queue.Full:
+                    continue
+        else:
+            while not stop.is_set():
+                try:
+                    lines.put(("done", None), timeout=_STREAM_POLL_SECONDS)
+                    return
+                except queue.Full:
+                    continue
+
+    threading.Thread(target=_pump, name="gb-llm-stream", daemon=True).start()
+    try:
+        while True:
+            now = _now()
+            check_model_deadline(deadline, provider=provider, model=model,
+                                 request_limited=request_limited, seconds=seconds, now=now)
+            remaining = deadline - now
+            try:
+                kind, item = lines.get(timeout=min(remaining, _STREAM_POLL_SECONDS))
+            except queue.Empty:
+                continue
+            if kind == "done":
+                return
+            if kind == "error":
+                raise item
+            yield item
+    finally:
+        stop.set()
 
 
 @contextmanager

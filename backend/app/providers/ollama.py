@@ -11,13 +11,20 @@ import time
 import httpx
 
 from app.config import settings
-from app.providers.base import clamp_embed_input, provider_errors, require_answer
+from app.providers.base import (
+    clamp_embed_input,
+    iter_lines_until,
+    model_call_limit,
+    provider_errors,
+    require_answer,
+)
 
 logger = logging.getLogger("graphban.providers.ollama")
 
 
-def _timeout() -> httpx.Timeout:
-    return httpx.Timeout(settings.llm_timeout_seconds, connect=5.0)
+def _timeout(seconds: float | None = None) -> httpx.Timeout:
+    limit = float(settings.llm_timeout_seconds if seconds is None else seconds)
+    return httpx.Timeout(limit, connect=min(5.0, limit))
 
 
 def _headers(auth_key: str) -> dict:
@@ -171,6 +178,8 @@ class OllamaChat:
         # The connection and status check happen on the first `next()`, so wrapping the
         # generator body is what turns a misconfigured endpoint into an actionable error
         # instead of the dispatcher's generic "internal … safe to retry once".
+        provider = f"ollama ({self.base_url})" if self.base_url else "ollama"
+        limit = model_call_limit(provider=provider, model=self.model)
         with provider_errors("ollama", model=self.model, endpoint=self.base_url), httpx.stream(
             "POST",
             f"{self.base_url}/api/chat",
@@ -188,10 +197,14 @@ class OllamaChat:
                   # predate the field ignore it.
                   "think": False,
                   **({"options": {"temperature": temperature}} if temperature is not None else {})},
-            timeout=_timeout(),
+            timeout=_timeout(limit.seconds),
         ) as r:
             r.raise_for_status()
-            for line in r.iter_lines():
+            lines = iter_lines_until(
+                r.iter_lines(), deadline=limit.deadline,
+                provider=provider, model=self.model,
+                request_limited=limit.request_limited, seconds=limit.seconds)
+            for line in lines:
                 if not line:
                     continue
                 obj = json.loads(line)

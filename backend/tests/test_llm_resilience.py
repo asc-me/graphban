@@ -493,3 +493,155 @@ def test_streamed_call_has_a_total_deadline(monkeypatch):
     assert time.monotonic() - t0 < 2
     assert ei.value.retryable is True
     assert "deadline" in str(ei.value)
+
+
+# ---- GRPH-3792: a quiet stream ends at the AI limit, not after another read timeout --------
+@pytest.mark.parametrize("adapter,line", [
+    ("openai_compat",
+     'data: {"choices": [{"delta": {"content": "hello"}}]}'),
+    ("ollama", '{"message": {"content": "hello"}}'),
+])
+def test_a_stream_that_goes_quiet_after_its_last_token_ends_at_the_limit(
+        monkeypatch, adapter, line):
+    """A stream that sends a token and then stops must be cut at the wall-clock deadline.
+
+    httpx's read timeout is per-read, so without this the call waits the limit TWICE (the
+    deadline, then another full read timeout). The clock is driven by the test: as soon as
+    the first token is consumed, the test moves it to the limit plus the stated margin while
+    the fake provider is blocked, so no real waiting happens.
+    """
+    import threading
+
+    from app.config import settings
+    from app.errors import Unavailable
+    from app.providers import base as pbase
+
+    budget = 5.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", budget)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(pbase, "_now", lambda: clock["t"])
+
+    class _QuietAfterOne(_FakeStreamResponse):
+        def __init__(self, first_line):
+            super().__init__([first_line])
+            self._release = threading.Event()
+
+        def __exit__(self, *exc):
+            self._release.set()
+            return False
+
+        def iter_lines(self):
+            yield line
+            # No more tokens arrive: in production this is a blocked read until httpx's
+            # per-read timeout. The event only keeps the old (unfixed) path from hanging.
+            self._release.wait(0.4)
+
+    monkeypatch.setattr(httpx, "stream", lambda *a, **k: _QuietAfterOne(line))
+    chat = (openai_compat.OpenAICompatChat("https://gw.example/v1", "k", "m")
+            if adapter == "openai_compat" else ollama.OllamaChat("https://gw.example", "m"))
+
+    seen: list[str] = []
+    with pytest.raises(Unavailable) as ei:
+        for piece in chat.stream(system="s", context="c", question="q"):
+            seen.append(piece)
+            if len(seen) == 1:
+                # The token arrived, then the stream went quiet; the clock reaches the
+                # latest acceptable end (the limit plus the stated margin).
+                clock["t"] = budget + pbase.STREAM_DEADLINE_MARGIN_SECONDS
+    assert seen == ["hello"], "the token before the silence still reached the caller"
+    assert clock["t"] <= budget + pbase.STREAM_DEADLINE_MARGIN_SECONDS
+    assert ei.value.retryable is True
+    assert "deadline" in str(ei.value)
+
+
+# ---- GRPH-3792: a request that makes several model calls has one total budget ------------
+_FULL_JUDGE_BODY = (
+    "# Spec\n\n"
+    "## Problem\n\n"
+    "Agents guess the git model of a repo because Graphban never tells them what it is.\n\n"
+    "## Goals\n\n"
+    "Named models write the six fields, and Graphban does not run git itself.\n\n"
+    "## Non-Goals\n\n"
+    "No git hosting, no CI orchestration, and no merge-on-green.\n\n"
+    "## Acceptance criteria\n\n"
+    "Given a named model, the six fields are populated and a missing model is a named gap.\n"
+)
+
+
+def test_approval_judge_stops_inside_the_proxy_wait_at_180(client, auth, monkeypatch):
+    """The approval judge makes `_EVAL_SAMPLES` calls in a row. At a 180s limit the first
+    two fit inside one request's budget; the third is capped to the remaining time (or not
+    started), so the REST response is Graphban's ungraded error instead of the proxy's 504.
+
+    The clock is driven: the fake provider advances it by 175s per sample, and the final
+    sample sends nothing and advances it by the capped read timeout.
+    """
+    import json
+
+    from app.config import settings
+    from app.providers import base as pbase
+    from app.services import platform as platform_svc
+    from app.services.platform import Resolved
+
+    budget = 180.0
+    proxy_wait = 2 * budget + 30.0  # GRPH-3791 sizes the web proxy's wait at this
+    monkeypatch.setattr(settings, "llm_timeout_seconds", budget)
+    clock = {"t": 0.0}
+    monkeypatch.setattr(pbase, "_now", lambda: clock["t"])
+
+    answer = json.dumps({"ready": True, "ambiguous": [], "untestable": [],
+                         "reason": "specific enough"})
+    calls: list[float] = []
+
+    class _JudgeStream:
+        def __init__(self, read_timeout: float, sample: int):
+            self.read_timeout = read_timeout
+            self.sample = sample
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def raise_for_status(self):
+            pass
+
+        def iter_lines(self):
+            if self.sample <= 2:
+                clock["t"] += 175.0
+                yield "data: " + json.dumps(
+                    {"choices": [{"delta": {"content": answer}}]})
+                yield "data: [DONE]"
+            else:
+                # The model sends nothing on the capped third call: httpx waits its read.
+                clock["t"] += self.read_timeout
+                raise httpx.ReadTimeout("The read operation timed out")
+
+    def fake_stream(method, url, **kw):
+        calls.append(kw["timeout"].read)
+        return _JudgeStream(kw["timeout"].read, len(calls))
+
+    monkeypatch.setattr(httpx, "stream", fake_stream)
+    chat = openai_compat.OpenAICompatChat("https://gw.example/v1", "k", "slow-judge")
+    monkeypatch.setattr(
+        platform_svc, "resolve_role",
+        lambda *_a, **_k: Resolved("openai", chat, model="slow-judge"),
+    )
+
+    prd = client.post("/api/prds",
+                      json={"title": "JudgeBudget", "body": _FULL_JUDGE_BODY},
+                      headers=auth).json()
+    response = client.post(f"/api/prds/{prd['id']}/evaluate", headers=auth)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["judged"] is False
+    assert body["ready"] is None
+    assert body["cause"] == "error"
+    assert "could not be reached" in body["ungraded_reason"]
+    assert len(calls) == 3, "two samples answered, the third was capped by the request budget"
+    assert calls[0] == budget and calls[1] == budget
+    assert 0 < calls[2] < budget, "the third call got only the request's remaining time"
+    assert clock["t"] <= proxy_wait, (
+        f"the judge ran to {clock['t']}s, past the proxy's {proxy_wait}s wait")
