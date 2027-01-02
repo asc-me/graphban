@@ -30,6 +30,7 @@ vi.mock("@/lib/api", () => ({
     items: vi.fn(async () => [row]),
     item: vi.fn(async () => ({ ...row, description, evidence: [] })),
     itemPieces: vi.fn(),
+    itemInstructions: vi.fn(async () => ({ item: "AL-1", attempts: [] })),
     shards: vi.fn(async () => []),
     links: vi.fn(async () => []),
     assistantProviders: vi.fn(async () => ({ providers: [] })),

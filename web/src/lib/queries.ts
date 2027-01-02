@@ -2539,6 +2539,15 @@ export function useItemPieces(itemId: string, enabled: boolean) {
   });
 }
 
+/** What each attempt's child was told (GRPH-3731). */
+export function useItemInstructions(itemId: string, enabled: boolean) {
+  return useQuery({
+    queryKey: ["item-instructions", itemId] as const,
+    queryFn: () => api.itemInstructions(itemId),
+    enabled,
+  });
+}
+
 export function useHarnessRouting(itemId?: string) {
   return useQuery({
     queryKey: ["harness-routing", itemId ?? ""] as const,

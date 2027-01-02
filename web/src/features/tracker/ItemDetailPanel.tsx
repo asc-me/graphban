@@ -15,6 +15,7 @@ import { CHECK_COLOR, PR_STATE_COLOR } from "@/lib/meta";
 import { useItem, useItems, useLinks, useProjectAreas, useShards, useUpdateItem } from "@/lib/queries";
 import type { Fidelity, FiledFrom, Item, ItemKind, Reach, Status } from "@/lib/types";
 
+import { AttemptInstructions } from "./AttemptInstructions";
 import { BlockPieces, isBlock } from "./BlockPieces";
 import { lineNeeds, SecurityChip } from "./LineBadges";
 import { needsMergeRecord } from "./OwnerCloseDialog";
@@ -324,6 +325,10 @@ export function ItemDetailPanel({
               <BlockPieces itemId={item.id} />
             </Section>
           )}
+
+          <Section label="Attempts" testId="item-attempt-instructions">
+            <AttemptInstructions itemId={item.id} />
+          </Section>
 
           {evidence.length > 0 && (
             <Section label="Proof of done">
