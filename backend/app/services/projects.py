@@ -106,6 +106,12 @@ def unique_slug(db: Session, name: str) -> str:
     return slug
 
 
+#: GRPH-3505: the review-key level a NEW project starts at. Existing projects are stored at
+#: `advise` (column default and migration) and are not touched by this.
+REVIEW_KEY_RULE_FOR_NEW_PROJECTS = "enforce"
+NEW_PROJECT_REVIEW_KEY_RULE = REVIEW_KEY_RULE_FOR_NEW_PROJECTS
+
+
 def create_project(
     db: Session,
     *,
@@ -154,6 +160,9 @@ def create_project(
         description=description or "",
         org_id=org_id,
         pattern="none",
+        # GRPH-3505: a NEW project starts at enforce; every existing one stays at advise
+        # (the column default and the migration's server default).
+        review_key_rule=NEW_PROJECT_REVIEW_KEY_RULE,
     )
     apply_tile_fill(project, {
         "accent": accent or "#c6f24e",
