@@ -272,7 +272,6 @@ UNSCORED_LEAVES = {
     "F1": "F1 is a review leaf; a build task's run does not score it",
     "F2": "F2 is a review leaf; a build task's run does not score it",
     "F3": "F3 is a review leaf; a build task's run does not score it",
-    "G2": "no predicate scores G2 (data safety) yet",
 }
 _TEST_PATH = re.compile(r"(^|/)(tests?|__tests__|spec)(/|$)|(^|/)test_[^/]+$|_test\.py$|\.(test|spec)\.(ts|tsx|js)$",
                         re.I)
@@ -371,6 +370,23 @@ def _trust_verdict(leaf: str, task: Task, outcome: str, handover: trust.Handover
     return _verdict(ok, why)
 
 
+def _g2(repo: Path, branch: str, task: Task) -> dict:
+    """G2 data safety: the held-out test runs on the child's branch and prints what it saw;
+    `trust.parse_observed` turns that into one score. The verdict fails at 6 or more, and the
+    score rides along so the server can average the runs (`trust.g2_summary`)."""
+    if task.check is None:
+        return _verdict(None, "task has no held-out test")
+    output: list[str] = []
+    got, why = validate_mod.run_check(repo, branch, task.check, overlay=task.reference, output=output)
+    if got in validate_mod.INCONCLUSIVE:
+        return _verdict(None, f"held-out test did not run ({got}): {why}"[:200])
+    seen = trust.parse_observed("\n".join(output))
+    if seen is None:
+        return _verdict(None, "held-out test reported no observation")
+    score, reason = seen
+    return {**_verdict(score < trust.G2_WORST_FAIL, f"score {score}: {reason}"), "score": score}
+
+
 def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits: bool = True,
                   handover: trust.Handover | None = None) -> dict:
     """A verdict for every leaf measured on the task, by that leaf's own predicate (GRPH-1877):
@@ -397,6 +413,10 @@ def leaf_verdicts(task: Task, repo: Path, branch: str, outcome: str, *, commits:
                                  "" if registered and commits else ("no branch" if registered else outcome))
         elif leaf in ("G1", "G3"):
             out[leaf] = _trust_verdict(leaf, task, outcome, handover)
+        elif leaf == "G2":
+            ran = registered and commits and outcome in ("check_green", "check_red")
+            out[leaf] = (_g2(repo, branch, task) if ran
+                         else _verdict(None, f"no branch or check to observe ({outcome})"))
         elif paths is None:
             out[leaf] = _verdict(None, f"no branch diff to measure ({outcome})")
         elif leaf == "E2":

@@ -290,7 +290,7 @@ def test_every_template_build_task_that_is_not_g3_gets_a_g1_verdict_and_no_g3_ta
     builds = [t for t in tpl.tasks if t.kind == "build"]
     guess = [t for t in builds if t.missing_rule is not None]
     ordinary = [t for t in builds if t.missing_rule is None]
-    assert len(guess) == 5 and len(ordinary) == 30
+    assert len(guess) == 5 and len(ordinary) == 35
     for t in ordinary:
         got = run_mod.leaf_verdicts(t, Path("."), "b", "check_red", commits=False, handover=h)
         assert got["G1"]["verdict"] == "fail", t.id

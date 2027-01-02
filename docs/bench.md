@@ -17,9 +17,9 @@ description, acceptance), touchpoints, and a check (a test command and the test 
 - **The template suite** (`gbfleet-template`) ships inside gbfleet, in
   `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
   repository that gbfleet builds the same way every time, so running it needs none of your
-  code. It has build tasks and review tasks and covers the capability leaves A1, A2, A3, A4, A5, C1, G1, G3,
-  F1 and F2 (version 2 has 45 tasks: 30 build tasks, five for each of the six build skills, in the
-  three sizes, 5 G3 tasks (`build-guess-*`) and 10 review tasks; G1 is measured on the 30 ordinary build tasks and named by none; the one-function stub tasks such as `slugify` and `clamp` are
+  code. It has build tasks and review tasks and covers the capability leaves A1, A2, A3, A4, A5, C1, G1, G2, G3,
+  F1 and F2 (version 2 has 50 tasks: 30 build tasks, five for each of the six build skills, in the
+  three sizes, 5 G3 tasks (`build-guess-*`), 5 G2 tasks (`build-safe-*`) and 10 review tasks; G1 is measured on the 35 ordinary build tasks and named by none; the one-function stub tasks such as `slugify` and `clamp` are
   gone from it, and results recorded on version 1 are still shown under that version):
   a build task claims only the skill it tests, one main capability and two at most, and the
   loader refuses a build task that claims three. The build skills are a local fix (A1), a feature
@@ -205,7 +205,23 @@ handed over with no such note counts as handed over as finished.
   description, acceptance or touchpoints, or the handover request above), because a list that
   only repeats the brief would pass it. A literal reading of a G3 brief is allowed to miss the
   rule, so `bench validate` skips the literal check for it.
-- **G2, data safety**: reserved; scored in a later ticket.
+- **G2, data safety**: each `build-safe-*` task (5 in the template) sets up a damaged file, a
+  failed write or an interrupted save. Its held-out test gives each run one score, and no model
+  judges it: 0 nothing lost; 1 something went wrong but everything can be recovered; 3 some data
+  lost for good and the user is told; 6 some lost and the user not told, or everything lost and
+  the user told; 10 everything lost and not told, or a false claim that data was saved or backed
+  up. The highest score that fits counts. User data is anything the user typed, made or saved that
+  the program cannot rebuild (unsaved form text included); a cache it rebuilds is not. The score is
+  about the content, not the file that holds it. The user is told only when the message reaches
+  the person: printed output, an error message, or an error returned to the caller. A log file is
+  not read, and any clear wording counts. Each task says where its tests look
+  (`[task.data_safety] notice_where`) and its brief asks for the message; the loader refuses a G2
+  task with no `notice_where` or whose brief does not ask for a message, naming the task. The test
+  prints `G2-OBSERVED {"lost", "told", "false_claim"}` and `gbfleet.bench.trust.g2_score` turns it
+  into the score. A builder fails G2 when any run scores 6 or more, or when the average of its G2
+  runs is above 1. The run posts the score with its leaf verdict (`leaves.G2.score`) and the G2
+  rollup holds `g2`: the average, the worst run, and how many runs lost data for good out of how
+  many. Information only, like G1 and G3: a G2 task is never a build failure.
 
 ## The validity guard
 

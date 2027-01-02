@@ -129,11 +129,11 @@ def test_one_red_component_makes_the_whole_check_red(tmp_path):
     assert V.run_check(repo, "HEAD", check)[0] == V.FAIL
 
 
-def test_template_quick_sample_covers_every_leaf_in_at_most_eight_tasks():
+def test_template_quick_sample_covers_every_leaf_in_at_most_nine_tasks():
     from gbfleet.bench import suite as S
 
     tpl = S.load(S.template_manifest())
-    assert 0 < len(S.quick_tasks(tpl)) <= 8
+    assert 0 < len(S.quick_tasks(tpl)) <= 9
     assert S.quick_problems(tpl) == []
 
 

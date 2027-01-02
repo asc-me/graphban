@@ -518,7 +518,7 @@ def test_a_quick_request_plans_exactly_the_templates_quick_tasks_and_every_leaf(
     assert set(planned) == {("anthropic", "sonnet"), ("anthropic", "opus"), ("xai", "grok-4")}
     for ids in planned.values():
         assert ids == quick
-        assert len(ids) <= 8
+        assert len(ids) <= 9
     by_id = {t.id: t for t in tpl.tasks}
     covered = {c for i in quick for c in by_id[i].capabilities}
     assert covered == {c for t in tpl.tasks for c in t.capabilities}
