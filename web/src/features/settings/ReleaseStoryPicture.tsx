@@ -90,7 +90,7 @@ export function pictureUsable(p: Picture | null | undefined): boolean {
   }
 }
 
-function Bars({ values }: { values: Record<string, unknown> }) {
+function Bars({ values, better }: { values: Record<string, unknown>; better?: boolean }) {
   const { before, after } = pair(values);
   const b = asNumber(before) ?? 0;
   const a = asNumber(after) ?? 0;
@@ -98,7 +98,7 @@ function Bars({ values }: { values: Record<string, unknown> }) {
   const unit = flat(values.unit);
   const rows = [
     { key: "before", label: labelOf(before, "Before"), n: b, tone: "bg-muted" },
-    { key: "after", label: labelOf(after, "After"), n: a, tone: "bg-accent" },
+    { key: "after", label: labelOf(after, "After"), n: a, tone: better ? "bg-op-accent" : "bg-accent" },
   ];
   return (
     <div data-draw="bars" className="flex w-full min-w-0 flex-col justify-center gap-4 self-stretch px-2">
@@ -118,11 +118,11 @@ function Bars({ values }: { values: Record<string, unknown> }) {
   );
 }
 
-function Screens({ values }: { values: Record<string, unknown> }) {
+function Screens({ values, better }: { values: Record<string, unknown>; better?: boolean }) {
   const { before, after } = pair(values);
   const cells = [
     { key: "before", label: labelOf(before, "Before"), text: flat(before), fill: "h-1/5 bg-danger" },
-    { key: "after", label: labelOf(after, "After"), text: flat(after), fill: "h-4/5 bg-accent" },
+    { key: "after", label: labelOf(after, "After"), text: flat(after), fill: better ? "h-4/5 bg-op-accent" : "h-4/5 bg-accent" },
   ];
   return (
     <div data-draw="screens" className="grid w-full min-w-0 grid-cols-2 gap-4 self-stretch px-2">
@@ -227,11 +227,11 @@ function PageOutline({ values }: { values: Record<string, unknown> }) {
   );
 }
 
-function Drawing({ picture }: { picture: Picture }) {
+function Drawing({ picture, better }: { picture: Picture; better?: boolean }) {
   const values = asRecord(picture.values) ?? {};
   switch (picture.template) {
-    case "before_after_bars": return <Bars values={values} />;
-    case "before_after_screens": return <Screens values={values} />;
+    case "before_after_bars": return <Bars values={values} better={better} />;
+    case "before_after_screens": return <Screens values={values} better={better} />;
     case "steps": return <Steps values={values} />;
     case "allowed_refused": return <AllowedRefused values={values} />;
     case "list_with_states": return <ListStates values={values} />;
@@ -239,13 +239,13 @@ function Drawing({ picture }: { picture: Picture }) {
   }
 }
 
-export function ReleaseStoryPicture({ picture }: { picture: Picture }) {
+export function ReleaseStoryPicture({ picture, better }: { picture: Picture; better?: boolean }) {
   if (!pictureUsable(picture)) return null;
   const text = describePicture(picture);
   return (
     <figure data-testid="story-picture" data-template={picture.template} className="m-0 flex w-full min-w-0 flex-col">
       <div aria-hidden data-picture-area="" className="flex min-h-[220px] w-full flex-1 items-center justify-center rounded-[8px] bg-bg p-3">
-        <Drawing picture={picture} />
+        <Drawing picture={picture} better={better} />
       </div>
       <figcaption className="sr-only" data-testid="story-picture-text">{text}</figcaption>
     </figure>

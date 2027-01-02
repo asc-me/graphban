@@ -228,3 +228,32 @@ def test_fetch_story_caches_and_honours_rate_limit_backoff(monkeypatch):
     assert svc.backoff_until() > time.time()
     assert svc.fetch_story("2027.01.1") is None
     assert calls == ["https://example/release-story.json"]
+
+
+def test_release_path_fake_model_draft_rules_correction_then_page(client, auth, proj, db, monkeypatch):
+    """Draft from a fake model, rule refusal, a correction, then the page on a server that holds
+    the tickets. Approval and packaging are not in this branch (GRPH-3765/3766 build on this)."""
+    from app.models import Project
+    from app.services import instance_update
+
+    r = client.post("/api/items", json={"title": "held ticket", "project_id": proj}, headers=auth)
+    assert r.status_code in (200, 201), r.text
+    held = r.json()["id"]
+    assert db.get(Project, proj).tag
+    facts = {held: {"model": "sonnet", "send_backs": 1, "prd": None}}
+
+    def fake_model(corrected: bool) -> dict:
+        source = [{"claim": "how_it_helps", "kind": "ticket", "ref": held}] if corrected else []
+        return {"format_version": 1, "cards": [
+            {"ticket": held, "group": "Better", "title": "Faster", "what_changed": "x",
+             "how_it_helps": "y", "large": True, "order": 1, "sources": source,
+             "picture": {"template": "before_after_bars", "values": {"before": 9, "after": 2}}}]}
+
+    with pytest.raises(rs.StoryInvalid):  # rule result: a claim with no source is refused
+        rs.make_story("v", facts, fake_model(False))
+    story = rs.make_story("v", facts, fake_model(True))  # the correction passes
+    monkeypatch.setattr(instance_update, "fetch_story", lambda tag: story)
+    body = client.get("/api/platform/release-story/v", headers=auth).json()
+    assert body["state"] == "present" and body["linked"] is True
+    card = body["story"]["cards"][0]
+    assert card["ticket"] == held and card["send_backs"] == 1 and card["model"] == "sonnet"
