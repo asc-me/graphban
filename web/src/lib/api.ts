@@ -51,6 +51,7 @@ import type {
   LogExportView,
   BoxHealth,
   UpdateCheck,
+  ReleaseStoryResponse,
   RulePackAvailable,
   RulePackOffer,
   RulePackStatus,
@@ -1069,6 +1070,8 @@ export const api = {
   // `refresh` bypasses the server's one-minute cache (the Check button).
   updateCheck: (refresh = false) =>
     request<UpdateCheck>(`/platform/update-check${refresh ? "?refresh=true" : ""}`),
+  releaseStory: (tag: string) =>
+    request<ReleaseStoryResponse>(`/platform/release-story/${encodeURIComponent(tag)}`),
   /** Stable or Beta. Check, Install and the nightly pass follow it. */
   setUpdateChannel: (channel: "stable" | "beta") =>
     request<{ channel: string }>("/platform/update-channel", {
