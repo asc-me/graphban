@@ -4,15 +4,15 @@ Adds `contract_negotiations.pending_proposals`: texts a side sent while it was t
 side's turn, kept and used at the start of the sender's next turn. Reversible.
 
 Revision ID: 0398
-Revises: 0397
+Revises: 0399
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0398"
-down_revision: Union[str, None] = "0397"
+revision: str = "0400"
+down_revision: Union[str, None] = "0399"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
