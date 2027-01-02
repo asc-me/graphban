@@ -696,14 +696,13 @@ def _changed_tickets(db: Session, project_id: str, files: list[str], *,
         for area in (row.touchpoints or []):
             if not isinstance(area, str) or not area:
                 continue
-            if any(ch in area for ch in "*?["):
-                globs.append((area, row))
-                continue
             exact.setdefault(area, []).append(row)
             if area.endswith("/"):
                 exact.setdefault(area.rstrip("/"), []).append(row)
             if "::" in area:
                 exact.setdefault(area.split("::", 1)[0], []).append(row)
+            if any(ch in area for ch in "*?["):
+                globs.append((area, row))
 
     def when(row) -> float:
         for value in (row.done_at, row.updated_at, row.created_at):

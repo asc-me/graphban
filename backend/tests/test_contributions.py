@@ -960,6 +960,47 @@ def test_prior_tickets_with_unknown_repository_are_kept_on_create_and_update(db)
     assert unknown.key in db.get(Item, first["id"]).description
 
 
+def test_prior_tickets_match_bracketed_names_literally_and_as_globs(db):
+    _ensure_line(db)
+    db.get(Project, "core").repo_url = REPO
+    contrib.set_contribution(
+        db, "core", REPO, method="fork", target_repo=TARGET, target_branch="trunk")
+    db.commit()
+    literal = items_svc.create_item(
+        db, title="Bracket file", project_id="core", repo=REPO,
+        touchpoints=["app/[id].tsx"])
+    directory = items_svc.create_item(
+        db, title="Bracket directory", project_id="core", repo=REPO,
+        touchpoints=["app/[id]/"])
+    symbol = items_svc.create_item(
+        db, title="Bracket symbol", project_id="core", repo=REPO,
+        touchpoints=["app/[id].tsx::fn"])
+    pattern = items_svc.create_item(
+        db, title="Real glob", project_id="core", repo=REPO,
+        touchpoints=["src/*.py"])
+    _finish_tickets(db, literal, directory, symbol, pattern)
+
+    first = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="a" * 40,
+        conflict_files=["app/[id].tsx", "app/[id]/page.tsx", "src/mod.py"],
+    )
+    assert first["created"]
+    description = db.get(Item, first["id"]).description
+    for ticket in (literal, directory, symbol, pattern):
+        assert ticket.key in description
+
+    second = contrib.file_update_problem(
+        db, "core", REPO, target_repo=TARGET, target_branch="trunk",
+        target_commit="b" * 40,
+        conflict_files=["app/[id].tsx", "app/[id]/page.tsx", "src/mod.py"],
+    )
+    assert second["updated"]
+    description = db.get(Item, first["id"]).description
+    for ticket in (literal, directory, symbol, pattern):
+        assert ticket.key in description
+
+
 def test_sixty_conflicts_and_a_failing_test_keep_the_test_ticket_first(db):
     _ensure_line(db)
     db.get(Project, "core").repo_url = REPO
