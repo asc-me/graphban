@@ -1808,6 +1808,19 @@ export const api = {
   // why it is the spine of the reviewer view: a section a rebaseline removed does not
   // exist in the governing one, so no other surface can show it was cut.
   closeReport: (id: string) => request<CloseReport>(`/prds/${id}/close-report`),
+  /** The stored final check of a PRD against the reviewed specs it changes (GRPH-3475). */
+  prdFinalCheck: (id: string) =>
+    request<PrdFinalCheck>(`/prds/${encodeURIComponent(id)}/final-check`),
+  /** Whether a PRD can close and what the person closing must decide (GRPH-3475). */
+  closeReadiness: (id: string) =>
+    request<CloseReadiness>(`/prds/${encodeURIComponent(id)}/close-readiness`),
+  /** A person closes a PRD: a disposition per section with nothing delivered, and a decision
+   *  per final-check rule that differs or was not verified. Only a person's session may. */
+  closePrd: (id: string, body: ClosePrdBody) =>
+    request<unknown>(`/prds/${encodeURIComponent(id)}/close`, {
+      method: "POST",
+      body: JSON.stringify(body),
+    }),
   /** GRPH-3388: a person says a version a closed PRD produced is live. The server stores only a
    *  true answer, so the page offers "Mark live" and never asks a question it cannot record. */
   answerSpecLive: (id: string, answers: Record<string, boolean>) =>
@@ -3137,4 +3150,54 @@ export type SpecSecurityReview =
       decisions: string[];
       changed_sections: string[];
       findings: SpecSecurityFinding[];
+      final_check: SpecFinalCheck | null;
     };
+
+export interface SpecFinalCheck {
+  id: string;
+  prd_id: string;
+  slug: string;
+  spec_version: string;
+  commit: string;
+  counts: { matches: number; matches_by_reading: number; differs: number; not_verified: number };
+  named: { matches: string[]; differs: string[]; not_verified: string[] };
+  verdicts: { rule: string; verdict: string; label?: string }[];
+  /** `user:<id>` or `agent:<name>`: who recorded this check. */
+  recorded_by?: string;
+}
+
+/** A reviewed spec whose only final check read another version than the PRD approved. */
+export interface StaleFinalCheck {
+  slug: string;
+  version: string;
+  checked_version: string;
+}
+
+export interface PrdFinalCheck {
+  checks: SpecFinalCheck[];
+  missing?: string[];
+  stale?: StaleFinalCheck[];
+}
+
+/** GET /prds/{id}/close-readiness. `unresolved_rules` are the rules the person closing decides. */
+export interface CloseReadiness {
+  can_close: boolean;
+  mode: string | null;
+  blocked_on: string | null;
+  disclosure?: string | null;
+  undispositioned: string[];
+  final_check: SpecFinalCheck[];
+  final_check_missing: string[];
+  final_check_stale: StaleFinalCheck[];
+  unresolved_rules: { rule: string; verdict: string; slug: string }[];
+}
+
+export interface ClosePrdBody {
+  dispositions: {
+    section: string;
+    disposition: "promoted" | "deferred";
+    promote_to?: "item" | "prd";
+    reason?: string;
+  }[];
+  rule_decisions: { rule: string; decision: string }[];
+}

@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.db import get_db
 from app import errors
 from app.errors import Refused
-from app.models import User
+from app.models import ApiKey, User
 from app.providers import iter_reply, llm_meter
 from app.schemas import (
     GrillApplyIn,
@@ -23,6 +23,7 @@ from app.schemas import (
     PrdLinkIn,
     PrdRequestLinkIn,
     CloseIn,
+    FinalCheckIn,
     SpecLiveIn,
     PromoteIn,
     PrdDetailOut,
@@ -34,13 +35,14 @@ from app.schemas import (
     WatcherOptInIn,
 )
 from app.security import authz
-from app.security.deps import get_current_user
+from app.security.deps import get_current_user, get_user_or_agent_key
 from app.services import events as events_svc
 from app.services import items as items_svc
 from app.services import platform as platform_svc
 from app.services import decompose as decompose_svc
 from app.services import prds as prd_svc
 from app.services import spec_pull as spec_pull_svc
+from app.services import spec_reviews as spec_reviews_svc
 from app.services import prototypes as proto_svc
 
 router = APIRouter(prefix="/prds", tags=["prds"])
@@ -349,7 +351,8 @@ def prd_close(prd_id: str, payload: CloseIn, db: Session = Depends(get_db),
         return prd_svc.close_prd(db, prd, dispositions=payload.dispositions,
                                  closed_by=f"user:{user.id}", created_by=user.id, verdict=payload.verdict,
                                  judge_reachable=payload.judge_reachable,
-                                 spec_live=payload.spec_live or None)
+                                 spec_live=payload.spec_live or None,
+                                 rule_decisions=payload.rule_decisions or None)
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         raise HTTPException(409, str(e))
     except ValueError as e:
@@ -393,7 +396,83 @@ def prd_close_readiness(prd_id: str, db: Session = Depends(get_db),
     prd = _require_readable_prd(db, user, prd_id)
     out = prd_svc.close_readiness(db, prd)
     out["undispositioned"] = prd_svc.dropped_intent(db, prd) if out["can_close"] else []
+    out.update(_final_check_out(db, prd))
     return out
+
+
+def _final_check_out(db: Session, prd) -> dict:
+    """The final-check fields close readiness carries (GRPH-3475): the stored checks, the
+    specs with no check of the approved version, and the rules a person must decide."""
+    from app.services import spec_checks as checks_svc
+
+    state = checks_svc.final_check_state(db, prd)
+    return {"final_check": state["checks"], "final_check_missing": state["missing"],
+            "final_check_stale": state["stale"], "unresolved_rules": state["unresolved_rules"]}
+
+
+#: A key that can read the project but not write it is refused the final check by this rule.
+FINAL_CHECK_WRITE_RULE = "spec_review.final_check_needs_write"
+
+
+@router.get("/{prd_id}/final-check")
+def prd_final_check(prd_id: str, db: Session = Depends(get_db),
+                    user: User = Depends(get_current_user)):
+    """The stored final check of this PRD against each reviewed spec it changes (GRPH-3475).
+    `missing` names a spec with no check of the version this PRD approved; `stale` names
+    the ones whose only check read another version."""
+    prd = _require_readable_prd(db, user, prd_id)
+    from app.services import spec_checks as checks_svc
+
+    state = checks_svc.final_check_state(db, prd)
+    return {"checks": state["checks"], "missing": state["missing"], "stale": state["stale"]}
+
+
+@router.post("/{prd_id}/final-check")
+def prd_record_final_check(prd_id: str, payload: FinalCheckIn, db: Session = Depends(get_db),
+                           who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Run and store the final check (GRPH-3475). Rules come from the approved spec;
+    hashes from the code graph at `commit`; prior verdicts from the store. Needs write
+    access: a person, or the reviewer's key. A key limited to one spec review records
+    its own spec only."""
+    slug = payload.slug
+    if isinstance(who, ApiKey):
+        # The key's own reach decides, before anything is read or stored (GRPH-3415): a PRD
+        # outside the projects it reads is absent, one it can only read needs write, and a
+        # key limited to one PRD records that PRD's check only.
+        readable = authz.key_readable_ids(db, who)
+        prd = prd_svc.get_prd(db, prd_id, project_ids=readable)
+        if prd is None or prd.project_id not in readable:
+            raise HTTPException(404, f"no such prd: {prd_id}")
+        if prd.project_id not in authz.key_writable_ids(db, who):
+            raise Refused(403, "write access on the project is required to record a final check",
+                          rule_id=FINAL_CHECK_WRITE_RULE)
+        if who.prd_id and who.prd_id != prd.id:
+            raise Refused(403, f"api key {who.name!r} is limited to PRD {who.prd_id} and "
+                          f"cannot record the final check of {prd.key}",
+                          rule_id=authz.PRD_KEY_RULE)
+        recorded_by = f"agent:{who.name or who.id}"
+        if who.spec_review_seat_id:
+            if slug and spec_reviews_svc.named_spec(db, prd.project_id, slug) != who.spec_review_slug:
+                raise Refused(403, f"api key {who.name!r} is limited to one spec review; it "
+                              f"records the final check of {who.spec_review_slug} only",
+                              rule_id=authz.SPEC_REVIEW_KEY_RULE)
+            slug = who.spec_review_slug
+    else:
+        _require_writable_prd(db, who, prd_id)
+        prd = _visible_prd(db, who, prd_id)
+        if prd is None:
+            raise HTTPException(404, "prd not found")
+        recorded_by = f"user:{who.id}"
+    from app.services import spec_checks as checks_svc
+
+    try:
+        return checks_svc.run_final_check(
+            db, prd=prd, commit=payload.commit, verdicts=payload.verdicts,
+            tests_passed=payload.tests_passed, recorded_by=recorded_by, slug=slug)
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e)) from e
+    except errors.Validation as e:
+        raise HTTPException(422, str(e)) from e
 
 
 @router.get("/{prd_id}/audit-brief")

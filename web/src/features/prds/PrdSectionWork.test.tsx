@@ -23,6 +23,7 @@ vi.mock("@/lib/api", () => ({
     prdEvidence: vi.fn(async () => { throw new Error("down"); }),
     auditCoverage: vi.fn(async () => { throw new Error("down"); }),
     prdCompleteness: vi.fn(async () => { throw new Error("down"); }),
+    prdFinalCheck: vi.fn(async () => ({ checks: [] })),
   },
 }));
 

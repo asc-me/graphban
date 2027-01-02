@@ -66,6 +66,8 @@ export const keys = {
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
   closeReport: (id: string) => ["close-report", id] as const,
+  prdFinalCheck: (id: string) => ["prd-final-check", id] as const,
+  prdCloseReadiness: (id: string) => ["prd-close-readiness", id] as const,
   prdCompleteness: (id: string) => ["prd-completeness", id] as const,
   prdEvidence: (id: string) => ["prd-evidence", id] as const,
   auditCoverage: (id: string) => ["audit-coverage", id] as const,
@@ -548,6 +550,30 @@ export function usePrds(projectId?: string) {
 
 export function useCloseReport(id: string) {
   return useQuery({ queryKey: keys.closeReport(id), queryFn: () => api.closeReport(id), enabled: !!id });
+}
+
+export function usePrdFinalCheck(id: string) {
+  return useQuery({ queryKey: keys.prdFinalCheck(id), queryFn: () => api.prdFinalCheck(id), enabled: !!id, retry: false });
+}
+
+/** Read when the close dialog opens, not with the page: `enabled` is the dialog being open. */
+export function useCloseReadiness(id: string, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.prdCloseReadiness(id), queryFn: () => api.closeReadiness(id),
+    enabled: !!id && enabled, retry: false, staleTime: 0,
+  });
+}
+
+export function useClosePrd(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: import("./api").ClosePrdBody) => api.closePrd(id, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.closeReport(id) });
+      qc.invalidateQueries({ queryKey: keys.prdCloseReadiness(id) });
+      qc.invalidateQueries({ queryKey: keys.prdFinalCheck(id) });
+    },
+  });
 }
 
 export function usePrdCompleteness(id: string) {

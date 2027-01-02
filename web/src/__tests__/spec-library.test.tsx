@@ -21,6 +21,7 @@ const mocks = vi.hoisted(() => ({
   prdRequests: vi.fn(async () => []),
   platform: vi.fn(async () => ({ effective_chat_provider: "anthropic" })),
   myMemberships: vi.fn(),
+  prdFinalCheck: vi.fn(async () => ({ checks: [] })),
 }));
 
 vi.mock("@/lib/api", () => ({
