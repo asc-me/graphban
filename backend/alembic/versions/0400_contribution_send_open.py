@@ -3,7 +3,7 @@
 Adds the exact preview snapshot a signed-in person approved with Send, and the target pull
 request the watcher opened for it. Reversible.
 
-Revision ID: 0399
+Revision ID: 0400
 Revises: 0399
 """
 from typing import Sequence, Union
@@ -29,6 +29,7 @@ def upgrade() -> None:
         ("approved_description", sa.Text()),
         ("approved_target_repo", sa.String()),
         ("approved_target_branch", sa.String()),
+        ("approved_preview_id", sa.String()),
         ("opening_problem", sa.Text()),
         ("pr_number", sa.Integer()),
         ("pr_url", sa.String()),
@@ -40,7 +41,8 @@ def upgrade() -> None:
 def downgrade() -> None:
     for column in (
         "opened_at", "pr_url", "pr_number", "opening_problem",
-        "approved_target_branch", "approved_target_repo", "approved_description",
+        "approved_preview_id", "approved_target_branch", "approved_target_repo",
+        "approved_description",
         "approved_title", "approved_target_commit", "approved_commit",
         "approved_branch", "approved_by", "approved_at", "commit",
     ):

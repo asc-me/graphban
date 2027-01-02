@@ -40,6 +40,8 @@ const sendRequest = vi.fn(
       branch: "gbfleet/contribute/req1",
       commit: "e".repeat(40),
       target_commit: "c".repeat(40),
+      target_branch: "trunk",
+      preview_id: "p".repeat(64),
     },
     file_versions: {},
     approval: {
@@ -265,6 +267,8 @@ describe("ContributionsView", () => {
             branch: "gbfleet/contribute/req1",
             commit: "e".repeat(40),
             target_commit: "c".repeat(40),
+            target_branch: "trunk",
+            preview_id: "p".repeat(64),
           },
           file_versions: { "src/a.py": "a".repeat(40) },
           created_at: "2027-01-01T00:00:00+00:00",
@@ -379,6 +383,8 @@ describe("ContributionsView", () => {
       branch: "gbfleet/contribute/req1",
       commit: "e".repeat(40),
       target_commit: "c".repeat(40),
+      target_branch: "trunk",
+      preview_id: "p".repeat(64),
     },
     file_versions: { "src/a.py": "a".repeat(40) },
     approval: null,
@@ -400,7 +406,31 @@ describe("ContributionsView", () => {
         "req1",
         "github.com/acme/app",
         "e".repeat(40),
+        "p".repeat(64),
       ),
+    );
+  });
+
+  it("shows the target branch the preview really used and shows a Send refusal", async () => {
+    requests.mockResolvedValue({ requests: [previewRequest()] });
+    sendRequest.mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          JSON.stringify({
+            detail: "github.com/acme/app does not send work to a target; set its method to fork or shared",
+          }),
+        ),
+        { status: 422 },
+      ),
+    );
+    show();
+    const user = userEvent.setup();
+    expect(await screen.findByTestId("contribution-preview-target-req1")).toHaveTextContent(
+      "Target branch: trunk",
+    );
+    await user.click(await screen.findByTestId("send-contribution-req1"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "does not send work to a target",
     );
   });
 

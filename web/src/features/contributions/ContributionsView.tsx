@@ -92,6 +92,15 @@ function RequestCard({
             </p>
           </div>
           <p className="mt-2 font-mono text-xs text-muted">{preview.branch}</p>
+          <p
+            data-testid={`contribution-preview-target-${request.id}`}
+            className="mt-1 text-xs text-muted"
+          >
+            Target branch:{" "}
+            <span className="font-mono">
+              {preview.target_branch || request.target_branch || ""}
+            </span>
+          </p>
           {request.status === "prepared" && !request.approved && (
             <button
               type="button"
@@ -210,7 +219,8 @@ export function ContributionsView() {
 
   const send = async (request: ContributionRequest) => {
     const commit = request.preview?.commit;
-    if (!commit) return;
+    const previewId = request.preview?.preview_id;
+    if (!commit || !previewId) return;
     setActionError(null);
     setSendingId(request.id);
     try {
@@ -218,6 +228,7 @@ export function ContributionsView() {
         contributionId: request.id,
         repo: request.repo,
         commit,
+        previewId,
       });
     } catch (exc) {
       const status = (exc as { status?: number } | null)?.status;

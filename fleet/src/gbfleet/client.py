@@ -1970,14 +1970,15 @@ class Graphban:
 
     def post_contribution_preview(
         self, *, request_id: str, repo: str, branch: str, commit: str,
-        target_commit: str,
+        target_commit: str, target_branch: str = "",
         files: list[dict], size: int, title: str, description: str,
         dependencies: list[dict] | None = None,
         file_versions: dict[str, str] | None = None,
         project_id: str = "", timeout: float = 10.0,
     ) -> dict:
         """Report the branch and preview the watcher prepared for a request (GRPH-3566,
-        P170). Raises ObservationRefused when it did not land."""
+        P170), including the target branch it actually built from. Raises
+        ObservationRefused when it did not land."""
         project = project_id or self.project_id
         path = (CONTRIBUTION_REQUESTS_PATH.format(project=project)
                 + f"/{request_id}/preview")
@@ -1987,6 +1988,8 @@ class Graphban:
             "files": list(files), "size": int(size),
             "title": title, "description": description,
         }
+        if target_branch:
+            payload["target_branch"] = target_branch
         if dependencies is not None:
             payload["dependencies"] = list(dependencies)
         if file_versions is not None:

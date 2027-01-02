@@ -324,6 +324,7 @@ def test_prepare_pending_reports_the_preview_and_file_versions(tmp_path, monkeyp
     assert "GRPH-1" not in payload["title"]
     assert payload["dependencies"] == [{"id": "GRPH-9", "title": "Unpicked prerequisite"}]
     assert payload["commit"] == _run(repo, "rev-parse", f"refs/heads/{payload['branch']}")
+    assert payload["target_branch"] == "trunk"
     blob = _run(repo, "rev-parse", f"refs/heads/{payload['branch']}:a.py")
     assert payload["file_versions"] == {"a.py": blob}
 
@@ -1077,3 +1078,77 @@ def test_open_approved_refuses_a_changed_target_branch(tmp_path, monkeypatch):
     assert called == []
     assert client.posted == []
     assert any("target branch" in line for line in lines)
+
+
+def test_blank_target_branch_builds_and_opens_against_the_resolved_default(
+        tmp_path, monkeypatch):
+    """Fault A: a blank setting resolves the default branch, reports it, approves it
+    and opens the PR against it, with a real git repository."""
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "GRPH-1: add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    monkeypatch.setattr(
+        upstream_sync, "read_target",
+        lambda target_repo, **kw: upstream_sync.TargetReading(
+            True, "2027-01-02T00:00:00+00:00", "read", default_branch="trunk"),
+    )
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "GRPH-1", "title": "GRPH-1: Add feature",
+                               "description": "Adds it."}], dependencies=[]),
+        _setting(target_branch=""), integration_branch="main",
+        box_url="http://box.local")
+    assert preview["target_branch"] == "trunk"
+    request = _approved_request(preview)
+    request["target_branch"] = None
+    request["approval"]["target_branch"] = preview["target_branch"]
+    client = _OpenClient([request], [_setting(target_branch="")])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 9)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    assert "base=trunk" in " ".join(created[0])
+    assert client.posted and client.posted[0]["pr_number"] == 9
+    assert client.problems == []
+
+
+def test_every_refusal_after_send_reaches_the_page_as_an_opening_problem(
+        tmp_path, monkeypatch):
+    """Fault B: an approved preview refused by opening_refusal reports its reason."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    for settings in ([], [_setting(method="own")],
+                     [_setting(target_branch="release")]):
+        client = _OpenClient([json.loads(json.dumps(request))], settings)
+        lines: list[str] = []
+        opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)
+        assert opened == []
+        assert len(client.problems) == 1, (settings, lines)
+        assert client.problems[0]["request_id"] == "req123"
+        assert client.problems[0]["problem"]
+    assert called == []
+
+
+def test_an_unapproved_preview_refusal_does_not_report_a_problem(tmp_path, monkeypatch):
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["approval"] = None
+    request["approved"] = False
+    called: list[str] = []
+    monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
+    client = _OpenClient([request], [_setting()])
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == []
+    assert called == []
+    assert client.problems == []

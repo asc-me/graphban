@@ -6440,6 +6440,8 @@ class Contribution(Base):
     approved_description: Mapped[str | None] = mapped_column(Text, nullable=True)
     approved_target_repo: Mapped[str | None] = mapped_column(String, nullable=True)
     approved_target_branch: Mapped[str | None] = mapped_column(String, nullable=True)
+    #: The exact preview id (a hash of the whole displayed preview) the person sent.
+    approved_preview_id: Mapped[str | None] = mapped_column(String, nullable=True)
     #: Plain reason the watcher could not open the approved preview (GRPH-3567). Kept
     #: without leaving `prepared` or losing the approval; cleared on success or a new preview.
     opening_problem: Mapped[str | None] = mapped_column(Text, nullable=True)

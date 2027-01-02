@@ -1046,6 +1046,7 @@ class ContributionSend(BaseModel):
     model_config = ConfigDict(extra="forbid")
     repo: str
     commit: str = Field(min_length=1)
+    preview_id: str = Field(min_length=1)
 
 
 @router.post("/{project_id}/contributions/requests/{contribution_id}/send")
@@ -1058,17 +1059,19 @@ def send_contribution_request(
 ):
     """A signed-in writer presses Send on one prepared contribution preview (GRPH-3567).
 
-    Stores the approved branch, prepared commit, target commit, title, description and
-    target branch. The body names the commit the person saw; when it differs from the
-    preview the server holds the press is refused 409 and the page reloads the preview. An
-    API key or agent is refused as not a person before any project lookup. The watcher
-    opens exactly this preview; a later preview that differs needs Send again.
+    Stores the approved branch, prepared commit, target commit, title, description,
+    target branch and preview id. The body names the commit and preview id the person saw;
+    when either differs from the preview the server holds the press is refused 409 and the
+    page reloads the preview. The repository must have a setting that sends to a target
+    (fork or shared), or the press is 422. An API key or agent is refused as not a person
+    before any project lookup. The watcher opens exactly this preview; a later preview
+    that differs needs Send again.
     """
     authz.require_writable(db, user.id, project_id)
     try:
         saved = contributions_svc.approve_contribution(
             db, project_id, contribution_id, repo=body.repo, commit=body.commit,
-            approved_by=user.id,
+            preview_id=body.preview_id, approved_by=user.id,
         )
     except contributions_svc.ContributionPreviewChanged as e:
         raise Refused(
@@ -1127,6 +1130,7 @@ class ContributionPreviewReport(BaseModel):
     branch: str
     commit: str
     target_commit: str
+    target_branch: str = ""
     files: list[dict] = Field(default_factory=list)
     size: int = Field(default=0, ge=0)
     title: str
@@ -1158,7 +1162,8 @@ def report_contribution_preview(
     try:
         saved = contributions_svc.record_contribution_preview(
             db, project_id, contribution_id, repo=body.repo, branch=body.branch,
-            commit=body.commit, target_commit=body.target_commit, files=body.files,
+            commit=body.commit, target_commit=body.target_commit,
+            target_branch=body.target_branch, files=body.files,
             size=body.size, title=body.title, description=body.description,
             dependencies=body.dependencies, file_versions=body.file_versions,
             prepared_at=body.prepared_at,

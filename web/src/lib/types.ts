@@ -5959,6 +5959,10 @@ export interface ContributionPreview {
   /** The prepared branch's own commit id; Send approves this exact commit. */
   commit: string;
   target_commit: string;
+  /** The target branch the watcher really built from (a blank setting resolves here). */
+  target_branch: string;
+  /** Opaque id of this exact preview (commit, target, title, description, files); Send sends it. */
+  preview_id: string;
 }
 
 /** A ticket named in a contribution request or preview. */
@@ -5974,6 +5978,8 @@ export interface ContributionRequest {
   status: ContributionRequestStatus;
   target_repo: string | null;
   target_branch: string | null;
+  /** Present once prepared: the opaque id of the exact preview; Send sends it back. */
+  preview_id?: string;
   items: (ContributionTicketRef & { description?: string })[];
   /** Picked tickets that depend on tickets not picked; named in the preview. */
   dependencies: ContributionTicketRef[];
@@ -6006,6 +6012,7 @@ export interface ContributionApproval {
   description: string;
   target_repo: string;
   target_branch: string;
+  preview_id?: string;
 }
 
 /** Release story (GRPH-3767): one card per ticket, from `release-story.json`. */

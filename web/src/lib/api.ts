@@ -1259,10 +1259,11 @@ export const api = {
     contributionId: string,
     repo: string,
     commit: string,
+    previewId: string,
   ) =>
     request<ContributionRequest>(
       `/projects/${encodeURIComponent(projectId)}/contributions/requests/${encodeURIComponent(contributionId)}/send`,
-      { method: "POST", body: JSON.stringify({ repo, commit }) },
+      { method: "POST", body: JSON.stringify({ repo, commit, preview_id: previewId }) },
     ),
   /** GRPH-3504: the review-key level and the last 14 days' counts. */
   reviewKey: (projectId: string) =>

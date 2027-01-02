@@ -756,6 +756,7 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
             "branch": branch,
             "commit": new_sha,
             "target_commit": target_commit,
+            "target_branch": target_branch,
             "files": files,
             "size": size,
             "title": title,
@@ -807,6 +808,10 @@ def opening_refusal(request: dict, setting: dict) -> str:
         return "the title differs from what was approved"
     if str(approval.get("description") or "") != str(preview.get("description") or ""):
         return "the description differs from what was approved"
+    if (
+        str(approval.get("preview_id") or "") != str(preview.get("preview_id") or "")
+    ):
+        return "the preview changed since it was approved"
     if not isinstance(setting, dict) or setting.get("method") not in SENDING_METHODS:
         return "the contribution setting does not send to a target"
     target_repo = str(setting.get("target_repo") or "")
@@ -814,10 +819,19 @@ def opening_refusal(request: dict, setting: dict) -> str:
         return "the contribution setting has no target repository"
     if str(approval.get("target_repo") or "") != target_repo:
         return "the target repository differs from what was approved"
-    target_branch = str(setting.get("target_branch") or "")
-    if not target_branch:
+    setting_branch = str(setting.get("target_branch") or "")
+    approved_target_branch = str(approval.get("target_branch") or "")
+    preview_target_branch = str(preview.get("target_branch") or "")
+    if setting_branch:
+        if approved_target_branch != setting_branch:
+            return "the target branch differs from what was approved"
+    elif not approved_target_branch:
         return "the contribution setting has no target branch"
-    if str(approval.get("target_branch") or "") != target_branch:
+    if (
+        preview_target_branch
+        and approved_target_branch
+        and preview_target_branch != approved_target_branch
+    ):
         return "the target branch differs from what was approved"
     if request.get("approved") is not True:
         return "the preview is not approved"
@@ -965,7 +979,10 @@ def _open_pr_for_request(
     preview = request.get("preview") or {}
     approval = request.get("approval") or {}
     target_repo = str(setting.get("target_repo") or "")
-    target_branch = str(setting.get("target_branch") or "")
+    target_branch = (
+        str(approval.get("target_branch") or "")
+        or str(setting.get("target_branch") or "")
+    )
     if not target_repo:
         raise ContributeError("the contribution setting has no target repository")
     if not target_branch:
@@ -1043,6 +1060,10 @@ def open_approved(client, *, repo: Path | str, project_id: str = "",
         refusal = opening_refusal(request, setting)
         if refusal:
             log(f"watcher: contribution {request_id} was not opened ({refusal})")
+            if request.get("approved") is True:
+                _report_opening_problem(
+                    client, request_id=request_id, repo=repo_name, problem=refusal,
+                    project_id=project, log=log)
             continue
         try:
             number, url = _open_pr_for_request(repo, request, setting, origin=origin)
@@ -1111,6 +1132,7 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
             client.post_contribution_preview(
                 request_id=request_id, repo=preview["repo"], branch=preview["branch"],
                 commit=preview["commit"], target_commit=preview["target_commit"],
+                target_branch=preview["target_branch"],
                 files=preview["files"],
                 size=preview["size"], title=preview["title"],
                 description=preview["description"], dependencies=preview["dependencies"],

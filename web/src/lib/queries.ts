@@ -1974,11 +1974,13 @@ export function useSendContributionRequest(projectId: string) {
       contributionId,
       repo,
       commit,
+      previewId,
     }: {
       contributionId: string;
       repo: string;
       commit: string;
-    }) => api.sendContributionRequest(projectId, contributionId, repo, commit),
+      previewId: string;
+    }) => api.sendContributionRequest(projectId, contributionId, repo, commit, previewId),
     onSuccess: () => {
       qc.invalidateQueries({ queryKey: ["contribution-requests", projectId] });
     },
