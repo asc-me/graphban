@@ -1517,10 +1517,6 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                else str(test_command or "").strip())
     auto_merge = setting.get("auto_merge") is True
     try:
-        try:
-            propose_mod.ci_rollup.failing_names = []
-        except Exception:  # noqa: BLE001 — a test stub may not allow attributes
-            pass
         ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
         all_failing = [str(name) for name in (
             getattr(propose_mod.ci_rollup, "failing_names", None) or []) if str(name)]
