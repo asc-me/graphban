@@ -2392,7 +2392,8 @@ def test_branching_measures_first_and_changes_nothing_without_a_yes(tmp_path):
 
 def test_graphban_spec_review_names_the_four_design_review_duties():
     """GRPH-3469: the spec reviewer is told the attackers, the project's rules, the as-built
-    check, and the after-edit read."""
+    check, and the after-edit read. GRPH-3797: the skill no longer asks it to check the
+    controls the project chose; that list lives only in the cloud console."""
     body = " ".join(
         setup_mod.skill_source("graphban-spec-review").read_text(encoding="utf-8").split())
     for phrase in (
@@ -2404,13 +2405,13 @@ def test_graphban_spec_review_names_the_four_design_review_duties():
         "linked project",
         "leaves out",
         "harness and custom rules",
-        "controls the project",
         "accepted as built",
         "each statement against the code",
         "sections_read",
         "finding still open",
     ):
         assert phrase in body, phrase
+    assert "controls the project" not in body
 
 
 def test_graphban_work_names_the_lease_the_graph_and_prove():

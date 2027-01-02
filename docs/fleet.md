@@ -692,7 +692,17 @@ runs on a review-only seat and a key limited to that one spec (GRPH-3467), so it
 record that one review and do nothing else. A spec whose reviewer is still running is not
 started again. A reviewer that ends without recording a review leaves its spec waiting, and the
 watcher does not start another for the same spec version for 30 minutes. A child is stopped
-after 30 minutes. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
+after 30 minutes. A reviewer runs the project's code only with `gbfleet review-test -- COMMAND`: a temporary
+database, no network, no local socket, no key or other secret, writes only to its own temporary folder,
+5 minutes. The test is shown the system's program and library folders, the project checkout, the Python
+and Node installs it runs on, and package caches. Nothing else on the machine exists for it: no home
+folder, no other folder under `/`. In the checkout `.env` files, the reviewer's seat file and MCP config
+are hidden. Everything but the temporary folder is read-only, so a write anywhere else fails. On a
+Mac the test also reaches no system service by name, except the one that looks up users and groups, and
+cannot start a job through the system. The run ends when the test itself ends, or at the limit. Every
+process it started is stopped then, and what it had printed is shown either way. `--timeout S` gives a shorter limit; it cannot
+give a longer one. A test that hits a limit, or on a host that cannot apply one, is
+recorded as not verified and names the limit, never as a pass. Same `--adapter`, `--request` and `--tier` options as the arbiter; the default
 command is the `claude` adapter, and any other needs a command after `--` with `{prompt}`,
 `{mcp_config}`, `{seat_file}` and `{slug}`.
 

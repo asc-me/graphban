@@ -103,7 +103,8 @@ def test_open_findings_are_rechecked_and_closed_ones_are_carried(client, auth, p
 
 def test_the_reviewer_is_told_the_four_design_review_duties():
     """The prompt and the skill name the attackers, the project's rules, the as-built check,
-    and the after-edit read."""
+    and the after-edit read. GRPH-3797: they no longer ask the reviewer to check the
+    controls the project chose; that list lives only in the cloud console."""
     skill = (_ROOT / "cli/src/gban/skills/graphban-spec-review/SKILL.md").read_text()
     watcher = (_ROOT / "fleet/src/gbfleet/watcher.py").read_text()
     start = watcher.index("SPEC_REVIEW_PROMPT = (")
@@ -120,10 +121,10 @@ def test_the_reviewer_is_told_the_four_design_review_duties():
             "linked project",
             "leaves out",
             "harness and custom rules",
-            "controls the project",
             "accepted as built",
             "each statement against the code",
             "sections_read",
             "finding still open",
         ):
             assert phrase in flat, phrase
+        assert "controls the project" not in flat

@@ -251,6 +251,20 @@ def build_parser() -> argparse.ArgumentParser:
         "argv", nargs=argparse.REMAINDER, help="-- followed by the command to run per child"
     )
 
+    review_test = sub.add_parser(
+        "review-test",
+        help="run one local test for the spec reviewer under its limits (no network, no "
+             "secrets, temporary folder only, 5 minutes); arguments after `--` are the command",
+        add_help=False,
+    )
+    # parse_args runs before review_test.main, so every option it documents is declared here;
+    # one that is not is refused as an unrecognized argument before `main` sees it.
+    review_test.add_argument(
+        "--timeout", type=float, default=None, metavar="S",
+        help="a shorter time limit in seconds; more than 300 is still 300",
+    )
+    review_test.add_argument("argv", nargs=argparse.REMAINDER)
+
     doc = sub.add_parser(
         "doctor",
         help="check everything that can be checked before a child is spawned",
@@ -3895,6 +3909,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.command == "mcp":
         return _serve_stdio(args)
+
+    if args.command == "review-test":
+        from gbfleet import review_test
+        return review_test.main(list(args.argv), timeout=args.timeout)
 
     if args.command == "doctor":
         # Not `report`: that name is the module-level wave printer, and binding it here made
