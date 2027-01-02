@@ -4190,20 +4190,28 @@ def _call_tool(db: Session, name: str, args: dict[str, Any], key: ApiKey,
     call = ToolCall(db=db, name=name, args=args, key=key, session_id=session_id,
                     defer=defer, scope_out=scope_out, readable=readable,
                     allowed=allowed, pid=pid)
-    if key.negotiation_id and name in authz.NEGOTIATION_KEY_READS and name != "get_negotiation":
-        # GRPH-3670. Text from the other project comes back as material.
-        return _as_other_project_material(handler(call), key.project_id)
-    if key.arbiter_seat_id:
-        # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
-        narrowed = _arbiter_answer(call, handler)
-        if narrowed is not None:
-            return narrowed
-    if key.review_seat_id:
-        # GRPH-3087. The start-up reads answer from this key's own seat only.
-        narrowed = _review_seat_answer(call, handler)
-        if narrowed is not None:
-            return narrowed
-    return handler(call)
+    # DECISION (GRPH-3792): the request's model-call budget is opened HERE, once per MCP
+    # tool call, so a tool that makes several model calls in a row (a grill answer's grader
+    # and classifier, a retried grill) cannot sum past the web proxy's wait. A service that
+    # opens a budget itself (`prds.approval_judge`, for the REST pre-approval judge that is
+    # not a tool call) reuses this deadline when nested instead of extending it.
+    from app.providers.base import request_budget
+
+    with request_budget():
+        if key.negotiation_id and name in authz.NEGOTIATION_KEY_READS and name != "get_negotiation":
+            # GRPH-3670. Text from the other project comes back as material.
+            return _as_other_project_material(handler(call), key.project_id)
+        if key.arbiter_seat_id:
+            # GRPH-3109. Its start-up read is narrowed as a review-seat key's is.
+            narrowed = _arbiter_answer(call, handler)
+            if narrowed is not None:
+                return narrowed
+        if key.review_seat_id:
+            # GRPH-3087. The start-up reads answer from this key's own seat only.
+            narrowed = _review_seat_answer(call, handler)
+            if narrowed is not None:
+                return narrowed
+        return handler(call)
 
 
 #: What `get_context` tells a review-seat key: what `gbfleet up` needs to start a child.
