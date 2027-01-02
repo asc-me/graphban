@@ -284,7 +284,9 @@ def _readable_head(repo: Path, base: str, recorded: str,
         except (wt_mod.ResumeFailed, wt_mod.GitError):
             continue
         remote = wt_mod.remote_for(repo)
-        refs = [name] + ([f"{remote}/{name}"] if remote else [])
+        # Full names (GRPH-3339): a tag named like the branch resolves before it does.
+        refs = [f"refs/heads/{name}"] + (
+            [f"refs/remotes/{remote}/{name}"] if remote else [])
         if (any(wt_mod.is_ancestor(repo, sha, ref) for ref in refs)
                 and not wt_mod.is_ancestor(repo, sha, base)):
             return name, sha
