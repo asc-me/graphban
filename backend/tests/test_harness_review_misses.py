@@ -81,3 +81,38 @@ def test_miss_rate_leaves_not_known_out_and_counts_it(db, proj):
     f2 = cells[0]["f2"]
     assert (f2["miss"], f2["confirmed"], f2["not_known"], f2["n"]) == (1, 2, 2, 3)
     assert f2["rate"] == pytest.approx(0.333, abs=0.001)
+
+
+@pytest.mark.parametrize("text", [
+    "GRPH-1 depends on GRPH-2",
+    "| GRPH-2723 | 1200 |",
+    "the existing GRPH-2421 delete tests pass",
+])
+def test_a_plain_mention_is_not_blame(db, proj, text):
+    item, cid = _setup(db, proj)
+    _bug(db, proj, description=f"{text} (see {item.id})")
+    assert _state(db, cid) == ("not_known", False)
+
+
+@pytest.mark.parametrize("fmt", [
+    "caused by {id}", "Broken by {id}", "introduced in {id}", "{id} broke the page",
+    "regression from {id}",
+])
+def test_blame_wording_beside_the_id_is_a_miss_without_a_shared_file(db, proj, fmt):
+    item, cid = _setup(db, proj)
+    _bug(db, proj, description=fmt.format(id=item.id), touchpoints=["backend/elsewhere.py"])
+    assert _state(db, cid) == ("miss", True)
+
+
+def test_a_link_to_the_ticket_is_a_miss_without_a_shared_file_nightly(db, proj):
+    item, cid = _setup(db, proj)
+    bug = _bug(db, proj, touchpoints=["backend/elsewhere.py"])
+    assert _state(db, cid) == ("confirmed", False)
+    links_svc.create_link(db, a=bug.id, b=item.id, type_="fixes", project_id=proj)
+    db.commit()
+    hsvc.check_reviews(db, proj)
+    db.commit()
+    assert _state(db, cid) == ("miss", True)
+    hsvc.check_reviews(db, proj)
+    db.commit()
+    assert _state(db, cid) == ("miss", True)

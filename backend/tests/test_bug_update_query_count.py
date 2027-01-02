@@ -116,7 +116,8 @@ def test_an_evidence_only_save_reads_no_review_checks(db, proj):
     (timedelta(days=1), {}, ("miss", True)),
     (timedelta(days=20), {}, ("confirmed", False)),
     (-timedelta(days=1), {}, ("confirmed", False)),
-    (timedelta(days=1), {"touchpoints": ["backend/elsewhere.py"]}, ("confirmed", False)),
+    (timedelta(days=1), {"touchpoints": ["backend/elsewhere.py"]}, ("miss", True)),
+    (timedelta(days=1), {"description": "GRPH-1 depends on the thing"}, ("not_known", False)),
     (timedelta(days=1), {"status": "done"}, ("miss", False)),
     (timedelta(days=1), {"tags": ["bug", "not-a-bug"]}, ("withdrawn", False)),
 ])
@@ -137,9 +138,9 @@ def test_later_changes_to_the_bug_update_the_check(db, proj):
     item = _item(db, proj)
     check_id = _check(db, proj, item.id).id
     db.commit()
-    bug_id = _bug(db, proj, description=f"caused by {item.id}", touchpoints=["backend/elsewhere.py"]).id
+    bug_id = _bug(db, proj, touchpoints=["backend/elsewhere.py"]).id
     assert _state(db, check_id) == ("confirmed", False)
-    items_svc.update_item(db, bug_id, touchpoints=[PATH])
+    items_svc.update_item(db, bug_id, description=f"caused by {item.id}")
     assert _state(db, check_id) == ("miss", True)
     _finish(db, bug_id)
     assert _state(db, check_id) == ("miss", False)
@@ -222,3 +223,17 @@ def test_classifying_a_bug_unrelated_withdraws(db, proj, monkeypatch):
             chat=lambda **kw: '{"outcome": "unrelated", "confidence": 0.9}')))
     assert prd_svc.classify_work(db, db.get(Item, bug.id)).outcome == "unrelated"
     assert _state(db, check_id) == ("withdrawn", False)
+
+
+@pytest.mark.parametrize("n", [2, 40])
+def test_a_bug_save_runs_no_link_query_per_sharing_signoff(db, proj, n):
+    for i in range(n):
+        item = _item(db, proj, title=f"s{i}")
+        _check(db, proj, item.id)
+    db.commit()
+    bug_id = _bug(db, proj).id
+    db.expire_all()
+    with _statements() as seen:
+        items_svc.update_item(db, bug_id, tags=["bug", "regression"])
+    links = [s for s in seen if "FROM links" in s]
+    assert len(links) <= 1, (n, len(links))

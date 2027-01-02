@@ -26,9 +26,11 @@ It is history for people and for gbfleet's guidance, not a chooser: nothing here
 ## Review misses
 
 A sign-off counts as a missed bug only when a later bug is tied to the work signed off: it names
-the ticket (title, description, or a `found_during` / `fixes` link), or its fix changes the same
-function (a shared `file::symbol` touchpoint). A bug that only shares a file is shown as
-"not known". The F2 miss rate leaves "not known" out of both the rate and `n`, and the cell
+the ticket as its cause (a `found_during` / `fixes` link, or title or description saying "caused
+by", "broken by", "regressed by", "introduced by/in" the id, "<id> broke", "regression from <id>")
+whether or not a file is shared, or its fix changes the same function (a shared `file::symbol`
+touchpoint). A bug that only shares a file, or only mentions the id ("GRPH-1 depends on GRPH-2"),
+is shown as "not known". The F2 miss rate leaves "not known" out of both the rate and `n`, and the cell
 shows its count separately. The nightly pass works stored checks out again with this rule, and
 running it twice changes nothing.
 

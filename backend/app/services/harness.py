@@ -2927,29 +2927,48 @@ def _symbols(touchpoints) -> set[tuple[str, str]]:
     return out
 
 
+_BLAME_BEFORE = (r"(?:caused|broken|regressed|introduced)\s+by|introduced\s+in|regression\s+(?:from|in|of)"
+                 r"|regressed\s+in")
+_BLAME_AFTER = r"(?:broke|breaks|regressed|caused)"
+
+
 def _names_item(bug, item_id: str) -> bool:
+    """The bug's text blames the ticket ("caused by GRPH-1", "GRPH-1 broke"): a plain
+    mention (a table row, "GRPH-1 depends on GRPH-2") is not blame (GRPH-3705)."""
     text = f"{getattr(bug, 'title', '') or ''}\n{getattr(bug, 'description', '') or ''}"
-    return re.search(rf"(?<![\w-]){re.escape(item_id)}(?![\w])", text) is not None
+    ident = rf"(?<![\w-]){re.escape(item_id)}(?![\w])"
+    return (re.search(rf"(?:{_BLAME_BEFORE})[\s:,(]*{ident}", text, re.IGNORECASE) is not None
+            or re.search(rf"{ident}[\s)]*(?:{_BLAME_AFTER})\b", text, re.IGNORECASE) is not None)
 
 
-def _bug_tied(db: Session, item, bug) -> bool:
-    """GRPH-3705: a later bug counts against a sign-off only when it is tied to that work.
-
-    Tied = the bug names the ticket (title, description, or a found_during / fixes link),
-    or its fix changes the same function (a shared `file::symbol` touchpoint). Sharing a
-    file is not enough: that is "not known", never a miss.
-    """
+def _bug_links(db: Session, project_id: str, bug_ids=None) -> dict[str, set[str]]:
+    """item id -> ids joined to it by a found_during / fixes link. One query."""
     from app.models import Link
 
+    stmt = select(Link.a, Link.b).where(
+        Link.project_id == project_id, Link.type.in_(("found_during", "fixes")))
+    if bug_ids is not None:
+        stmt = stmt.where(Link.a.in_(bug_ids) | Link.b.in_(bug_ids))
+    out: dict[str, set[str]] = {}
+    for x, y in db.execute(stmt).all():
+        out.setdefault(x, set()).add(y)
+        out.setdefault(y, set()).add(x)
+    return out
+
+
+def _bug_tied(item, bug, linked: set[str] | None = None) -> bool:
+    """GRPH-3705: a later bug counts against a sign-off only when it is tied to that work.
+
+    Tied = the bug names the ticket as its cause (a found_during / fixes link, or text
+    like "caused by GRPH-1"), or its fix changes the same function (a shared
+    `file::symbol` touchpoint). Sharing a file is not enough: that is "not known".
+    `linked` is the bug's link neighbours, read once by the caller.
+    """
+    if linked and item.id in linked:
+        return True
     if _names_item(bug, item.id):
         return True
-    if _symbols(item.touchpoints) & _symbols(bug.touchpoints):
-        return True
-    return db.scalar(select(Link.id).where(
-        Link.project_id == item.project_id,
-        Link.type.in_(("found_during", "fixes")),
-        ((Link.a == bug.id) & (Link.b == item.id)) | ((Link.a == item.id) & (Link.b == bug.id))
-    ).limit(1)) is not None
+    return bool(_symbols(item.touchpoints) & _symbols(bug.touchpoints))
 
 
 def _red_sabotage(item) -> bool:
@@ -3716,8 +3735,11 @@ def check_reviews(db: Session, project_id: str | None = None) -> int:
     if project_id:
         stmt = stmt.where(HarnessReviewCheck.project_id == project_id)
     rows = list(db.scalars(stmt).all())
+    links = {}
+    for pid in {r.project_id for r in rows}:
+        links.update(_bug_links(db, pid))
     for row in rows:
-        _recompute_check(db, row)
+        _recompute_check(db, row, links)
     db.flush()
     return len(rows)
 
@@ -3766,10 +3788,12 @@ def _on_bug_event(db: Session, bug) -> None:
     classification = db.scalar(select(WorkClassification).where(
         WorkClassification.item_id == bug.id))
     unrelated = classification is not None and classification.outcome == "unrelated"
+    linked = _bug_links(db, bug.project_id, [bug.id]).get(bug.id, set())
     for check, touchpoints in rows:
-        if not _touch_overlap(touchpoints, bug.touchpoints):
-            continue
-        if check.item_id not in items or not _bug_tied(db, items[check.item_id], bug):
+        tied = check.item_id in items and _bug_tied(items[check.item_id], bug, linked)
+        if not tied:
+            if not _touch_overlap(touchpoints, bug.touchpoints):
+                continue
             # Only the file is shared: the reviewer is not known to have missed this.
             if check.kind == "confirmed":
                 check.kind = "not_known"
@@ -3793,8 +3817,11 @@ def _on_bug_event(db: Session, bug) -> None:
     db.flush()
 
 
-def _recompute_check(db: Session, check) -> None:
-    """Confirm, miss, false-bounce or withdraw from later events. Idempotent."""
+def _recompute_check(db: Session, check, links: dict[str, set[str]] | None = None) -> None:
+    """Confirm, miss, false-bounce or withdraw from later events. Idempotent.
+
+    `links` is the project's found_during / fixes links (`_bug_links`); a pass over many
+    checks reads them once and hands them in."""
     from app.models import Item, WorkClassification
 
     item = db.get(Item, check.item_id) if check.item_id else None
@@ -3821,10 +3848,13 @@ def _recompute_check(db: Session, check) -> None:
     # signed_off: look for a later bug on overlapping touchpoints.
     bugs = [b for b in db.scalars(select(Item).where(
         Item.project_id == check.project_id, Item.id != item.id)).all() if _is_bug_item(b)]
+    if links is None:
+        links = _bug_links(db, check.project_id)
     matched = None
     shared_file = False
     for bug in bugs:
-        if not _touch_overlap(item.touchpoints, bug.touchpoints):
+        tied = _bug_tied(item, bug, links.get(bug.id))
+        if not tied and not _touch_overlap(item.touchpoints, bug.touchpoints):
             continue
         filed_at = _aware(bug.created_at)
         if filed_at is None:
@@ -3832,7 +3862,7 @@ def _recompute_check(db: Session, check) -> None:
         delta = filed_at - verdict_at
         if delta < timedelta(0) or delta > timedelta(days=REVIEW_WINDOW_DAYS):
             continue
-        if not _bug_tied(db, item, bug):
+        if not tied:
             shared_file = True
             continue
         matched = bug
