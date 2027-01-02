@@ -342,3 +342,59 @@ def test_the_picker_says_an_owner_is_asked_unless_the_asker_owns_both(client, au
     by = {r["project_id"]: r for r in
           client.get(f"/api/projects/{a}/link-targets", headers=h).json()["results"]}
     assert by[b]["standing"] == "owner_asked"
+
+
+def _two_sessions(link_id):
+    """Two sessions that have both read the link before either writes (GRPH-3744)."""
+    s1, s2 = SessionLocal(), SessionLocal()
+    return s1, s2, s1.get(ProjectLink, link_id), s2.get(ProjectLink, link_id)
+
+
+def test_two_owners_accepting_at_once_leave_the_link_live(client, auth):
+    from app.services import project_links as svc
+
+    a, b = _pair(client, auth)
+    h, _ = _writer(a, b)
+    h_a, uid_a = _owner(a)
+    h_b, uid_b = _owner(b)
+    link = _ask(client, h, a, b).json()
+    s1, s2, l1, l2 = _two_sessions(link["id"])
+    try:
+        assert svc.pending_sides(l1) == ["to", "from"] and svc.pending_sides(l2) == ["to", "from"]
+        assert svc.decide(s1, l1, user_id=uid_b, accept=True, sides=("to",))
+        assert svc.decide(s2, l2, user_id=uid_a, accept=True, sides=("from",))
+        assert l2.consent == "live" and svc.pending_sides(l2) == []
+    finally:
+        s1.close()
+        s2.close()
+    s = SessionLocal()
+    try:
+        assert s.get(ProjectLink, link["id"]).consent == "live"
+    finally:
+        s.close()
+
+
+def test_an_accept_that_crosses_a_widening_leaves_the_link_waiting(client, auth):
+    from app.services import project_links as svc
+
+    a, b = _pair(client, auth)
+    h, uid_w = _writer(a, b)
+    h_a, uid_a = _owner(a)
+    h_b, uid_b = _owner(b)
+    link = _ask(client, h, a, b, back_actions=["read_prds"]).json()
+    assert _answer(client, h_b, link["id"]).json()["consent"] == "requested"
+    s1, s2, l1, l2 = _two_sessions(link["id"])
+    try:
+        # the asker widens; A read the request before that and now accepts
+        svc.change_request(s1, l1, user_id=uid_w, back_actions=list(la.ALL_ACTIONS))
+        assert svc.decide(s2, l2, user_id=uid_a, accept=True, sides=("from",)) is False
+    finally:
+        s1.close()
+        s2.close()
+    s = SessionLocal()
+    try:
+        row = s.get(ProjectLink, link["id"])
+        assert row.consent == "requested"
+        assert svc.pending_sides(row) == ["from"] or "from" in svc.pending_sides(row)
+    finally:
+        s.close()
