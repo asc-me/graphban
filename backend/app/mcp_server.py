@@ -4267,15 +4267,16 @@ _OTHER_PROJECT_MATERIAL = (
 #: the other project's records. Every other string in them was written by a person or agent
 #: there, so it is fenced whatever its key (tags, touchpoints, section names, links, lane basis,
 #: a test receipt's engine, an area name, attestation adapter/commit/range, declared vendor).
+#: A name a ticket or PRD write accepts as free text (`assignee`, a verdict's `outcome`) is
+#: never listed here (GRPH-3746).
 _SERVER_SET_KEYS = frozenset({
     "id", "item", "item_id", "other_item", "project_id", "prd_id", "line_id", "status",
     "state", "kind", "type", "severity", "fidelity", "priority", "version", "key",
-    "blocked_by", "assignee", "claimed_by", "review_claimed_by", "built_by", "reviewed_by",
+    "blocked_by", "claimed_by", "review_claimed_by", "built_by", "reviewed_by",
     "agent", "agent_id", "schema_version",
     "created_at", "updated_at", "recorded_at", "claimed_at", "ready", "tier", "reach",
     "test_scope", "found_bug", "scope", "checklist", "a", "b",
-    "failure_class", "bounce_kind", "bounce_risk", "session_id", "attempt_id",
-    "outcome"})
+    "failure_class", "bounce_kind", "bounce_risk", "session_id", "attempt_id"})
 
 
 def _is_server_set(key: str | None) -> bool:
