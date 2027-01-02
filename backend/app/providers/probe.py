@@ -50,6 +50,23 @@ def _openai_compat(base_url: str, api_key: str) -> set[str]:
     return {m["id"] for m in (r.json().get("data") or []) if m.get("id")}
 
 
+def models_request(provider_id: str, base_url: str = "", api_key: str = "") -> tuple[str, dict]:
+    """The (url, headers) of the model-list request for a provider (GRPH-3783).
+
+    Pure: builds the request, sends nothing. `base_url` overrides the registry address.
+    Raises ValueError when the provider cannot be asked.
+    """
+    entry = registry.get(provider_id)
+    if not entry or provider_id not in registry.LISTS_MODELS:
+        raise ValueError(f"{provider_id} has no model list")
+    base = (base_url or entry.get("base_url") or "").rstrip("/")
+    if not base.startswith(("http://", "https://")):
+        raise ValueError(f"{provider_id} has no address")
+    path = entry.get("models_path") or ("/api/tags" if entry["kind"] == "ollama" else "/models")
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    return base + path, headers
+
+
 def _systemone(base_url: str, api_key: str) -> set[str] | None:
     """Probe a /v1/systemone endpoint for loaded heads (GRPH-895).
 
