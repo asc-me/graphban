@@ -738,7 +738,7 @@ def test_a_real_connection_that_goes_quiet_is_cut_at_the_limit(monkeypatch, quie
 # headers in a loop and gives every read the whole limit, so a provider that answered with its
 # status line and then one header byte at a time was never cut: 630s at a limit of 180. The
 # deadline is bound when the connection is opened now, so it covers the request, the headers,
-# an error body and the stream alike.
+# a buffered body and the stream alike.
 
 
 @pytest.fixture()
@@ -856,12 +856,9 @@ def _chat_at(name: str, base: str):
 
 
 @pytest.mark.parametrize("name", ["openai-compat", "ollama"])
-@pytest.mark.parametrize("phase", ["headers", "error body"])
-def test_a_real_response_a_byte_at_a_time_is_cut_at_the_limit(
-        monkeypatch, trickling_server, name, phase):
-    """Real time, no driven clock. Limit 1s; the response needs 4s to arrive. The headers
-    case is a 200 whose headers trickle. The error-body case is a 500 whose body trickles,
-    which the Ollama adapter reads to say what the provider answered."""
+def test_real_headers_a_byte_at_a_time_are_cut_at_the_limit(monkeypatch, trickling_server, name):
+    """Real time, no driven clock. Limit 1s; the headers need 4s to arrive, a byte every
+    0.2s, so no single read ever waits long enough to time out by itself."""
     import time
 
     import httpx
@@ -870,21 +867,39 @@ def test_a_real_response_a_byte_at_a_time_is_cut_at_the_limit(
 
     limit = 1.0
     monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
-    if phase == "headers":
-        pieces = _header_a_byte_at_a_time(extra=20)
-    else:
-        pieces = ([b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20\r\n\r\n"]
-                  + [b"x"] * 20)
-    chat = _chat_at(name, trickling_server(pieces, gap=0.2))
+    chat = _chat_at(name, trickling_server(_header_a_byte_at_a_time(extra=20), gap=0.2))
 
     started = time.monotonic()
-    with pytest.raises((httpx.HTTPError, errors.Unavailable)) as exc:
+    with pytest.raises((httpx.ReadTimeout, errors.Unavailable)) as exc:
         chat.chat(system="s", context="c", question="q")
     took = time.monotonic() - started
 
-    assert took < limit + 0.7, f"took {took:.2f}s; the whole response takes 4s to arrive"
-    if phase == "headers":
-        assert "timed out" in str(exc.value).lower() or isinstance(exc.value, httpx.ReadTimeout)
+    assert took < limit + 0.7, f"took {took:.2f}s; the headers take 4s to arrive"
+    assert prd_svc._is_timeout(exc.value), "silence before an answer is a timeout to retry"
+
+
+def test_a_real_buffered_answer_a_byte_at_a_time_is_cut_at_the_limit(
+        monkeypatch, trickling_server):
+    """The tool turn that is not streamed reads its whole body before it returns, through
+    the same socket. Limit 1s; the body needs 4s to arrive."""
+    import time
+
+    import httpx
+
+    from app.config import settings
+    from app.providers import openai_compat
+
+    limit = 1.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    pieces = [b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n"] + [b" "] * 20
+    chat = openai_compat.OpenAICompatChat(trickling_server(pieces, gap=0.2), "k", "m")
+
+    started = time.monotonic()
+    with pytest.raises(httpx.ReadTimeout):
+        chat._complete([{"role": "user", "content": "q"}], [])
+    took = time.monotonic() - started
+
+    assert took < limit + 0.7, f"took {took:.2f}s; the body takes 4s to arrive"
 
 
 def test_a_request_the_provider_will_not_read_is_cut_at_the_limit(clock):
