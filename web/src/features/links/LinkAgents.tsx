@@ -21,7 +21,7 @@ export function LinkAgents({ page }: { page: LinkPage }) {
                 <AgentFace vendor="" model={a.model} size={32} eyes working={a.its_turn} />
               </span>
               <div className="min-w-0">
-                <div className="truncate text-[14px] font-medium text-fg">{project.name}</div>
+                <div className="truncate text-lead font-medium text-fg">{project.name}</div>
                 <div className="truncate text-[12px] text-faint">
                   {a.model || "model not chosen yet"}
                   {a.machine ? ` · ${a.machine}` : ""}
