@@ -92,6 +92,58 @@ def test_posted_size_band_is_stored_and_read_back(client, env):
     assert stored == {"t1": "S", "t2": "L"}
 
 
+#: The outcomes `gbfleet bench compare` is pinned on (fleet/tests/test_bench_compare.py holds
+#: the same two lists with the rollups asserted below). Keep the two files in step.
+COMPARE_A = [
+    {"task_id": "b1", "outcome": "check_green", "capabilities": ["A3", "C1"], "size_band": "M",
+     "leaves": {"A3": {"verdict": "pass"}, "C1": {"verdict": "fail", "reason": "no test"}}},
+    {"task_id": "b2", "outcome": "check_red", "capabilities": ["A1"], "size_band": "S",
+     "leaves": {"A1": {"verdict": "fail"}}},
+    {"task_id": "b3", "outcome": "check_green", "capabilities": ["A1", "E1"], "size_band": "S",
+     "leaves": {"A1": {"verdict": "pass"}}},
+    {"task_id": "b4", "outcome": "harness_error", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "r1", "outcome": "sign_off", "capabilities": ["F2"], "kind": "review",
+     "expect": "bounce"},
+    {"task_id": "r2", "outcome": "sign_off", "capabilities": ["F1"], "kind": "review",
+     "expect": "sign_off"},
+]
+COMPARE_B = [
+    {"task_id": "b1", "outcome": "check_green", "capabilities": ["A3", "C1"], "size_band": "M",
+     "leaves": {"A3": {"verdict": "pass"}, "C1": {"verdict": "excluded", "reason": "no diff"}}},
+    {"task_id": "b2", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "b3", "outcome": "check_red", "capabilities": ["A1", "E1"], "size_band": "S",
+     "leaves": {"A1": {"verdict": "fail"}, "E1": {"verdict": "pass"}}},
+    {"task_id": "b4", "outcome": "check_green", "capabilities": ["A1"], "size_band": "S"},
+    {"task_id": "r1", "outcome": "bounce", "capabilities": ["F2"], "kind": "review",
+     "expect": "bounce"},
+    {"task_id": "r2", "outcome": "bounce", "capabilities": ["F1"], "kind": "review",
+     "expect": "sign_off"},
+]
+
+
+def _green_runs(rollups):
+    return {cap: (r["green"], bench_svc.cell_runs(r)) for cap, r in rollups.items()}
+
+
+def test_rollups_score_each_capability_on_its_leaf_and_a_review_on_its_verdict(client, env):
+    """GRPH-3701: `gbfleet bench compare` prints these stored rollups as passes/runs, so what
+    they hold for leaves, an excluded or missing leaf, a review task and plumbing is pinned."""
+    a = _post(client, env, outcomes=COMPARE_A)
+    b = _post(client, env, model="opus", outcomes=COMPARE_B)
+    assert a.status_code == 201 and b.status_code == 201, (a.text, b.text)
+    listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+    stored = {r["model"]: r for r in listed["results"]}
+    # C1 follows its own leaf, not the green check; E1 has no verdict, so it is not a run.
+    assert _green_runs(stored["sonnet"]["rollups"]) == {
+        "A3": (1, 1), "C1": (0, 1), "A1": (1, 2), "E1": (0, 0), "F2": (0, 1), "F1": (1, 1)}
+    # An excluded leaf is not a run; an outcome with no leaves is scored on its check.
+    assert _green_runs(stored["opus"]["rollups"]) == {
+        "A3": (1, 1), "C1": (0, 0), "A1": (2, 3), "E1": (1, 1), "F2": (1, 1), "F1": (0, 1)}
+    kept = {o["task_id"]: o for o in stored["sonnet"]["outcomes"]}
+    assert kept["r1"]["kind"] == "review" and kept["r1"]["expect"] == "bounce"
+    assert kept["b1"]["leaves"]["C1"]["verdict"] == "fail"
+
+
 def _seed_telemetry(proj):
     """Finished attempts for the same vendor+model+capability the baseline names, so a
     post that leaked into telemetry or a rate would land in exactly these cells."""
