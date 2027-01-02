@@ -1479,6 +1479,22 @@ def _preview_id(row: Contribution) -> str:
         "description": row.description or "",
         "files": list(row.files or []),
         "size": int(row.size or 0),
+        # The shown dependencies and picked ticket keys are part of what the person saw.
+        # Only stored values are hashed, so a later change to an unrelated ticket's title
+        # or status does not cancel an approval (GRPH-3567).
+        "dependencies": sorted(
+            [
+                {"id": entry.get("id"), "title": entry.get("title") or ""}
+                for entry in (row.dependencies or [])
+                if isinstance(entry, dict) and entry.get("id")
+            ],
+            key=lambda entry: (str(entry["id"]), str(entry["title"])),
+        ),
+        "items": sorted(
+            str(entry.get("id"))
+            for entry in (row.items or [])
+            if isinstance(entry, dict) and entry.get("id")
+        ),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

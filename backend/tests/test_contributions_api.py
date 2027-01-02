@@ -731,6 +731,7 @@ def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(cl
     ("title", "A different title", None),
     ("description", "A different description.", None),
     ("size", 99, None),
+    ("dependencies", [{"id": "GRPH-999", "title": "hidden dep"}], None),
 ])
 def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
         client, auth, field, value, new_commit):
@@ -757,7 +758,10 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
     preview = client.post(preview_path, json=changed, headers=auth)
     assert preview.status_code == 200, preview.text
     current = preview.json()["preview"]
-    assert current[field] == value
+    if field == "dependencies":
+        assert preview.json()["dependencies"] == value
+    else:
+        assert current[field] == value
 
     refused = client.post(opened_path, json=body, headers=auth)
     assert refused.status_code == 422, refused.text
