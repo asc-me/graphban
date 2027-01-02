@@ -391,6 +391,7 @@ def test_only_picked_ticket_commits_are_replayed_and_recorded_merge_commit_wins(
     repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
     _commit(repo, {"one.py": "1\n"}, "UNB-1: Add one")
     _commit(repo, {"two.py": "2\n"}, "UNB-2: builds on UNB-1")
+    _commit(repo, {"other.txt": "unpicked\n"}, "UNB-4: follow up on one (UNB-1)")
     _commit(repo, {"three.py": "3\n"}, "Add three (UNB-1) (#12)")
     _commit(repo, {"noise.py": "noise\n"}, "UNB-5: an older subject for the same key")
     recorded = _commit(repo, {"recorded.py": "ok\n"}, "Landed work for UNB-5")

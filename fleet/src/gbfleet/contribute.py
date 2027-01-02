@@ -129,16 +129,8 @@ def is_excluded(path: str, never_sent: list[str] | tuple[str, ...]) -> bool:
     return False
 
 
-def _names(subject: str, key: str) -> bool:
-    """A subject names `key` only as a leading `KEY:` or a trailing `(KEY)` (then `(#n)`)."""
-    text = str(subject or "").strip()
-    if text.startswith(f"{key}:"):
-        return True
-    return re.search(rf"\({re.escape(key)}\)(?:\s*\(#\d+\))?\s*$", text) is not None
-
-
 def _subject_key(subject: str) -> str:
-    """The ticket key a commit subject names under the same convention, or ""."""
+    """A leading KEY: takes precedence over a trailing (KEY) reference."""
     text = str(subject or "").strip()
     match = re.match(r"^([A-Za-z][A-Za-z0-9]*-\d+):", text)
     if match:
@@ -153,9 +145,8 @@ def ticket_commits(repo_path: Path | str, integration_ref: str,
     """The integration commits belonging to the picked tickets, oldest first, and any keys
     with no commit naming them.
 
-    A ticket with a recorded merge commit uses that commit only. Without one, a subject
-    names a key only when it starts with `KEY:` or ends with `(KEY)` before an optional
-    `(#n)` — so `UNB-2: builds on UNB-1` is not work on UNB-1.
+    A ticket with a recorded merge commit uses that commit only. Otherwise use the
+    leading `KEY:`, falling back to a trailing `(KEY)` before an optional `(#n)`.
     """
     done = _git(repo_path, "log", "--reverse", "--format=%H%x09%s", integration_ref)
     if done.returncode != 0:
@@ -174,11 +165,11 @@ def ticket_commits(repo_path: Path | str, integration_ref: str,
             selected.append(sha)
 
     recorded = recorded or {}
-    fallback: list[str] = []
+    fallback: set[str] = set()
     for key in item_keys:
         sha = str(recorded.get(key) or "").strip()
         if not sha:
-            fallback.append(key)
+            fallback.add(key)
             continue
         present = _git(repo_path, "cat-file", "-e", f"{sha}^{{commit}}")
         if present.returncode != 0:
@@ -187,11 +178,10 @@ def ticket_commits(repo_path: Path | str, integration_ref: str,
         add(sha)
         found.add(key)
     for sha, subject in history:
-        named = [key for key in fallback if _names(subject, key)]
-        if not named:
-            continue
-        found.update(named)
-        add(sha)
+        key = _subject_key(subject)
+        if key in fallback:
+            found.add(key)
+            add(sha)
     selected.sort(key=lambda sha: order.get(sha, len(order) + 1))
     missing = [key for key in item_keys if key not in found]
     return selected, missing
