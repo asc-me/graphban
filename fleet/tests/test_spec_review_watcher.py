@@ -289,7 +289,8 @@ def test_the_spec_review_command_starts_its_child_through_the_real_watch(tmp_pat
 
 def test_the_spec_review_prompt_names_the_four_design_review_duties():
     """GRPH-3469: the reviewer child is told the attackers, the project's rules, the as-built
-    check, and the after-edit read."""
+    check, and the after-edit read. GRPH-3797: the prompt no longer asks it to check the
+    controls the project chose; that list lives only in the cloud console."""
     text = " ".join(watcher.SPEC_REVIEW_PROMPT.split())
     for phrase in (
         "no account",
@@ -306,3 +307,4 @@ def test_the_spec_review_prompt_names_the_four_design_review_duties():
         "finding still open",
     ):
         assert phrase in text, phrase
+    assert "controls the project" not in text
