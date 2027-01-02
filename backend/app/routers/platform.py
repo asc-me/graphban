@@ -137,7 +137,10 @@ def release_story(tag: str, db: Session = Depends(get_db),
     cards can link to them; elsewhere the id is text."""
     from app.services import release_story as story_svc
 
-    story = story_svc.read_story(instance_update.fetch_story(tag))
+    from app.services import release_story_draft as draft_svc
+
+    story = story_svc.read_story(instance_update.fetch_story(tag),
+                                 source_texts=draft_svc.source_texts_for_tag(db, tag))
     if story is None:
         return {"state": "none", "tag": tag}
     return {"state": "present", "tag": tag, "story": story,

@@ -77,3 +77,19 @@ def test_make_story_applies_rules_when_texts_given():
     assert rs.make_story("v", facts, draft)
     with pytest.raises(rs.StoryInvalid, match="42"):
         rs.make_story("v", facts, draft, source_texts=TEXTS)
+
+
+def test_save_story_and_read_story_refuse_an_unsourced_number():
+    facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
+    draft = {"release": "v", "cards": [{"ticket": "GRPH-1", "group": "New", "title": "A",
+                                        "order": 1, "what_changed": "Now 42",
+                                        "sources": [_src("what_changed")]}]}
+    with pytest.raises(rs.StoryInvalid, match="42"):
+        rs.save_story(draft, facts, TEXTS)
+    with pytest.raises(rs.StoryInvalid, match="source texts"):
+        rs.save_story(draft, facts, None)
+    assert rs.read_story(draft, facts, source_texts=TEXTS) is None
+    ok = {"release": "v", "cards": [{"ticket": "GRPH-1", "group": "New", "title": "A",
+                                     "order": 1, "what_changed": "Search is quicker",
+                                     "sources": [_src("what_changed")]}]}
+    assert rs.save_story(ok, facts, TEXTS)["cards"][0]["what_changed"] == "Search is quicker"

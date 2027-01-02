@@ -103,7 +103,8 @@ def _entries(n):
 def _good(batch_prompt_tickets):
     return {"cards": [{"ticket": t, "group": "New", "title": f"AI {t}", "what_changed": "x",
                        "how_it_helps": "y", "large": False,
-                       "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": t}]}
+                       "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": t},
+                                   {"claim": "what_changed", "kind": "ticket", "ref": t}]}
                       for t in batch_prompt_tickets]}
 
 
@@ -265,3 +266,42 @@ def test_batch_gets_three_minutes_and_a_hung_call_is_ended(monkeypatch):
     assert rsd.BATCH_SECONDS != 180
     monkeypatch.undo()
     assert rsd.BATCH_SECONDS == 180
+
+
+def test_draft_cards_retries_then_plain_cards_an_unsourced_number(db, proj):
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+    entries = [rsd.ticket_entry(item)]
+    texts = rsd.release_source_texts(db, rel, facts)
+    calls = []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        t = item.key
+        return {"cards": [{"ticket": t, "group": "New", "title": "Totals",
+                           "what_changed": "Now 42 pages", "how_it_helps": "totals show",
+                           "sources": [{"claim": "what_changed", "kind": "ticket", "ref": t},
+                                       {"claim": "how_it_helps", "kind": "ticket", "ref": t}]}]}
+
+    out = rsd.draft_cards(entries, facts, ask, clock=Clock(), source_texts=texts)
+    assert len(calls) == 2
+    assert out["state"] == "partial"
+    assert out["cards"][0]["group"] == "Under the hood"
+    assert "42" not in (out["cards"][0]["what_changed"] or "")
+
+
+def test_draft_cards_retries_then_plain_cards_a_source_outside_the_release():
+    es, calls = _entries(1), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _good(_tickets_in(prompt))
+        r["cards"][0]["sources"] = [{"claim": "how_it_helps", "kind": "ticket", "ref": "T-99"},
+                                    {"claim": "what_changed", "kind": "ticket", "ref": "T-0"}]
+        return r
+
+    out = rsd.draft_cards(es, _facts(es), ask, clock=Clock())
+    assert len(calls) == 2
+    assert out["state"] == "partial"
+    assert out["cards"][0]["title"] == "Title 0"

@@ -191,14 +191,23 @@ def make_story(version: str, facts: dict[str, dict], draft: dict, *, reading: bo
             "totals": {"tickets": len(cards), "by_group": by_group}, "cards": cards}
 
 
-def validate_story(story: dict, facts: dict[str, dict]) -> dict:
+def validate_story(story: dict, facts: dict[str, dict], *,
+                   source_texts: dict | None = None) -> dict:
     """Check a finished story file; returns it as the records say it should read.
 
-    A valid file round-trips: `validate_story(s, facts) == s`."""
+    A valid file round-trips: `validate_story(s, facts) == s`. Saving a draft passes
+    `source_texts` so every claim's source and every number are checked."""
     if not isinstance(story, dict):
         raise StoryInvalid("a story is an object")
     version = _text(story.get("release"), "the release version", required=True)
-    return make_story(version, facts, story)
+    return make_story(version, facts, story, source_texts=source_texts)
+
+
+def save_story(story: dict, facts: dict[str, dict], source_texts: dict) -> dict:
+    """A draft stored for approval: sources and numbers are always checked."""
+    if source_texts is None:
+        raise StoryInvalid("source texts are required to save a story")
+    return validate_story(story, facts, source_texts=source_texts)
 
 
 def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
@@ -222,12 +231,15 @@ def ticket_facts(db: Session, release: Release) -> dict[str, dict]:
     return facts
 
 
-def read_story(raw, facts: dict[str, dict] | None = None) -> dict | None:
+def read_story(raw, facts: dict[str, dict] | None = None, *,
+               source_texts: dict | None = None) -> dict | None:
     """A story file as the server shows it, or None when there is no usable story.
 
     Reading is kinder than making: a card whose picture template is unknown is kept without
     its picture. An unknown format version, or a file that fails validation for any other
-    reason, is no story; the caller shows today's grouped notes."""
+    reason, is no story; the caller shows today's grouped notes. When this server holds the
+    release's tickets, `source_texts` is passed so a claim with no source never reaches the
+    page."""
     if not isinstance(raw, dict):
         return None
     if facts is None:
@@ -238,7 +250,7 @@ def read_story(raw, facts: dict[str, dict] | None = None) -> dict | None:
                 facts[c["ticket"].strip()] = {k: c.get(k) for k in RECORD_FIELDS}
     try:
         version = _text(raw.get("release"), "the release version", required=True)
-        return make_story(version, facts, raw, reading=True)
+        return make_story(version, facts, raw, reading=True, source_texts=source_texts)
     except StoryInvalid:
         return None
 

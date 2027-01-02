@@ -236,14 +236,22 @@ def test_release_path_fake_model_draft_rules_correction_then_page(client, auth, 
     from app.models import Project
     from app.services import instance_update
 
-    r = client.post("/api/items", json={"title": "held ticket", "project_id": proj}, headers=auth)
-    assert r.status_code in (200, 201), r.text
-    held = r.json()["id"]
+    from app.models import Item
+    from tests.test_releases import A, _post, _task
+
+    held = _task(client, auth, proj, db, "held ticket", commit=A)
+    item = db.query(Item).filter(Item.project_id == proj, Item.title == "held ticket").one()
+    item.description = "Search took 9 ms and now takes 2 ms"
+    db.commit()
+    assert _post(client, auth, proj, tag="v", version="v").status_code == 201
+    db.expire_all()
     assert db.get(Project, proj).tag
     facts = {held: {"model": "sonnet", "send_backs": 1, "prd": None}}
 
     def fake_model(corrected: bool) -> dict:
-        source = [{"claim": "how_it_helps", "kind": "ticket", "ref": held}] if corrected else []
+        source = ([{"claim": "how_it_helps", "kind": "ticket", "ref": held},
+                   {"claim": "what_changed", "kind": "ticket", "ref": held}]
+                  if corrected else [])
         return {"format_version": 1, "cards": [
             {"ticket": held, "group": "Better", "title": "Faster", "what_changed": "x",
              "how_it_helps": "y", "large": True, "order": 1, "sources": source,
@@ -257,3 +265,6 @@ def test_release_path_fake_model_draft_rules_correction_then_page(client, auth, 
     assert body["state"] == "present" and body["linked"] is True
     card = body["story"]["cards"][0]
     assert card["ticket"] == held and card["send_backs"] == 1 and card["model"] == "sonnet"
+    monkeypatch.setattr(instance_update, "fetch_story", lambda tag: {**story, "cards": [
+        {**story["cards"][0], "what_changed": "Now 42 pages"}]})
+    assert client.get("/api/platform/release-story/v", headers=auth).json()["state"] == "none"

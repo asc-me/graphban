@@ -600,8 +600,10 @@ its place; a command is shown to copy. A picture's values may carry `measured_by
 
 ### The rules a draft must pass: sources and numbers
 
-`backend/app/services/release_story_rules.py`; `make_story(..., source_texts=...)` runs it. Graphban
-checks these itself; the model never judges its own draft.
+`backend/app/services/release_story_rules.py`. Graphban checks these itself; the model never
+judges its own draft. `draft_cards` runs the checks on each model card (a failing batch is
+retried, then plain-carded). `save_story` refuses a draft that fails them. When this server
+holds the release, reading the story for the page runs the same checks.
 
 - Every claim (what changed, how it helps) names a source of that claim, and the source exists: a
   ticket in this release, its evidence, or its PRD section.
