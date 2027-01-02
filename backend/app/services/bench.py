@@ -288,7 +288,19 @@ def _rollups(outcomes: list[dict]) -> dict:
     """
     out: dict[str, dict] = {}
     seen: dict[str, dict[str, list[bool]]] = {}
+    planned: list[dict] = []
+    planner_tasks: set[str] = set()
+    planner_excluded = 0
     for o in outcomes:
+        if o.get("kind") == "planner":
+            if o["outcome"] in PLUMBING:
+                planner_excluded += 1
+            else:
+                # No plan (no branch, timed out, unreadable) still counts against the model:
+                # all four numbers are 0, as for a build task that is not green.
+                planned.append(o.get("planner") or dict.fromkeys(PLANNER_KEYS, 0.0))
+                planner_tasks.add(o["task_id"])
+            continue
         leaves = o.get("leaves")
         claimed = o["capabilities"] or [UNCATEGORISED]
         for cap in [*claimed, *(leaf for leaf in leaves or {} if leaf not in claimed)]:
@@ -324,6 +336,12 @@ def _rollups(outcomes: list[dict]) -> dict:
             # Repeats: one run per task is the shape every older record has, and it is left bare.
             cell["runs"] = runs
             cell["mixed"] = sum(1 for v in per_task.values() if 0 < sum(v) < len(v))
+    if planned or planner_excluded:
+        # Each number is averaged on its own over the runs that scored a plan; no combined figure.
+        out[PLANNER_CELL] = {"n": len(planner_tasks), "runs": len(planned),
+                             "excluded": planner_excluded,
+                             **{k: round(sum(p[k] for p in planned) / len(planned), 4)
+                                for k in PLANNER_KEYS if planned}}
     return out
 
 
@@ -345,6 +363,33 @@ def g2_summary(scores: list[int]) -> dict:
 def cell_runs(roll: dict) -> int:
     """Scored runs of a rollup cell; a cell stored before repeats is one run per task."""
     return int(roll["runs"]) if "runs" in roll else int(roll.get("n", 0))
+
+
+#: The four planner numbers (GRPH-P175 D10). Mirror of `gbfleet.bench.planner.SCORE_KEYS`; the
+#: backend does not import gbfleet. Each stands alone: nothing here adds them together.
+PLANNER_KEYS = ("coverage", "files", "order", "size")
+#: The rollup cell planner runs are scored in. It is no capability leaf, and a planner run is
+#: in no other cell: it never counts in a build, size or Sonnet figure.
+PLANNER_CELL = "planner"
+
+
+def _planner_scores(task_id: str, raw) -> dict | None:
+    """The four numbers a planner run posted, each from 0 to 1, or None when it posted none
+    (no plan was scored). A number that is missing, out of range or not a number is refused,
+    so a field the server does not name is never silently dropped."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict) or set(raw) != set(PLANNER_KEYS):
+        raise AttemptRefused(
+            f"planner for {task_id} must carry exactly {list(PLANNER_KEYS)}", status=422)
+    out = {}
+    for k in PLANNER_KEYS:
+        v = raw[k]
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v <= 1:
+            raise AttemptRefused(f"planner {k} for {task_id} must be a number from 0 to 1",
+                                 status=422)
+        out[k] = float(v)
+    return out
 
 
 def _leaves(task_id: str, raw) -> dict | None:
@@ -477,6 +522,11 @@ def post_result(db: Session, *, project_id: str, body: dict) -> dict:
                     status=422)
             entry["kind"] = "review"
             entry["expect"] = o["expect"]
+        elif o.get("kind") == "planner":
+            entry["kind"] = "planner"
+            scores = _planner_scores(o["task_id"], o.get("planner"))
+            if scores is not None:
+                entry["planner"] = scores
         outcomes.append(entry)
     planned = body.get("planned")
     if planned is not None and (isinstance(planned, bool) or not isinstance(planned, int)

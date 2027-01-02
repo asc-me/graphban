@@ -2739,6 +2739,23 @@ class ReleaseRecord(BaseModel):
     commits: list[str] = Field(default_factory=list)
 
 
+class ReleaseDraftStart(BaseModel):
+    """`POST /api/projects/{id}/releases/{version}/draft` (GRPH-3779). `commits` are the commit
+    ids the release will hold, so a story can be drafted before the release is recorded.
+    `ticket` drafts one card again; `replace_edited` is the explicit yes to replace a card a
+    person edited."""
+
+    commits: list[str] = Field(default_factory=list)
+    ticket: str | None = None
+    replace_edited: bool = False
+
+
+class ReleaseDraftCard(BaseModel):
+    """`PUT /api/projects/{id}/releases/{version}/draft/card`: a person's version of one card."""
+
+    card: dict
+
+
 class AreaIn(BaseModel):
     """One area in a project's list (GRPH-3486)."""
     name: str

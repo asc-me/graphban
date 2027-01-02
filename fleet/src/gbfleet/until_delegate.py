@@ -1223,7 +1223,17 @@ def _holders_key(blocked: list[dict]) -> str:
 
 def _waiting(blocked: list[dict], *, repeat: int = 0) -> str:
     """What a person needs to decide whether to wait: who holds it, and for how long."""
-    holders = sorted({h for c in blocked for h in (c.get("held_by") or [])})
+    holders = {h for c in blocked for h in (c.get("held_by") or [])}
+    if sched.OWN_SEAT in holders:
+        # GRPH-3798. `drain-seat` is the drain itself; the seat holding the file is named
+        # on the hold row, so the log says the actual agent, not an alias.
+        seats = {str(h.get("by")) for c in blocked
+                 if sched.OWN_SEAT in (c.get("held_by") or [])
+                 for h in c.get("held_because") or []
+                 if isinstance(h, dict) and h.get("by")}
+        if seats:
+            holders = (holders - {sched.OWN_SEAT}) | seats
+    holders = sorted(holders)
     waits = [c.get("free_in") for c in blocked if isinstance(c.get("free_in"), int)]
     soonest = min(waits) if waits else None
     # A REPEAT SAYS IT IS ONE. The countdown resets whenever a holder renews its lease, which
@@ -1572,6 +1582,11 @@ def _clusters(planner: Graphban, prd: str | None, line: str | None = None, *,
         # GRPH-2690. A drain takes only items that build in its repository.
         kw = {**kw, "repo": _wave_repo["repo"]}
     if scopes is not None:
+        # GRPH-3798. A server that takes the drain's scope union partitions only its own
+        # tickets (holding files for review tickets outside it); an older server ignores
+        # nothing and must not be sent the argument, so it keeps the old unscoped call.
+        if scopes and sched.scope_union_supported(planner):
+            kw = {**kw, "scopes": sched.scope_union(scopes)}
         raw = planner.call("collision_clusters", **kw)
         got = _lift_stale_review_holds(planner, raw)
         got = sched.arrange(planner, got, scopes, ours=ours, owner=owner, leased=leased)
@@ -3557,8 +3572,22 @@ def _wanted_workers(
 
 
 def _held_items(blocked: list[dict]) -> dict[str, str]:
-    """`{item: "held: ..."}` for every member of a held cluster (GRPH-2816)."""
-    return {str(i): "held: " + _waiting([c]) for c in blocked for i in c.get("items") or []}
+    """`{item: "held: ..."}` for every member of a held cluster (GRPH-2816).
+
+    GRPH-3798. A review or maintenance hold names the ready siblings it strips in
+    `held_because[].held`; they are ready tickets in scope too, so the cycle's log names
+    them and the ticket or seat holding them, not only the cluster's own members.
+    """
+    out: dict[str, str] = {}
+    for cluster in blocked:
+        why = "held: " + _waiting([cluster])
+        keys = [str(i) for i in cluster.get("items") or []]
+        for hold in cluster.get("held_because") or []:
+            if isinstance(hold, dict):
+                keys.extend(str(k) for k in (hold.get("held") or []) if k)
+        for key in keys:
+            out.setdefault(key, why)
+    return out
 
 
 #: The cap that bound a multi-scope drain's seat count, reported once per change (GRPH-817).

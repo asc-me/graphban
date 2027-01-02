@@ -64,6 +64,15 @@ python3 scripts/graphban_release.py next       # 2026.09.5
 python3 scripts/graphban_release.py stamp      # or stamp 2026.09.5
 ```
 
+`stamp` then asks Graphban to draft the release story (GRPH-3779): it prints how many
+tickets are done, shows progress, and ends with the draft's state (`ready`, `partial`,
+`stopped`, `timed_out` or `failed`). If the server cannot be reached it says so and the
+release goes on with plain notes. The draft runs on the server with the project's chat
+model; it can be stopped at any time and keeps the cards it has. Drafting the whole
+release again and stopping it part-way replaces only the cards written in that run; the
+others keep their earlier text. If the server restarts during a draft, the step ends with
+`failed` about a minute later and the cards written so far are kept.
+
 Commit on a branch from `origin/main`, open a PR, merge. Do not tag from the
 stamp commit if more work should ride on the cut — `publish` tags
 `origin/main` after merge.
