@@ -1,4 +1,4 @@
-"""The rules a release-story draft must pass: sources and numbers (GRPH-3758, P177).
+"""The rules a release-story draft must pass: sources and numbers (GRPH-3758, GRPH-3759, P177).
 
 Graphban checks these itself; the model never judges its own draft. A check answers "does the
 named source exist, and is every number in the source?" It does not judge whether a sentence is
@@ -161,7 +161,102 @@ def check_card(card: dict, texts: dict, records: set[float] | frozenset = frozen
     if _MEASURE.search(prose) and not said:
         problems.append(f"{t}: a measurement says who measured it and on what "
                         "(\"measured by ... on ...\")")
+    problems += _problem_text(card, texts)
     return problems
+
+
+# --- Security cards (GRPH-3759) ----------------------------------------------------------------
+#: A security card says what is better now, never what was wrong. Graphban catches only the
+#: plain case: a run of this many words copied from the ticket's problem description. A card
+#: that says the same thing in other words is the person's to catch.
+SHINGLE = 6
+_WORD = re.compile(r"[a-z0-9']+")
+_ACCESS = re.compile(r"\b(access|keys?|permissions?)\b", re.I)
+REMOVERS = ("owner", "admin")
+SECURITY_REMINDER = "Check that this card does not reveal the weakness or how it could be used."
+
+
+def _words(text: str) -> list[str]:
+    return _WORD.findall((text or "").lower())
+
+
+def problem_description(ticket_text: str) -> str:
+    """The ticket's text without its title line and its Acceptance section."""
+    out = []
+    for ln in (ticket_text or "").split("\n")[1:]:
+        if re.match(r"\s*#{1,6}\s*acceptance\b", ln, re.I):
+            break
+        out.append(ln)
+    return "\n".join(out)
+
+
+def is_security(card: dict, texts: dict) -> bool:
+    """Flagged by the ticket (marked security), the AI or a person."""
+    return bool(card.get("security")) or bool((texts.get(card["ticket"]) or {}).get("security"))
+
+
+def _problem_text(card: dict, texts: dict) -> list[str]:
+    if not is_security(card, texts):
+        return []
+    problem = _words(problem_description((texts.get(card["ticket"]) or {}).get("ticket") or ""))
+    have = {tuple(problem[i:i + SHINGLE]) for i in range(len(problem) - SHINGLE + 1)}
+    if not have:
+        return []
+    prose = _words(" ".join([card.get("title") or "", card.get("what_changed") or "",
+                             card.get("how_it_helps") or ""]))
+    if any(tuple(prose[i:i + SHINGLE]) in have for i in range(len(prose) - SHINGLE + 1)):
+        return [f"{card['ticket']}: a security card has text from the ticket's problem "
+                "description; say what is better now, not what was wrong"]
+    return []
+
+
+def flag_security(cards: list[dict], texts: dict) -> list[dict]:
+    """Set the flag on every card whose ticket is marked security. Never clears one."""
+    for c in cards:
+        if (texts.get(c["ticket"]) or {}).get("security"):
+            c["security"] = True
+    return cards
+
+
+def set_security(card: dict, flag: bool, *, by: str, role: str | None, is_ai: bool = False
+                 ) -> dict:
+    """Add or remove a card's security flag. The AI can add it, never remove it; only an owner
+    or admin can remove it, and who did is recorded. Removing clears the confirmation."""
+    if flag:
+        card["security"] = True
+        return card
+    if not card.get("security"):
+        return card
+    if is_ai or role not in REMOVERS:
+        raise story_svc.StoryInvalid("only an owner or admin can remove a security flag")
+    card.pop("security", None)
+    card.pop("security_confirmed", None)
+    card["security_removed_by"] = by
+    return card
+
+
+def confirm_security(card: dict) -> dict:
+    card["security_confirmed"] = True
+    return card
+
+
+def unflagged_mentions(cards: list[dict], texts: dict) -> list[str]:
+    """When nothing is flagged: tickets of unflagged cards that mention access, keys or
+    permissions. The approval screen lists them; each is confirmed before approving."""
+    if any(is_security(c, texts) for c in cards):
+        return []
+    return [c["ticket"] for c in cards
+            if _ACCESS.search((texts.get(c["ticket"]) or {}).get("ticket") or "")]
+
+
+def approval_blockers(cards: list[dict], texts: dict) -> list[str]:
+    """Why a page with these cards cannot be approved yet, for security cards only."""
+    out = [f"{c['ticket']}: confirm this security card. {SECURITY_REMINDER}"
+           for c in cards if is_security(c, texts) and not c.get("security_confirmed")]
+    by_key = {c["ticket"]: c for c in cards}
+    out += [f"{t}: its ticket mentions access, keys or permissions; confirm the card is fine"
+            for t in unflagged_mentions(cards, texts) if not by_key[t].get("security_confirmed")]
+    return out
 
 
 def check_story(cards: list[dict], texts: dict, records: set[float] | frozenset = frozenset()
@@ -179,6 +274,7 @@ def require(cards: list[dict], texts: dict, records: set[float] | frozenset = fr
 def mark_cards(cards: list[dict], texts: dict, records: set[float] | frozenset = frozenset()
                ) -> list[dict]:
     """Keep every card. A card that fails a rule carries the reasons; a clean card does not."""
+    flag_security(cards, texts)
     for c in cards:
         reasons = check_card(c, texts, records)
         if reasons:
@@ -202,6 +298,7 @@ def source_texts(items, section_text: dict[str, str] | None = None) -> dict[str,
                 ev.append(" ".join(str(v) for v in row.values() if v is not None))
         body = section_text.get(i.key)
         out[i.key] = {"ticket": f"{i.title}\n{i.description or ''}", "evidence": "\n".join(ev),
+                      "security": (i.severity or "") == "security",
                       "prd_section": body if body is not None else (i.prd_section or "")}
     return out
 

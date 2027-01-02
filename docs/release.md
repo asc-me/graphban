@@ -619,3 +619,20 @@ GRPH-3760. Reading an approved page checks the file's shape only.
   `measured_by` and `measured_on` in the picture's values.
 - A before/after picture needs a `before` and an `after` value that carry numbers from a source.
 - Whether a sentence is a fair reading of its source is the approver's judgment, not a rule.
+
+### The rules a draft must pass: security cards
+
+A card for a security fix says what is better now. It never says what was wrong or how it could
+be used. Graphban does not try to catch a card that describes the problem in other words: the
+person confirms every security card before approving the page, with a reminder to check that it
+does not reveal the weakness. The one thing Graphban does catch is text copied from the ticket's
+problem description (six words in a row); such a card is marked.
+
+- The rule applies to a card whose ticket is marked security, or that the AI or a person flags
+  (`security` on the card). The AI can add the flag, never remove it. Only an owner or admin can
+  remove it (`security_removed_by` records who), and removing it clears the confirmation.
+- A page with an unconfirmed security card (`security_confirmed`) can't be approved.
+- If nothing is flagged, the approval screen lists each unflagged card whose ticket mentions
+  access, keys or permissions, and the person confirms each before approving.
+- `release_story_rules.approval_blockers` returns what still blocks; wiring it into the approve
+  action is GRPH-3760.

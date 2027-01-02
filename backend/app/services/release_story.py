@@ -144,6 +144,15 @@ def _card(raw, facts: dict, reading: bool = False) -> dict:
         "try_it": _try_it(raw.get("try_it"), ticket, reading),
         "sources": sources,
     }
+    # Security flag, its confirmation and who removed it (GRPH-3759). Kept only when set, so a
+    # card with none round-trips unchanged.
+    if raw.get("security") is True:
+        card["security"] = True
+    if raw.get("security_confirmed") is True:
+        card["security_confirmed"] = True
+    removed = raw.get("security_removed_by")
+    if isinstance(removed, str) and removed.strip():
+        card["security_removed_by"] = removed.strip()
     reasons = raw.get("reasons")
     if reasons is not None:
         if not isinstance(reasons, list) or not all(isinstance(r, str) for r in reasons):

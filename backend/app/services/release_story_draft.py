@@ -153,7 +153,8 @@ def texts_from_entries(entries: list[dict]) -> dict[str, dict]:
             ev.append(str(n))
         out[e["ticket"]] = {"ticket": f"{e.get('title') or ''}\n{e.get('description') or ''}",
                             "evidence": "\n".join(ev),
-                            "prd_section": e.get("prd_section") or ""}
+                            "prd_section": e.get("prd_section") or "",
+                            "security": bool(e.get("security"))}
     return out
 
 
@@ -194,6 +195,7 @@ def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict,
         card = story_svc._card(c, facts)
         if card["ticket"] not in wanted or card["ticket"] in seen:
             raise story_svc.StoryInvalid(f"unexpected card for {card['ticket']}")
+        rules.flag_security([card], texts)
         problems = rules.check_card(card, texts, records)
         if problems:
             card["reasons"] = problems
