@@ -1188,6 +1188,8 @@ class _FakeUpdatePRs:
         # Non-empty: the open listing was not read. `open_prs` still returns [], which is
         # what the real function does on a failed read; `open_prs_read` says so.
         self.listing_error = ""
+        # Non-empty: the closed listing was not read (GRPH-3739).
+        self.closed_listing_error = ""
 
     def _remote_head(self, branch: str) -> str:
         done = subprocess.run(
@@ -1210,6 +1212,11 @@ class _FakeUpdatePRs:
         if self.listing_error:
             return None, self.listing_error
         return self.open_prs(repo), ""
+
+    def closed_prs_read(self, repo):
+        if self.closed_listing_error:
+            return None, self.closed_listing_error
+        return [dict(row) for row in self.prs if row.get("state") == "CLOSED"], ""
 
     def propose(self, repo, branch, base, **kw):
         from gbfleet import propose as propose_mod
@@ -1260,6 +1267,7 @@ class _FakeUpdatePRs:
 
         monkeypatch.setattr(propose_mod, "open_prs", self.open_prs)
         monkeypatch.setattr(propose_mod, "open_prs_read", self.open_prs_read)
+        monkeypatch.setattr(propose_mod, "closed_prs_read", self.closed_prs_read)
         monkeypatch.setattr(propose_mod, "view", self.view)
         if not real_proposal:
             monkeypatch.setattr(propose_mod, "propose", self.propose)
@@ -2478,6 +2486,214 @@ def test_a_person_closed_update_pr_stays_closed_and_a_new_target_opens_its_own(
     assert len(fake.prs) == 2 and fake.prs[0]["state"] == "CLOSED"
     assert fake.prs[1]["headRefName"] == third.branch
     assert third.url == fake.prs[1]["url"]
+
+
+def test_a_closed_update_pr_whose_branch_grew_to_a_newer_target_stays_declined(
+        monkeypatch, tmp_path):
+    """Case (1): the PR is on commit A's branch and its body names B; closing declines B."""
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON and len(fake.prs) == 1
+    branch = first.branch
+
+    _commit_file(target, "target-only.txt", "two\n", "target two")
+    look2 = _clean_look(monkeypatch, fork, target)
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.branch == branch and second.head != first.head
+    assert len(fake.prs) == 1
+    assert f"- Target commit: `{look2.target_commit}`" in fake.prs[0]["body"]
+
+    fake.prs[0]["state"] = "CLOSED"
+    fake.prs[0]["headRefOid"] = second.head
+    fake.merged.clear()
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert third.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert third.waiting_for_person is True and third.url == fake.prs[0]["url"]
+    assert "closed" in third.reason.lower()
+    assert len(fake.prs) == 1 and fake.merged == []
+
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look3 = _clean_look(monkeypatch, fork, target)
+    fourth = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look3,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert fourth.branch != branch
+    assert len(fake.prs) == 2 and fake.prs[0]["state"] == "CLOSED"
+    assert fake.prs[1]["headRefName"] == fourth.branch
+
+
+def test_a_closed_update_pr_whose_branch_was_deleted_stays_declined(monkeypatch, tmp_path):
+    """Case (2): GitHub allows deleting the branch after closing the update PR."""
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON and len(fake.prs) == 1
+    branch = first.branch
+    _git(fork, "push", "-q", "origin", f":refs/heads/{branch}")
+    assert fake._remote_head(branch) == ""
+
+    fake.prs[0]["state"] = "CLOSED"
+    fake.merged.clear()
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert second.waiting_for_person is True and second.url == fake.prs[0]["url"]
+    assert "closed" in second.reason.lower()
+    assert len(fake.prs) == 1 and fake.merged == []
+    assert fake._remote_head(branch) == ""
+
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look2 = _clean_look(monkeypatch, fork, target)
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert third.branch != branch
+    assert len(fake.prs) == 2 and fake.prs[0]["state"] == "CLOSED"
+    assert fake.prs[1]["headRefName"] == third.branch
+
+
+def test_a_closed_refreshed_update_pr_stays_declined_before_recovery_validation(
+        monkeypatch, tmp_path):
+    """Case (3): GRPH-3738 refreshed the open PR, then a person closed it."""
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON and len(fake.prs) == 1
+    branch = first.branch
+
+    _commit_file(fork, "fork-only.txt", "ours later\n", "our later work")
+    _git(fork, "push", "-q", "origin", "main")
+    main_now = _git(fork, "rev-parse", "HEAD")
+    look2 = _clean_look(monkeypatch, fork, target)
+    monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert second.head != first.head and len(fake.prs) == 1
+    parents = _git(fork, "rev-list", "--parents", "-n", "1", second.head).split()[1:]
+    assert set(parents) == {first.head, main_now}
+
+    fake.prs[0]["state"] = "CLOSED"
+    fake.prs[0]["headRefOid"] = second.head
+    fake.merged.clear()
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert third.status == upstream_sync.UPDATE_WAITING_PERSON
+    assert third.waiting_for_person is True and third.url == fake.prs[0]["url"]
+    assert "closed" in third.reason.lower()
+    assert len(fake.prs) == 1 and fake.merged == []
+
+    _commit_file(target, "target-only.txt", "three\n", "target three")
+    look3 = _clean_look(monkeypatch, fork, target)
+    fourth = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look3,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert fourth.branch != branch
+    assert len(fake.prs) == 2 and fake.prs[0]["state"] == "CLOSED"
+    assert fake.prs[1]["headRefName"] == fourth.branch
+
+
+def test_a_pushed_head_that_merged_our_branch_recovers_without_a_pr(monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    _commit_file(fork, "fork-only.txt", "ours later\n", "our later work")
+    _git(fork, "push", "-q", "origin", "main")
+    main_now = _git(fork, "rev-parse", "HEAD")
+    look2 = _clean_look(monkeypatch, fork, target)
+    monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    parents = _git(fork, "rev-list", "--parents", "-n", "1", second.head).split()[1:]
+    assert set(parents) == {first.head, main_now}
+
+    # No PR was ever opened: the update branch on origin has the GRPH-3738 chain head.
+    fake.prs.clear()
+    fake.proposed.clear()
+    fake.merged.clear()
+    third = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look2,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert third.status == upstream_sync.UPDATE_MERGED
+    assert third.head == second.head and third.branch == first.branch
+    assert len(fake.prs) == 1 and fake.prs[0]["headRefName"] == first.branch
+
+
+def test_an_unreadable_closed_listing_opens_nothing_and_says_so(monkeypatch, tmp_path):
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    look = _clean_look(monkeypatch, fork, target)
+    first = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=False), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert first.status == upstream_sync.UPDATE_WAITING_PERSON and len(fake.prs) == 1
+    fake.prs[0]["state"] = "CLOSED"
+    fake.merged.clear()
+    fake.closed_listing_error = "the closed PR listing could not be read"
+
+    second = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state",
+        setting=_fork_setting(auto_merge=True), look=look,
+        test_command="exit 0", log=lambda _line: None,
+    )
+    assert second.status == upstream_sync.UPDATE_FAILED
+    assert "could not be read" in second.reason
+    assert len(fake.prs) == 1 and len(fake.proposed) == 1 and fake.merged == []
 
 
 def test_noticing_runs_a_clean_update_for_a_new_target_commit(monkeypatch, tmp_path):

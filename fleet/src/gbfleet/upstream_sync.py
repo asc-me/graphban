@@ -1144,6 +1144,41 @@ def find_open_update_pr(repo_path: Path | str,
     return None, ""
 
 
+def _body_names_target(body: str, target_commit: str) -> bool:
+    """True when `body` has the exact target-commit line `_update_body` writes."""
+    wanted = f"- Target commit: `{target_commit}`"
+    return any(line.strip() == wanted for line in str(body or "").splitlines())
+
+
+def find_closed_update_pr(repo_path: Path | str, integration_branch: str,
+                          target_commit: str) -> tuple[dict | None, str]:
+    """`(closed update PR declined for target, why the listing was not read)`.
+
+    A person closing an update PR declines the target commit named in its body. That PR
+    can be on a branch named for an earlier target (the PR grew with a later commit) or
+    its branch may be gone, so closure is decided from the closed PRs themselves rather
+    than the branch name (GRPH-3739). A listing that was not read is not "no closed PR".
+    """
+    from . import propose as propose_mod
+
+    try:
+        rows, why = propose_mod.closed_prs_read(repo_path)
+    except Exception as exc:  # noqa: BLE001 — an unreadable list is not "open a sibling"
+        return None, f"the closed PR listing could not be read: {type(exc).__name__}"
+    if rows is None:
+        return None, why or "the closed PR listing could not be read"
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("state") or "").upper() != "CLOSED":
+            continue
+        if not is_our_update_pr(row, integration_branch):
+            continue
+        if _body_names_target(str(row.get("body") or ""), target_commit):
+            return row, ""
+    return None, ""
+
+
 def _fetch_update_head(repo_path: Path | str, branch: str, pr_head: str) -> str:
     """The existing update branch's head commit, locally or fetched from origin."""
     if pr_head and _commit(repo_path, pr_head):
@@ -1178,22 +1213,46 @@ def _update_merge_parents(repo_path: Path | str, head: str) -> list[str]:
     return [str(part) for part in parts[1:]]
 
 
+def _update_head_in_chain(repo_path: Path | str, head: str, target: str,
+                          integration_head: str, seen: frozenset[str] = frozenset()) -> bool:
+    """True when `head` is a merge of the target and our integration branch, or of a
+    previous such update head and our integration branch (GRPH-3738, GRPH-3739)."""
+    head = _commit(repo_path, head)
+    if not head or head in seen:
+        return False
+    seen = seen | {head}
+    parents = _update_merge_parents(repo_path, head)
+    if len(parents) != 2:
+        return False
+    first, second = (_commit(repo_path, p) for p in parents)
+    if not first or not second:
+        return False
+    for update_parent, other in ((first, second), (second, first)):
+        if update_parent == target and _is_ancestor(repo_path, other, integration_head) is True:
+            return True
+        if (_is_ancestor(repo_path, other, integration_head) is True
+                and _update_head_in_chain(
+                    repo_path, update_parent, target, integration_head, seen)):
+            return True
+    return False
+
+
 def _recoverable_update_head(repo_path: Path | str, head: str, target_commit: str,
                              integration_head: str) -> tuple[bool, str]:
-    """Whether `head` is the merge commit a previous pass pushed for this target commit.
+    """Whether `head` is a merge chain a previous pass pushed for this target commit.
 
-    It must be a two-parent merge whose second parent is `target_commit` and whose first
-    parent is in the integration branch's history. Anything else is not a head this update
-    may reuse, and the branch is left alone.
+    Each merge in the chain joins the target (or a previous update head) with a commit in
+    the integration branch's history, so a GRPH-3738 head that merged our moved branch
+    into the update is still recoverable. Anything else is not a head this update may
+    reuse, and the branch is left alone.
     """
     parents = _update_merge_parents(repo_path, head)
     if len(parents) != 2:
         return False, "does not hold a two-parent merge commit"
     target = _commit(repo_path, target_commit)
-    if not target or _commit(repo_path, parents[1]) != target:
+    if not target or not _update_head_in_chain(
+            repo_path, head, target, integration_head):
         return False, "its merge is not of this target commit"
-    if _is_ancestor(repo_path, parents[0], integration_head) is not True:
-        return False, "its first parent is not in the integration branch's history"
     return True, ""
 
 
@@ -1436,6 +1495,25 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         base_ref = previous_head
     else:
         branch = update_branch_name(target_commit)
+        # A person who closed this target's update PR declined it, whatever the branch is
+        # called or whether it still exists. Check that before validating a recovery head.
+        declined, closed_unread = find_closed_update_pr(
+            repo_path, integration_branch, target_commit)
+        if closed_unread:
+            return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                 reason=closed_unread)
+        if declined:
+            closed_branch = str(declined.get("headRefName") or "").strip()
+            closed_url = str(declined.get("url") or "").strip()
+            closed_number = declined.get("number")
+            label = f"#{closed_number} ({closed_url})" if closed_number else closed_url
+            return UpdateOutcome(
+                status=UPDATE_WAITING_PERSON, target_commit=target_commit,
+                branch=closed_branch or branch, url=closed_url,
+                head=str(declined.get("headRefOid") or "").strip(),
+                waiting_for_person=True,
+                reason=f"update PR {label} was closed; waiting for a person",
+            )
         # A previous pass may have pushed the branch and then stopped before the PR was
         # opened. Reuse that merge head instead of writing a new one that cannot fast-forward.
         origin_head = _origin_update_head(repo_path, branch)
@@ -1539,7 +1617,7 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             repo_path, branch, integration_branch, title=title, body=initial_body,
             head=head, draft=False,
         )
-        if opened.skipped and opened.url and "closed" in str(opened.reason or "").lower():
+        if getattr(opened, "declined", False) and opened.url:
             return UpdateOutcome(
                 status=UPDATE_WAITING_PERSON, target_commit=target_commit,
                 branch=branch, url=opened.url, head=head, waiting_for_person=True,

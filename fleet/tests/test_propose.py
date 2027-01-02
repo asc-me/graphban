@@ -145,6 +145,7 @@ def test_a_closed_update_pr_is_not_reopened_and_opens_no_sibling(gh, monkeypatch
         REPO, branch, "main", title="t", body="b", head=head, draft=False,
     )
     assert got.skipped and not got.ok and got.url == url
+    assert got.declined is True
     assert "closed" in got.reason.lower()
     assert not any(c[1:3] == ["pr", "reopen"] for c in fake.calls)
     assert not any(c[1:3] == ["pr", "create"] for c in fake.calls)

@@ -62,6 +62,10 @@ class Proposed:
     #: GRPH-3487. Which labels the PR is missing and why; "" when it carries them all.
     #: Never a reason the PR did not open.
     labels_note: str = ""
+    #: GRPH-3739. The update PR this proposal found had been closed by a person and was
+    #: left closed rather than reopened; callers wait for a person instead of opening a
+    #: sibling or merging the declined update.
+    declined: bool = False
 
 
 def find() -> str:
@@ -1156,6 +1160,33 @@ def open_prs(repo: Path) -> list[dict]:
     return rows or []
 
 
+_CLOSED_PR_FIELDS = (
+    "number,url,headRefName,headRefOid,baseRefName,isCrossRepository,state,body"
+)
+
+
+def closed_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
+    """`(rows, why unread)` for every closed PR in this repository.
+
+    Complete across pages: a caller deciding whether to open an update PR needs proof
+    that no closed PR of ours names the target commit (GRPH-3739). GitHub's `state=closed`
+    includes merged pulls; the caller filters on `state`. None is not "no closed PR".
+    """
+    try:
+        from . import github_budget
+
+        def _run(argv, timeout=120.0):
+            return _gh(repo, *argv[1:], timeout=timeout)
+
+        rows, line = github_budget.listing(
+            repo, "closed", _CLOSED_PR_FIELDS, None, run=_run)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return None, f"the closed PR listing could not be read: {exc}"[:200]
+    if rows is None:
+        return None, (line or "the closed PR listing could not be read")[:200]
+    return rows, ""
+
+
 def open_prs_stored(repo: Path) -> tuple[list[dict], str]:
     """`(rows, version)`: the open PRs as this host's drains last read them (GRPH-3488).
 
@@ -1488,6 +1519,7 @@ def propose(repo: Path, branch: str, base: str, *, title: str, body: str,
                     return Proposed(
                         branch=branch, url=url, skipped=True,
                         reason=f"update PR #{number} was closed; waiting for a person",
+                        declined=True,
                     )
                 # GRPH-1452: a PR closed as superseded, whose branch has since moved,
                 # is reopened here. Leaving it closed is "already has closed PR; not

@@ -440,9 +440,13 @@ def _project(rows: list, fields: str) -> list[dict]:
 
 
 def _keep(row: dict, kind: str) -> bool:
-    if kind != "merged" or not _rest_row(row):
+    if not _rest_row(row):
         return True
-    return bool(row.get("merged_at"))
+    if kind == "merged":
+        return bool(row.get("merged_at"))
+    if kind == "closed":
+        return not row.get("merged_at")
+    return True
 
 
 def _enough(rows: list, kind: str, limit: int) -> bool:
@@ -456,7 +460,7 @@ def _enough(rows: list, kind: str, limit: int) -> bool:
 def _endpoint(kind: str, page: int) -> str:
     # REST has no state=merged. Merged pulls are closed pulls with merged_at set.
     # sort=updated so a page-1 304 means nothing in the listing was updated.
-    state = {"merged": "closed", "open": "open"}.get(kind, "all")
+    state = {"merged": "closed", "closed": "closed", "open": "open"}.get(kind, "all")
     return (
         f"repos/{{owner}}/{{repo}}/pulls?state={state}"
         f"&per_page={PER_PAGE}&page={page}&sort=updated&direction=desc"
@@ -672,8 +676,9 @@ def listing(repo, kind: str, fields: str, limit: int | None, *, run, timeout: fl
     a cached listing returns those rows and does not fetch again. A 304 with nothing
     cached (the cache was dropped) fetches the listing in full.
 
-    For open PRs, limit=None requires the whole listing within MAX_PAGES. A caller
-    deciding whether to open a PR needs proof that there is no next page (GRPH-3562).
+    For open or closed PRs, limit=None requires the whole listing within MAX_PAGES. A
+    caller deciding whether to open a PR needs proof that there is no next page
+    (GRPH-3562, GRPH-3739).
 
     When page 1 changed (GRPH-3384): `merged` and `all` rows never leave their listing, so
     a page 1 that reaches a row already known is laid over the cached rows and no later
@@ -684,8 +689,8 @@ def listing(repo, kind: str, fields: str, limit: int | None, *, run, timeout: fl
 
     require_complete = limit is None
     if require_complete:
-        if kind != "open":
-            raise ValueError("a complete listing is only supported for open PRs")
+        if kind not in ("open", "closed"):
+            raise ValueError("a complete listing is only supported for open or closed PRs")
         limit = MAX_PAGES * PER_PAGE
     # A 304 for a drain's bounded view cannot prove that it reached the last page.
     cache_kind = "open:complete" if require_complete else kind
@@ -736,7 +741,7 @@ def listing(repo, kind: str, fields: str, limit: int | None, *, run, timeout: fl
             rows.extend(nxt.rows)
             more = nxt.more and (require_complete or (full and not _enough(rows, kind, limit)))
     if require_complete and (page.bare or more or len(rows) > limit):
-        return None, "the open PR listing is incomplete"
+        return None, f"the {kind} PR listing is incomplete"
     kept = [row for row in rows if isinstance(row, dict) and _keep(row, kind)]
     if len(kept) > limit:
         kept = kept[:limit]
