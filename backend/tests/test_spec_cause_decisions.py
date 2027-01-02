@@ -223,3 +223,63 @@ def test_an_open_or_confirmed_cause_does_not_block_accept_approve_or_sign_off(
                                 evidence=[{"kind": "test", "detail": "ok",
                                            "passed": 1, "failed": 0}])
     assert signed.status == "done"
+
+
+# ── GRPH-3735: file as a PRD gap ────────────────────────────────────────────
+
+def _confirm(client, auth, gap):
+    r = client.post("/api/specs/causes/decide", headers=auth, json=gap | {"decision": "confirmed"})
+    assert r.status_code == 200, r.text
+
+
+def test_a_prd_gap_on_an_open_prd_is_a_ticket_on_its_section(client, auth, key, proj, db, gap):
+    assert _trail(db, proj)["possible_cause"]["tag"] == "Possible PRD gap"
+    assert client.post("/api/specs/causes/file-prd", headers={"X-API-Key": key},
+                       json=gap).status_code == 401
+    assert client.post("/api/specs/causes/file-prd", headers=auth, json=gap).status_code == 422
+    _confirm(client, auth, gap)
+    r = client.post("/api/specs/causes/file-prd", headers=auth, json=gap)
+    assert r.status_code == 200 and r.json()["filed"] is True, r.text
+    item = db.get(Item, r.json()["item_id"])
+    assert item.prd_section == "The web" and item.prd_id == "GRPH-P1" and not item.line_id
+    assert "app:web" in item.description
+    again = client.post("/api/specs/causes/file-prd", headers=auth, json=gap)
+    assert again.json()["item_id"] == item.id
+
+
+def test_a_prd_gap_on_a_closed_prd_is_a_fix_on_the_maintenance_line(
+        client, auth, key, proj, db, gap):
+    from app.models import Prd
+
+    db.add(Line(id="LINE-1", project_id=proj, number=1, title="Maintenance"))
+    db.get(Prd, (proj, "GRPH-P1")).status = "closed"
+    db.commit()
+    _confirm(client, auth, gap)
+    r = client.post("/api/specs/causes/file-prd", headers=auth, json=gap)
+    assert r.status_code == 200 and r.json()["closed"] is True, r.text
+    item = db.get(Item, r.json()["item_id"])
+    assert item.kind == "fix" and item.line_id == "LINE-1" and not item.prd_id
+    assert r.json()["prd"] in item.title and "closed" in item.description
+
+
+def test_the_trail_names_the_prd_by_the_id_people_see(db, proj, gap):
+    from app.models import Prd
+
+    t = _trail(db, proj)
+    shown = db.get(Prd, (proj, "GRPH-P1")).key
+    assert t["prd_section"]["prd_key"] == shown
+
+
+def test_a_prd_whose_stored_and_shown_ids_differ_is_named_by_the_shown_one(db, proj, gap):
+    from app.models import Prd, PrdVersion
+
+    db.add(Prd(id="PRD-176", project_id=proj, number=176, title="q", body="## The web\n\nx\n"))
+    db.add(PrdVersion(prd_id="PRD-176", project_id=proj, version="1.0",
+                      body="## The web\n\nAdd a web.\n"))
+    item = db.get(Item, _trail(db, proj)["tickets"][0]["id"])
+    item.prd_id = "PRD-176"
+    db.commit()
+    shown = db.get(Prd, (proj, "PRD-176")).key
+    step = _trail(db, proj)["prd_section"]
+    assert step["prd_id"] == "PRD-176" and step["prd_key"] == shown != "PRD-176"
+    assert shown in causes._trail_text(_trail(db, proj))

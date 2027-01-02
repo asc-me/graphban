@@ -156,18 +156,22 @@ def _prd_step(db: Session, item: Item) -> dict:
 
     if not item.prd_id or not item.prd_section:
         return {"recorded": False, "reason": "the ticket names no PRD section"}
+    prd = prds_svc.get_prd(db, item.prd_id, project_ids=[item.project_id])
+    # People see `GRPH-P176`, never the stored `PRD-176`.
+    shown = prd.key if prd else item.prd_id
     version = item.baseline_at_claim
     if not version:
-        return {"recorded": False, "prd_id": item.prd_id, "section": item.prd_section,
+        return {"recorded": False, "prd_id": item.prd_id, "prd_key": shown,
+                "section": item.prd_section,
                 "reason": "the version the ticket was built from was not recorded"}
     row = db.scalars(select(PrdVersion).where(PrdVersion.prd_id == item.prd_id,
                                               PrdVersion.version == version)).first()
     body = prds_svc.section_bodies(row.body or "").get(item.prd_section) if row else None
     if body is None:
-        return {"recorded": False, "prd_id": item.prd_id, "section": item.prd_section,
-                "version": version, "reason": "that section is not in the recorded version"}
-    return {"recorded": True, "prd_id": item.prd_id, "section": item.prd_section,
-            "version": version, "text": body}
+        return {"recorded": False, "prd_id": item.prd_id, "prd_key": shown,
+                "section": item.prd_section, "version": version, "reason": "that section is not in the recorded version"}
+    return {"recorded": True, "prd_id": item.prd_id, "prd_key": shown,
+            "section": item.prd_section, "version": version, "text": body}
 
 
 def _instructions_step(db: Session, item: Item) -> dict:
@@ -520,13 +524,15 @@ def decide_cause(db: Session, project_id: str, kind: str, key: str, decision: st
     return _find(db, project_id, kind, key)
 
 
-def _confirmed(db: Session, project_id: str, kind: str, key: str, cause: str) -> tuple[dict, SpecCauseDecision]:
+def _confirmed(db: Session, project_id: str, kind: str, key: str, cause) -> tuple[dict, SpecCauseDecision]:
     from app import errors
 
     t = _find(db, project_id, kind, key)
     d = t["decision"]
-    if t["possible_cause"]["cause"] != cause:
-        raise errors.Validation("this gap's possible cause is not a prompt issue")
+    allowed = (cause,) if isinstance(cause, str) else tuple(cause)
+    if t["possible_cause"]["cause"] not in allowed:
+        raise errors.Validation("this gap's possible cause is not "
+                                + ("a prompt issue" if allowed == (PROMPT_ISSUE,) else "a PRD gap"))
     if not d or d["decision"] != CONFIRMED or not d["current"]:
         raise errors.Validation("no person has confirmed this cause for its current trail")
     row = db.scalars(select(SpecCauseDecision).where(
@@ -541,7 +547,7 @@ def _trail_text(t: dict) -> str:
     lines += [f"Ticket: {x['id']} {x['title']}" for x in t["tickets"]]
     prd = t.get("prd_section") or {}
     if prd.get("recorded"):
-        lines.append(f"PRD section: {prd['prd_id']} / {prd['section']} v{prd['version']}")
+        lines.append(f"PRD section: {prd.get('prd_key') or prd['prd_id']} / {prd['section']} v{prd['version']}")
     ins = t.get("instructions") or {}
     if ins.get("recorded"):
         lines.append(f"Instructions: delegation {ins['delegation_id']} ({ins['hash'][:12]})")
@@ -622,3 +628,46 @@ def send_report(db: Session, project_id: str, kind: str, key: str, person: str, 
     row.reported_request_id = str(rid or "sent")
     db.commit()
     return {"sent": True, "request_id": rid}
+
+
+def file_prd_gap(db: Session, project_id: str, kind: str, key: str, person: str) -> dict:
+    """File a confirmed PRD gap (GRPH-3735). On an open PRD it is a ticket on the section the
+    trail names; on a closed PRD, which takes no new work, a fix on the project's maintenance
+    line that names the PRD. Refused for a cause no person has confirmed. Commits."""
+    from app import errors
+    from app.services import items as items_svc
+    from app.services import prds as prds_svc
+
+    if not (person or "").startswith("user:"):
+        raise errors.Validation("only a signed-in person can file a cause")
+    t, row = _confirmed(db, project_id, kind, key, (PRD_GAP_LEFT_OUT, PRD_GAP_LOST_IN_SPLIT))
+    if row.filed_item_id:
+        return {"filed": True, "item_id": row.filed_item_id}
+    prd = t.get("prd_section") or {}
+    if not prd.get("prd_id") or not prd.get("section"):
+        raise errors.Validation("the trail names no PRD section to file the gap on")
+    found = prds_svc.get_prd(db, prd["prd_id"], project_ids=[project_id])
+    if found is None:
+        raise errors.NotFound("the PRD in the trail is not in this project")
+    shown = found.key
+    title = f"PRD gap: {key} is not asked for in {prd['section']}"
+    body = _trail_text(t)
+    closed = found.status == "closed"
+    if closed:
+        line_id, _ = items_svc.default_maintenance_line(
+            db, kind="fix", explicit_kind=True, agent_create=False, prd_id=None, line_id=None,
+            project_id=project_id)
+        if not line_id:
+            raise errors.Validation("the project has no maintenance line to file a fix on")
+        it = items_svc.create_item(
+            db, title=f"{title} ({shown} is closed)", description=f"{body}\nPRD: {shown} (closed)",
+            tags=["prd-gap"], project_id=project_id, kind="fix", line_id=line_id,
+            submitted_by=person, commit=False)
+    else:
+        it = items_svc.create_item(
+            db, title=title, description=body, tags=["prd-gap"], project_id=project_id,
+            kind="feature", prd_id=found.id, prd_section=prd["section"],
+            submitted_by=person, commit=False)
+    row.filed_item_id = it.id
+    db.commit()
+    return {"filed": True, "item_id": it.id, "prd": shown, "closed": closed}
