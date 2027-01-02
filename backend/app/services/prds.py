@@ -5415,6 +5415,87 @@ def _section_marker(body: str) -> str | None:
     return None
 
 
+def _strip_section_markers(body: str) -> str:
+    """`body` without its real `<!-- buildable -->` / `<!-- framing -->` declarations.
+
+    GRPH-3747. A marker is an HTML comment above the work, not part of it. Read as a
+    paragraph, it made `_top_bullets` see a first line that is not a bullet and gave a
+    list-only section one piece (the marker), so an oversized section with no sub-heading
+    was refused. Quoted in inline code or a fenced block it is an example and stays text;
+    the token scan is the same one `_section_marker` uses, so the two never disagree.
+    """
+    if not body or ("<!--" not in body):
+        return body or ""
+    lines = body.split("\n")
+    line_offsets = []
+    offset = 0
+    for line in lines:
+        line_offsets.append(offset)
+        offset += len(line) + 1
+    blocks: list[list[str]] = [[]]
+    where: list[list[int]] = [[]]
+    quoted = 0
+    para = False
+    at = 0
+    while at < len(lines):
+        depth, item, content = _marker_line(lines[at])
+        index = at
+        at += 1
+        opened = _MARKER_FENCE.match(content)
+        if opened:
+            at = _fence_end(lines, at, opened.group("fence"), depth)
+            blocks.append([])
+            where.append([])
+            quoted, para = depth, False
+            continue
+        starts_block = item or depth > quoted or (depth < quoted and not para)
+        if not starts_block and _BLOCK_START.match(content):
+            starts_block = not (_HTML_BLOCK_LINE.match(content)
+                                and _span_closes_on(blocks[-1], content))
+        if starts_block:
+            blocks.append([])
+            where.append([])
+            quoted = depth
+        blocks[-1].append(content)
+        where[-1].append(index)
+        para = bool(content.strip()) and not _HEADING_LINE.match(content)
+    ranges: list[tuple[int, int]] = []
+    for contents, indices in zip(blocks, where):
+        if not contents:
+            continue
+        chars: list[str] = []
+        origin: list[int] = []
+        for position, (content, index) in enumerate(zip(contents, indices)):
+            base = (line_offsets[index]
+                    + (len(lines[index]) - len(content)))
+            chars.append(content)
+            origin.extend(range(base, base + len(content)))
+            if position < len(contents) - 1:
+                chars.append("\n")
+                origin.append(base + len(content))
+        block = "".join(chars)
+        pos = 0
+        while token := _MARKER_TOKEN.search(block, pos):
+            pos = token.end()
+            if comment := token.group("comment"):
+                if _FRAMING_MARKER.search(comment) or _BUILDABLE_MARKER.search(comment):
+                    ranges.append((origin[token.start()], origin[token.end() - 1] + 1))
+            elif ticks := token.group("ticks"):
+                closer = re.compile(rf"(?<!`){ticks}(?!`)").search(block, pos)
+                if closer:
+                    pos = closer.end()
+    if not ranges:
+        return body
+    out: list[str] = []
+    last = 0
+    for start, end in sorted(ranges):
+        if start >= last:
+            out.append(body[last:start])
+            last = end
+    out.append(body[last:])
+    return "".join(out)
+
+
 def classify_section(title: str, body: str = "") -> tuple[bool, str]:
     """Is this section work to build? Returns `(implementable, basis)`.
 
@@ -11979,6 +12060,7 @@ def section_groups(text: str) -> list[tuple[str, str]]:
     cut out of the body it named. A bold item nested inside a piece's own item is part
     of that piece, not a piece of its own.
     """
+    text = _strip_section_markers(text or "")
     groups: list[tuple[str, list[str]]] = [("", [])]
     target = groups[0][1]
     # Indentation of the list item that opened the current piece; None when the piece
@@ -12104,7 +12186,7 @@ def _top_bullets(text: str) -> list[str]:
     Fewer than two bullets is `[]`. A numbered list is not split: its points are the
     ordered rules of one flow (GRPH-P143 "Spawning through a review hold").
     """
-    lines = (text or "").splitlines()
+    lines = _strip_section_markers(text or "").splitlines()
     if not lines or not _BULLET.match(lines[0]):
         return []
     bullets: list[list[str]] = []
@@ -12265,9 +12347,10 @@ def place_by_command(clauses: list[str], pieces: list[tuple[str, str]],
 def _paragraphs(text: str) -> list[str]:
     """The paragraphs of a section as `paragraph_pieces` cuts them, with no refusal for an
     inline `Acceptance:` list: there it is one more paragraph (GRPH-2459 counts them)."""
+    text = _strip_section_markers(text or "")
     blocks: list[list[str]] = [[]]
     in_fence = False
-    for line in (text or "").splitlines():
+    for line in text.splitlines():
         if line.strip().startswith("```"):
             in_fence = not in_fence
         if not line.strip() and not in_fence:
