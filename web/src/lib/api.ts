@@ -1773,6 +1773,18 @@ export const api = {
   /** A live spec's Evidence tab (GRPH-3464). Reads only. */
   specDesignEvidence: (projectId: string, slug: string) =>
     request<SpecDesignEvidence>(`/specs/${encodeURIComponent(slug)}/evidence?project_id=${encodeURIComponent(projectId)}`),
+  /** The trails and the causes nobody has decided (GRPH-3736). Reads only. */
+  specCauses: (projectId: string) =>
+    request<SpecCauses>(`/specs/causes?project_id=${encodeURIComponent(projectId)}`),
+  /** Confirm a cause, or say "That's not the cause" — a signed-in person only (GRPH-3736). */
+  specCauseDecide: (projectId: string, gap: { kind: string; key: string }, decision: "confirmed" | "rejected") =>
+    request<unknown>(`/specs/causes/decide`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, decision }) }),
+  /** File a confirmed prompt issue; with a report offered it returns `{filed:false, report_offer}` unless `local`. */
+  specCauseFile: (projectId: string, gap: { kind: string; key: string }, local = false) =>
+    request<{ filed: boolean; item_id?: string; report_offer?: SpecCauseReportOffer }>(`/specs/causes/file`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, local }) }),
+  /** Send the report the person read to Graphban, with exactly the text given. */
+  specCauseReport: (projectId: string, gap: { kind: string; key: string }, title: string, detail: string) =>
+    request<{ sent: boolean; request_id?: string }>(`/specs/causes/report`, { method: "POST", body: JSON.stringify({ project_id: projectId, ...gap, title, detail }) }),
   /** The counts the console is sent, and each live spec's things to do (GRPH-3464). */
   specDesignSummary: (projectId: string) =>
     request<SpecDesignSummary>(`/specs/design-summary?project_id=${encodeURIComponent(projectId)}`),
@@ -3199,6 +3211,46 @@ export interface SpecDesignEvidence {
   todo: SpecTodo[];
   todo_count: number;
   blocking: boolean;
+  /** Possible causes of the gaps, with their trails (GRPH-3736). Absent on an older server. */
+  causes?: SpecCause[];
+}
+
+export interface SpecCauseDecision {
+  decision: "confirmed" | "rejected";
+  by: string;
+  current: boolean;
+  at: string | null;
+  filed_item_id: string | null;
+  reported_request_id: string | null;
+}
+
+export interface SpecCauseReportOffer { component: string; type: string; title: string; detail: string }
+
+/** One possible cause with its trail (GRPH-3736). Only a possible cause until a person confirms it. */
+export interface SpecCause {
+  gap: { kind: "part" | "connection"; key: string };
+  need: "spec" | "label";
+  cause: string;
+  tag: "Possible PRD gap" | "Possible prompt issue";
+  possible: true;
+  confirmed: boolean;
+  trail_hash: string;
+  decision: SpecCauseDecision | null;
+  report_offer: SpecCauseReportOffer | null;
+  trail: {
+    status: string;
+    range: { from: string; to: string } | null;
+    tickets: { id: string; title: string }[];
+    prd_section: { recorded: boolean; prd_id?: string; section?: string; version?: string; reason?: string } | null;
+    instructions: { recorded: boolean; delegation_id?: string; hash?: string; reason?: string; skills?: Record<string, string | null> } | null;
+    missing: string[];
+  };
+}
+
+/** `GET /specs/causes`: each gap's trail and the causes nobody has decided (GRPH-3736). */
+export interface SpecCauses {
+  counts: { trails: number; with_missing_step: number; undecided: number; rejected: number } & Record<string, unknown>;
+  undecided: { gap: { kind: string; key: string }; tag: string; label: string; tickets: { id: string; title: string }[] }[];
 }
 
 /** Security review as the Evidence tab shows it (GRPH-3464). */

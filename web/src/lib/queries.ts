@@ -807,6 +807,31 @@ export function useSpecDesignSummary(projectId?: string) {
   });
 }
 
+/** The causes nobody has decided, for the Specs page (GRPH-3736). */
+export function useSpecCauses(projectId?: string) {
+  return useQuery({
+    queryKey: ["spec-causes", projectId ?? ""] as const,
+    queryFn: () => api.specCauses(projectId!),
+    enabled: !!projectId,
+    retry: false,
+  });
+}
+
+/** A person's answers on a possible cause: confirm, reject, file, report (GRPH-3736). */
+export function useSpecCauseActions(projectId: string) {
+  const qc = useQueryClient();
+  const done = () => {
+    qc.invalidateQueries({ queryKey: ["spec-design-evidence", projectId] });
+    qc.invalidateQueries({ queryKey: ["spec-causes", projectId] });
+  };
+  const gapOf = (g: { kind: string; key: string }) => ({ kind: g.kind, key: g.key });
+  return {
+    decide: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; decision: "confirmed" | "rejected" }) => api.specCauseDecide(projectId, gapOf(v.gap), v.decision), onSuccess: done }),
+    file: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; local?: boolean }) => api.specCauseFile(projectId, gapOf(v.gap), v.local), onSuccess: done }),
+    report: useMutation({ mutationFn: (v: { gap: { kind: string; key: string }; title: string; detail: string }) => api.specCauseReport(projectId, gapOf(v.gap), v.title, v.detail), onSuccess: done }),
+  };
+}
+
 /** "Still correct": a person records it against a commit. Makes no version. */
 export function useSpecReview(projectId: string, slug: string) {
   const qc = useQueryClient();
