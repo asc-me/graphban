@@ -542,16 +542,46 @@ def clusters_for_project(db: Session, project_id: str | None, status: str | None
                          lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
                          prd_id: str | None = None,
                          line_id: str | None = None,
-                         repo: str | None = None) -> list[dict]:
+                         repo: str | None = None,
+                         *, scopes: tuple[list[str], list[str]] | None = None) -> list[dict]:
     """Builder clusters for callers that do not need the planner's framing ids."""
-    clusters, _ = project_divvy(db, project_id, status, lease_seconds, prd_id, line_id, repo)
+    clusters, _ = project_divvy(db, project_id, status, lease_seconds, prd_id, line_id, repo,
+                                scopes=scopes)
     return clusters
+
+
+def _scoped_clusters(clusters: list[dict], in_scope: list[Item]) -> list[dict]:
+    """`clusters` restricted to the in-scope items, keeping holds from other scopes.
+
+    A review cluster outside the scopes can strip an in-scope sibling from its cluster by a
+    hard hold. That sibling is named on the review row's `held` list; keep it in the returned
+    cluster so the drain still sees the ticket and who holds it (GRPH-3798).
+    """
+    ids = {it.id for it in in_scope}
+    keys = {it.key for it in in_scope}
+    key_to_id = {it.key: it.id for it in in_scope}
+    out: list[dict] = []
+    for cluster in clusters:
+        items = [i for i in cluster.get("items") or [] if isinstance(i, str)]
+        kept = [i for i in items if i in ids]
+        if "review" in (cluster.get("held_by") or []):
+            held_keys = {str(k) for h in cluster.get("held_because") or []
+                         if isinstance(h, dict) for k in (h.get("held") or [])}
+            for key in sorted(held_keys & keys):
+                stored = key_to_id.get(key)
+                if stored and stored not in kept:
+                    kept.append(stored)
+        if kept:
+            out.append({**cluster, "items": kept})
+    return out
 
 
 def project_divvy(db: Session, project_id: str | None, status: str | None = None,
                   lease_seconds: int = items_svc.DEFAULT_LEASE_SECONDS,
                   prd_id: str | None = None, line_id: str | None = None,
-                  repo: str | None = None) -> tuple[list[dict], set[str]]:
+                  repo: str | None = None, *,
+                  scopes: tuple[list[str], list[str]] | None = None
+                  ) -> tuple[list[dict], set[str]]:
     """Return builder clusters and the planner's framing ids from one open-item read.
 
     The default pool includes everything an agent could actually take right now.
@@ -579,14 +609,25 @@ def project_divvy(db: Session, project_id: str | None, status: str | None = None
     # API time.
     open_items = items_svc.list_items(db, project_id=project_id, open_only=True, light=True)
     ctx = prio.context(db, project_id, open_only=True, items=open_items)
+    scope_sets = ((set(scopes[0]), set(scopes[1])) if scopes is not None else None)
+
+    def matches_scope(it: Item) -> bool:
+        if scope_sets is None:
+            return True
+        prds, lines = scope_sets
+        return bool((it.prd_id and it.prd_id in prds)
+                    or (it.line_id and it.line_id in lines))
 
     # Scope both answers before partitioning. Status selects the builder pool only:
     # the planner needs all unclaimed framing tickets on this PRD, line or repository.
     def in_scope(items: list[Item]) -> list[Item]:
-        if prd_id:
-            items = [it for it in items if it.prd_id == prd_id]
-        if line_id:
-            items = [it for it in items if it.line_id == line_id]
+        if scope_sets is not None:
+            items = [it for it in items if matches_scope(it)]
+        else:
+            if prd_id:
+                items = [it for it in items if it.prd_id == prd_id]
+            if line_id:
+                items = [it for it in items if it.line_id == line_id]
         if repo:
             repos = items_svc.project_repos(db, items)
             items = [it for it in items if items_svc.builds_in(db, it, repo, repos)]
@@ -602,6 +643,18 @@ def project_divvy(db: Session, project_id: str | None, status: str | None = None
         # A blank status lists all items, including done ones absent from open_items.
         pool = in_scope(items_svc.list_items(db, project_id=project_id, status=status, light=True))
     pool = [it for it in pool if it.id not in framing]
+    if scope_sets is not None and status is None and any(scope_sets):
+        # GRPH-3798. A ready ticket outside the drain's scopes must not chain the drain's
+        # own tickets into one cluster. Review holds stay in the partition even outside the
+        # scopes: an item in review still holds its files back as it does today.
+        base = open_items
+        if repo:
+            repos = items_svc.project_repos(db, base)
+            base = [it for it in base if items_svc.builds_in(db, it, repo, repos)]
+        have = {it.id for it in pool}
+        pool = pool + [it for it in base if it.status == "review"
+                       and it.id not in have and it.id not in framing
+                       and not matches_scope(it) and not items_svc.is_outside(it)]
     # Batch both readers together. Separate fills cost an extra SELECT whenever an
     # item needing a prediction wasn't already loaded for a claim or a line.
     items_svc.load_whole(db, [it for it in pool
@@ -636,6 +689,9 @@ def project_divvy(db: Session, project_id: str | None, status: str | None = None
         update_ticket_holds(db, project_id), db=db,
     )
     clusters = _with_reservations(db, clusters, project_id, lease_seconds=lease_seconds)
+    if scope_sets is not None:
+        clusters = _scoped_clusters(
+            clusters, [it for it in pool if matches_scope(it)])
     by_id = {it.id: it for it in pool}
     clusters = _with_drain_order(clusters, by_id, ctx)
     if prd_id or line_id:
