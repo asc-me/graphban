@@ -6367,7 +6367,9 @@ class Contribution(Base):
     status: Mapped[str] = mapped_column(
         String, nullable=False, default="requested", server_default="requested")
     requested_by: Mapped[str | None] = mapped_column(String, nullable=True)
-    #: [{id: rendered ticket key, item_id, title, description}] as picked.
+    #: [{id: rendered ticket key, item_id, title, description, plain_title,
+    #: plain_description, merge_commit}] as picked; the plain fields carry the text
+    #: already cleaned for the target.
     items: Mapped[list] = mapped_column(JSON, nullable=False, default=list, server_default="[]")
     #: [{id, title}] tickets the picked ones depend on that were not picked.
     dependencies: Mapped[list] = mapped_column(

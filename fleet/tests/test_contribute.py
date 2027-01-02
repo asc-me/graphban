@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -520,3 +521,70 @@ def test_plain_text_has_no_ids_links_or_internal_context_and_keeps_utf8_and_hash
     title = contribute.preview_title(
         [{"id": "UNB-1", "title": "UNB-1: Show list"}], project_tags=["UNB"])
     assert title == "Show list"
+
+
+def test_prepared_commit_uses_the_checkouts_identity_not_the_targets(tmp_path, monkeypatch):
+    repo, target_bare, target_work, _target_base = _simple_repos(tmp_path)
+    _run(target_work, "config", "user.name", "Target Owner")
+    _run(target_work, "config", "user.email", "target@example.com")
+    _commit(target_work, {"upstream.txt": "upstream\n"}, "Move upstream")
+    _run(target_work, "push", "-q", "origin", "HEAD:refs/heads/trunk")
+    _run(repo, "config", "user.name", "Checkout Dev")
+    _run(repo, "config", "user.email", "dev@example.com")
+    _commit(repo, {"feature.py": "ok = 1\n"}, "UNB-1: Add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Add feature",
+                               "description": "Adds it."}], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    branch = preview["branch"]
+    assert _run(repo, "log", "-1", "--format=%an <%ae>", branch) == (
+        "Checkout Dev <dev@example.com>")
+    assert _run(repo, "log", "-1", "--format=%cn <%ce>", branch) == (
+        "Checkout Dev <dev@example.com>")
+    assert _run(repo, "log", "-1", "--format=%an <%ae>", preview["target_commit"]) == (
+        "Target Owner <target@example.com>")
+
+
+def test_a_checkout_with_no_git_identity_fails_with_a_plain_reason(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "UNB-1: Add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    _run(repo, "config", "--unset", "user.name")
+    _run(repo, "config", "--unset", "user.email")
+    for var in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME",
+                "GIT_COMMITTER_EMAIL", "EMAIL"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("HOME", str(tmp_path / "nohome"))
+
+    with pytest.raises(contribute.ContributeError) as exc:
+        contribute.build_preview(
+            repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Add feature",
+                                   "description": "Adds it."}], dependencies=[]),
+            _setting(), integration_branch="main", box_url="http://box.local")
+    assert "no git identity set" in str(exc.value)
+
+
+def test_preview_keeps_an_android_link_and_code_indentation(tmp_path, monkeypatch):
+    repo, target_bare, _target_work, _target_base = _simple_repos(tmp_path)
+    _commit(repo, {"feature.py": "ok = 1\n"}, "UNB-1: Add feature")
+    _push_main(repo)
+    _use_target(monkeypatch, target_bare)
+    description = (
+        "See [the guide](https://developer.android.com/p/guide) and UNB-1.\n\n"
+        "```yaml\n"
+        "  b: 2\n"
+        "```\n"
+    )
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "UNB-1", "title": "UNB-1: Add feature",
+                               "description": description}], dependencies=[]),
+        _setting(), integration_branch="main", box_url="http://box.local")
+    assert "https://developer.android.com/p/guide" in preview["description"]
+    assert "  b: 2" in preview["description"]
+    assert "UNB-1" not in preview["description"]

@@ -1697,11 +1697,59 @@ def test_a_request_records_each_picked_tickets_merge_commit_and_project_metadata
     saved = contrib.request_contribution(db, "core", REPO, [receipt.key, forge.key])
     commits = {item["id"]: item["merge_commit"] for item in saved["items"]}
     assert commits == {receipt.key: receipt_sha, forge.key: forge_sha}
-    assert {"CP", "WA", "INFR"} <= set(saved["project_tags"])
+    assert "project_tags" not in saved
     assert saved["box_urls"]
     assert saved["failure_reason"] == ""
     listed = contrib.list_contributions(db, "core", status="requested")
     assert listed[0]["items"][0]["merge_commit"] == receipt_sha
+
+
+def test_a_request_does_not_return_other_projects_tags_or_uncleaned_text(db):
+    import json
+
+    finished = _request_fixture(db)
+    db.add(Project(id="acme", name="Acme", tag="ACMESECRET"))
+    db.commit()
+    item = finished("Show list", description="Plain text.")
+    item.title = f"{item.key}: Show list"
+    db.commit()
+
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    payload = json.dumps(saved)
+    assert "ACMESECRET" not in payload
+    assert "project_tags" not in saved
+    entry = saved["items"][0]
+    assert entry["title"].startswith(f"{item.key}:")
+    assert entry["plain_title"] == "Show list"
+
+
+def test_stored_request_text_is_cleaned_and_keeps_code_indentation_and_other_links(db):
+    finished = _request_fixture(db)
+    db.add(Project(id="other", name="Other", tag="OTHER"))
+    db.commit()
+    item = finished("Show list")
+    item.title = f"{item.key}: Show list"
+    item.description = (
+        f"Refers to {item.key} and OTHER-22, and to https://example.com/p/OTHER/page.\n"
+        "See [the guide](https://developer.android.com/p/guide).\n\n"
+        "```yaml\n"
+        "  b: 2\n"
+        "```\n"
+        "## Acceptance\n"
+        "OTHER-22 passes.\n"
+    )
+    db.commit()
+
+    saved = contrib.request_contribution(db, "core", REPO, [item.key])
+    entry = saved["items"][0]
+    assert entry["plain_title"] == "Show list"
+    plain = entry["plain_description"]
+    assert item.key not in plain
+    assert "OTHER-22" not in plain
+    assert "/p/OTHER" not in plain
+    assert "https://developer.android.com/p/guide" in plain
+    assert "  b: 2" in plain
+    assert "Acceptance" not in plain
 
 
 def test_unpicked_dependencies_skip_accepted_and_unfinished_tickets(db):

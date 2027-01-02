@@ -15,6 +15,7 @@ behaves exactly as before. This module is the only writer of those rows.
 from __future__ import annotations
 
 import fnmatch
+import re
 import uuid
 from datetime import datetime, timezone
 
@@ -1234,6 +1235,206 @@ def _project_tags(db: Session) -> list[str]:
     })
 
 
+_PLAIN_CONTEXT_HEADING = re.compile(
+    r"(?im)^[ \t]*#{1,6}[ \t]+(?:Acceptance|Context from)\b.*$")
+_PLAIN_MARKDOWN_LINK = re.compile(
+    r"!?\[([^\]]*)\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+_PLAIN_URL = re.compile(r"<?(?:https?://|www\.)[^\s<>()\[\]\"']+>?")
+_PLAIN_RELATIVE_URL = re.compile(
+    r"(?<![A-Za-z0-9_])/(?:items(?:/[^\s<>()\[\]\"']*)?|"
+    r"p/[A-Za-z0-9_-]+(?:/[^\s<>()\[\]\"']*)?|"
+    r"tracker(?:/[^\s<>()\[\]\"']*)?)")
+_PLAIN_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def _plain_split_url(raw: str) -> tuple[str, str]:
+    text = str(raw or "").strip().strip("<>")
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    elif text.startswith("//"):
+        text = text[2:]
+    authority, slash, rest = text.partition("/")
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    if authority.startswith("["):
+        host = authority.split("]", 1)[0].lstrip("[")
+    else:
+        host = authority.split(":", 1)[0]
+    host = host.strip().casefold()
+    path = ("/" + rest) if slash else ""
+    if "?" in path:
+        path = path.split("?", 1)[0]
+    if "#" in path:
+        path = path.split("#", 1)[0]
+    return host, path
+
+
+def _plain_box_hosts(box_url: str) -> set[str]:
+    hosts: set[str] = {"localhost", "127.0.0.1", "0.0.0.0"}  # nosec B104 — URL host text
+    raw = str(box_url or "").strip()
+    if raw:
+        host, _path = _plain_split_url(raw if "://" in raw else "//" + raw)
+        if host:
+            hosts.add(host)
+            hosts.add(host[4:] if host.startswith("www.") else "www." + host)
+    return hosts
+
+
+def _plain_is_box_url(url: str, hosts: set[str], tags: set[str]) -> bool:
+    raw = str(url or "").strip().strip("<>")
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        if raw.startswith("/items/"):
+            return True
+        return any(raw == f"/p/{tag}" or raw.startswith(f"/p/{tag}/") for tag in tags)
+    host, path = _plain_split_url(raw)
+    if (host in hosts or (host.startswith("www.") and host[4:] in hosts)
+            or ("www." + host) in hosts):
+        return True
+    # On another host `/p/<word>` is this box only when `<word>` is a known project tag.
+    return any(path == f"/p/{tag}" or path.startswith(f"/p/{tag}/") for tag in tags)
+
+
+def _plain_strip_trailing(url: str) -> tuple[str, str]:
+    core = url.strip("<>")
+    trailing = ""
+    while core and core[-1] in ".,;:!?":
+        trailing = core[-1] + trailing
+        core = core[:-1]
+    return core, trailing
+
+
+def _plain_strip_box_links(text: str, *, box_url: str, tags: set[str]) -> str:
+    hosts = _plain_box_hosts(box_url)
+
+    def replace_markdown(match: re.Match) -> str:
+        label, url = match.group(1), match.group(2)
+        if _plain_is_box_url(url, hosts, tags):
+            return label
+        return match.group(0)
+
+    value = _PLAIN_MARKDOWN_LINK.sub(replace_markdown, text)
+
+    def replace_absolute(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _plain_strip_trailing(raw)
+        if _plain_is_box_url(core, hosts, tags):
+            return trailing
+        return raw
+
+    value = _PLAIN_URL.sub(replace_absolute, value)
+
+    def replace_relative(match: re.Match) -> str:
+        raw = match.group(0)
+        core, trailing = _plain_strip_trailing(raw)
+        if _plain_is_box_url(core, hosts, tags):
+            return trailing
+        return raw
+
+    value = _PLAIN_RELATIVE_URL.sub(replace_relative, value)
+    for host in hosts:
+        if host in ("localhost", "127.0.0.1", "0.0.0.0"):  # nosec B104 — URL host text
+            continue
+        pattern = re.compile(
+            rf"(?<![A-Za-z0-9@.-]){re.escape(host)}(?::\d+)?/[^\s<>()\[\]\"']*",
+            re.IGNORECASE)
+        value = pattern.sub(replace_relative, value)
+    return value
+
+
+def _plain_fenced_segments(text: str) -> list[tuple[bool, str]]:
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        marker = _PLAIN_FENCE_OPEN.match(line)
+        if fence_len == 0:
+            if marker:
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                fence_char = marker.group(1)[0]
+                fence_len = len(marker.group(1))
+            buf.append(line)
+            continue
+        buf.append(line)
+        stripped = line.strip()
+        if stripped and set(stripped) == {fence_char} and len(stripped) >= fence_len:
+            segments.append((True, "".join(buf)))
+            buf = []
+            fence_char = ""
+            fence_len = 0
+    if buf:
+        segments.append((fence_len > 0, "".join(buf)))
+    return segments
+
+
+def _plain_cut_context(text: str) -> str:
+    out: list[str] = []
+    for is_code, segment in _plain_fenced_segments(text):
+        if not is_code:
+            heading = _PLAIN_CONTEXT_HEADING.search(segment)
+            if heading:
+                out.append(segment[:heading.start()])
+                break
+        out.append(segment)
+    return "".join(out)
+
+
+def _plain_tidy(value: str) -> str:
+    value = re.sub(r"(?i)\bCopied from(?:\s+at)?\s*", "", value)
+    value = re.sub(r"\[\s*\]", "", value)
+    value = re.sub(r"\(\s*\)", "", value)
+    value = re.sub(r"[ \t]+([,.;:!?])", r"\1", value)
+    value = re.sub(r"([,;:])[ \t]*(?=[,;:])", "", value)
+    value = re.sub(r"(?m)^([ \t]*)[:;|,]+[ \t]*", r"\1", value)
+    value = re.sub(r"(?m)^([ \t]*)[•]+[ \t]*", r"\1", value)
+    value = re.sub(r"[ \t]{2,}", " ", value)
+    value = re.sub(r" *\n *", "\n", value)
+    value = re.sub(r"\n{3,}", "\n\n", value)
+    return value
+
+
+def _plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
+                project_tags: list[str] | tuple[str, ...] = (),
+                box_url: str = "") -> str:
+    """Plain language for the target: no ticket ids of any project and no box links."""
+    value = _plain_cut_context(str(text or ""))
+    tag_set: set[str] = {str(tag).strip() for tag in (project_tags or ())
+                         if str(tag or "").strip()}
+    for key in keys:
+        if "-" in str(key):
+            tag_set.add(str(key).rsplit("-", 1)[0])
+    ordered_tags = sorted(tag_set, key=len, reverse=True)
+
+    def clean_ids(segment: str) -> str:
+        for tag in ordered_tags:
+            segment = re.sub(
+                rf"(?<![A-Za-z0-9_-]){re.escape(tag)}-(?:[A-Z]?\d+)(?![A-Za-z0-9_])",
+                "", segment)
+        return segment
+
+    out: list[str] = []
+    for is_code, segment in _plain_fenced_segments(value):
+        segment = _plain_strip_box_links(segment, box_url=box_url, tags=tag_set)
+        segment = clean_ids(segment)
+        if not is_code:
+            segment = re.sub(
+                r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", segment)
+            segment = _plain_tidy(segment)
+        out.append(segment)
+    return "".join(out).strip()
+
+
+def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
+                 project_tags: list[str] | tuple[str, ...] = (),
+                 box_url: str = "") -> str:
+    cleaned = _plain_text(title, keys=keys, project_tags=project_tags, box_url=box_url)
+    return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
+
+
 def contribution_view(db: Session, row: Contribution) -> dict:
     """The public shape of a contribution request and its prepared preview."""
     from app.config import settings
@@ -1259,6 +1460,9 @@ def contribution_view(db: Session, row: Contribution) -> dict:
                 "id": entry.get("id"),
                 "title": entry.get("title") or "",
                 "description": entry.get("description") or "",
+                "plain_title": entry.get("plain_title", entry.get("title") or ""),
+                "plain_description": entry.get(
+                    "plain_description", entry.get("description") or ""),
                 "merge_commit": entry.get("merge_commit") or "",
             }
             for entry in (row.items or [])
@@ -1271,7 +1475,6 @@ def contribution_view(db: Session, row: Contribution) -> dict:
         ],
         "preview": preview,
         "failure_reason": row.failure_reason or "",
-        "project_tags": _project_tags(db),
         "box_urls": [settings.app_base_url] if settings.app_base_url else [],
         "file_versions": _contribution_versions(db, row),
         "created_at": _aware(row.created_at).isoformat() if row.created_at else None,
@@ -1329,6 +1532,10 @@ def request_contribution(
     by_key = {keys.get(item.id): item for item in candidates if keys.get(item.id)}
     picked = [by_key[key] for key in wanted]
 
+    from app.config import settings
+
+    project_tags = _project_tags(db)
+    box_url = settings.app_base_url or ""
     row = Contribution(
         id=uuid.uuid4().hex,
         project_id=project_id,
@@ -1343,6 +1550,12 @@ def request_contribution(
                 "item_id": item.id,
                 "title": item.title,
                 "description": item.description or "",
+                "plain_title": _plain_title(
+                    item.title, keys=wanted, project_tags=project_tags,
+                    box_url=box_url),
+                "plain_description": _plain_text(
+                    item.description or "", keys=wanted, project_tags=project_tags,
+                    box_url=box_url),
                 "merge_commit": audit_svc.merge_commit(item),
             }
             for key, item in zip(wanted, picked)

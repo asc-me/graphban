@@ -256,15 +256,13 @@ def _is_box_url(url: str, hosts: set[str], tags: set[str]) -> bool:
     if raw.startswith("/"):
         if raw.startswith("/items/"):
             return True
-        if re.match(r"^/p/[A-Za-z0-9_-]+(?:/|$)", raw):
-            return True
         return any(raw == f"/p/{tag}" or raw.startswith(f"/p/{tag}/") for tag in tags)
     host, path = _split_url(raw)
     if (host in hosts or (host.startswith("www.") and host[4:] in hosts)
             or ("www." + host) in hosts):
         return True
-    if re.match(r"^/p/[A-Za-z0-9_-]+(?:/|$)", path):
-        return True
+    # On another host, `/p/<word>` is this box only when `<word>` is a known project tag;
+    # `https://developer.android.com/p/guide` is an ordinary link.
     return any(path == f"/p/{tag}" or path.startswith(f"/p/{tag}/") for tag in tags)
 
 
@@ -320,6 +318,51 @@ def _strip_box_links(text: str, *, box_url: str = "",
     return value
 
 
+_FENCE_OPEN = re.compile(r"^[ \t]*(`{3,}|~{3,})")
+
+
+def _fenced_segments(text: str) -> list[tuple[bool, str]]:
+    """Split text into (is_code, segment) runs, keeping fenced code blocks intact."""
+    segments: list[tuple[bool, str]] = []
+    buf: list[str] = []
+    fence_char = ""
+    fence_len = 0
+    for line in text.splitlines(keepends=True):
+        marker = _FENCE_OPEN.match(line)
+        if fence_len == 0:
+            if marker:
+                if buf:
+                    segments.append((False, "".join(buf)))
+                    buf = []
+                fence_char = marker.group(1)[0]
+                fence_len = len(marker.group(1))
+            buf.append(line)
+            continue
+        buf.append(line)
+        stripped = line.strip()
+        if stripped and set(stripped) == {fence_char} and len(stripped) >= fence_len:
+            segments.append((True, "".join(buf)))
+            buf = []
+            fence_char = ""
+            fence_len = 0
+    if buf:
+        segments.append((fence_len > 0, "".join(buf)))
+    return segments
+
+
+def _cut_context(text: str) -> str:
+    """Keep only text before the first Acceptance / Context from heading outside code."""
+    out: list[str] = []
+    for is_code, segment in _fenced_segments(text):
+        if not is_code:
+            heading = _CONTEXT_HEADING.search(segment)
+            if heading:
+                out.append(segment[:heading.start()])
+                break
+        out.append(segment)
+    return "".join(out)
+
+
 def _tidy(value: str) -> str:
     value = re.sub(r"(?i)\bCopied from(?:\s+at)?\s*", "", value)
     value = re.sub(r"\[\s*\]", "", value)
@@ -331,19 +374,19 @@ def _tidy(value: str) -> str:
     value = re.sub(r"[ \t]{2,}", " ", value)
     value = re.sub(r" *\n *", "\n", value)
     value = re.sub(r"\n{3,}", "\n\n", value)
-    return value.strip()
+    return value
 
 
 def plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
                box_url: str = "", project_tags: list[str] | tuple[str, ...] = (),
                box_names: list[str] | tuple[str, ...] = (),
                tags: list[str] | tuple[str, ...] = ()) -> str:
-    """Plain language for the target: no ticket ids and no links back to this box."""
-    value = str(text or "")
-    heading = _CONTEXT_HEADING.search(value)
-    if heading:
-        value = value[:heading.start()]
-    value = re.sub(r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", value)
+    """Plain language for the target: no ticket ids and no links back to this box.
+
+    Fenced code blocks are left as they are apart from ticket ids and box links, so
+    their indentation survives.
+    """
+    value = _cut_context(str(text or ""))
 
     tag_set: set[str] = {
         str(tag).strip()
@@ -353,13 +396,26 @@ def plain_text(text: str, *, keys: list[str] | tuple[str, ...] = (),
     for key in keys:
         if "-" in str(key):
             tag_set.add(str(key).rsplit("-", 1)[0])
-    value = _strip_box_links(value, box_url=box_url, box_names=box_names, tags=tag_set)
-    for tag in sorted(tag_set, key=len, reverse=True):
-        value = re.sub(
-            rf"(?<![A-Za-z0-9_-]){re.escape(tag)}-(?:[A-Z]?\d+)(?![A-Za-z0-9_])",
-            "", value)
-    value = _tidy(value)
-    return value
+    ordered_tags = sorted(tag_set, key=len, reverse=True)
+
+    def clean_ids(segment: str) -> str:
+        for tag in ordered_tags:
+            segment = re.sub(
+                rf"(?<![A-Za-z0-9_-]){re.escape(tag)}-(?:[A-Z]?\d+)(?![A-Za-z0-9_])",
+                "", segment)
+        return segment
+
+    out: list[str] = []
+    for is_code, segment in _fenced_segments(value):
+        segment = _strip_box_links(segment, box_url=box_url, box_names=box_names,
+                                   tags=tag_set)
+        segment = clean_ids(segment)
+        if not is_code:
+            segment = re.sub(
+                r"(?im)^[ \t]*\*{0,2}Copied from\b[^\n]*(?:\n|$)", "", segment)
+            segment = _tidy(segment)
+        out.append(segment)
+    return "".join(out).strip()
 
 
 def _title_text(title: str, *, keys: list[str], box_url: str,
@@ -367,6 +423,26 @@ def _title_text(title: str, *, keys: list[str], box_url: str,
     cleaned = plain_text(title, keys=keys, box_url=box_url,
                          project_tags=project_tags, box_names=box_names)
     return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
+
+
+def _item_title(item: dict, *, keys: list[str], box_url: str,
+                project_tags: list[str], box_names: list[str]) -> str:
+    # The server cleans stored requests with every project tag it knows and sends the
+    # cleaned title next to the original; the watcher uses it directly then.
+    if "plain_title" in item:
+        cleaned = str(item.get("plain_title") or "")
+        return re.sub(r"^[\s:;,|•\-–—]+", "", cleaned).strip()
+    return _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
+                       project_tags=project_tags, box_names=box_names)
+
+
+def _item_description(item: dict, *, keys: list[str], box_url: str,
+                      project_tags: list[str], box_names: list[str]) -> str:
+    if "plain_description" in item:
+        return str(item.get("plain_description") or "").strip()
+    return plain_text(str(item.get("description") or ""), keys=keys,
+                      box_url=box_url, project_tags=project_tags,
+                      box_names=box_names).strip()
 
 
 def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "",
@@ -378,8 +454,8 @@ def preview_title(items: list[dict], *, box_url: str = "", fallback: str = "",
     tag_list = list(project_tags or ()) + list(tags or ())
     names = list(box_names or ()) + list(box_urls or ())
     titles = [
-        _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
-                    project_tags=tag_list, box_names=names)
+        _item_title(item, keys=keys, box_url=box_url, project_tags=tag_list,
+                    box_names=names)
         for item in items
     ]
     titles = [title for title in titles if title]
@@ -400,10 +476,10 @@ def preview_description(items: list[dict], *, box_url: str = "",
     names = list(box_names or ()) + list(box_urls or ())
     sections: list[str] = []
     for item in items:
-        title = _title_text(str(item.get("title") or ""), keys=keys, box_url=box_url,
-                            project_tags=tag_list, box_names=names)
-        body = plain_text(str(item.get("description") or ""), keys=keys,
-                          box_url=box_url, project_tags=tag_list, box_names=names).strip()
+        title = _item_title(item, keys=keys, box_url=box_url, project_tags=tag_list,
+                            box_names=names)
+        body = _item_description(item, keys=keys, box_url=box_url,
+                                 project_tags=tag_list, box_names=names)
         if title and body:
             sections.append(f"{title}\n\n{body}")
         elif title or body:
@@ -497,19 +573,28 @@ def _blob_version(repo_path: Path | str, revision: str, path: str) -> str:
     return (done.stdout or "").strip() if done.returncode == 0 else "deleted"
 
 
-def _commit_env(repo_path: Path | str, target_commit: str, env: dict) -> dict:
-    who = _git(repo_path, "show", "-s", "--format=%an%x00%ae", target_commit)
-    name, email = "Graphban", "graphban@localhost"
-    if who.returncode == 0 and "\0" in (who.stdout or ""):
-        raw_name, raw_email = (who.stdout or "").split("\0", 1)
-        raw_name, raw_email = raw_name.strip(), raw_email.strip()
-        if raw_name and raw_email:
-            name, email = raw_name, raw_email
+def _commit_env(repo_path: Path | str, env: dict) -> dict:
+    """The author and committer of this checkout, never the target's last commit author.
+
+    `git var` gives the identity Git would use here (environment, repository config or
+    global config); when none is set the contribution fails with a plain reason instead
+    of borrowing someone else's name.
+    """
     out = dict(env)
-    out.update({
-        "GIT_AUTHOR_NAME": name, "GIT_AUTHOR_EMAIL": email,
-        "GIT_COMMITTER_NAME": name, "GIT_COMMITTER_EMAIL": email,
-    })
+    for role, var in (("AUTHOR", "GIT_AUTHOR_IDENT"), ("COMMITTER", "GIT_COMMITTER_IDENT")):
+        done = _git(repo_path, "var", var, env=env)
+        line = next(
+            (text.strip() for text in (done.stdout or "").splitlines() if text.strip()), "")
+        who = re.match(r"^(.*?)\s*<([^<>]+)>\s+\d+\s+[+-]\d{4}$", line)
+        if done.returncode != 0 or not who:
+            raise ContributeError(
+                "this checkout has no git identity set; set user.name and user.email")
+        name, email = who.group(1).strip(), who.group(2).strip()
+        if not name or not email:
+            raise ContributeError(
+                "this checkout has no git identity set; set user.name and user.email")
+        out[f"GIT_{role}_NAME"] = name
+        out[f"GIT_{role}_EMAIL"] = email
     return out
 
 
@@ -641,7 +726,7 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
         message_args = ["-m", title]
         if description:
             message_args += ["-m", description]
-        commit_env = _commit_env(worktree, target_commit, env)
+        commit_env = _commit_env(repo, env)
         made = _git(worktree, "-c", "commit.gpgsign=false", "commit-tree",
                     tree_sha, "-p", target_commit, *message_args, env=commit_env)
         new_sha = (made.stdout or "").strip()
