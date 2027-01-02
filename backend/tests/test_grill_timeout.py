@@ -205,7 +205,10 @@ def test_a_timed_out_request_at_180_returns_graphbans_message(client, auth, db, 
         now["t"] += budget + 1
         return now["t"]
 
-    monkeypatch.setattr(openai_compat.time, "monotonic", monotonic)
+    # Drive the adapter clock, not `time.monotonic`: the request budget (GRPH-3792)
+    # reads `providers.base._now`, and jumping the shared module clock would spend
+    # that budget before this call's own deadline fired.
+    monkeypatch.setattr(openai_compat, "_now", monotonic)
 
     seen: dict = {}
 

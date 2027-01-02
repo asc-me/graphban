@@ -11,7 +11,7 @@ import time
 import httpx
 
 from app.config import settings
-from app.providers.base import (StreamDeadline, clamp_embed_input, deadline_lines,
+from app.providers.base import (call_deadline, clamp_embed_input, deadline_lines,
                                 provider_errors, require_answer)
 
 logger = logging.getLogger("graphban.providers.ollama")
@@ -182,7 +182,9 @@ class OllamaChat:
         # `llm_timeout_seconds` bounds the WHOLE call here, as it does for the
         # OpenAI-compatible adapter (GRPH-3791). It used to bound each read, so a stream that
         # kept sending had no limit at all, and the proxy in front answered 504 first.
-        deadline = StreamDeadline(timeout, clock=_now)
+        provider = f"ollama ({self.base_url})" if self.base_url else "ollama"
+        deadline = call_deadline(provider=provider, model=self.model, clock=_now,
+                                 timeout=timeout)
         with provider_errors("ollama", model=self.model, endpoint=self.base_url), httpx.stream(
             "POST",
             f"{self.base_url}/api/chat",
