@@ -18,8 +18,8 @@ def test_compare_refuses_across_suite_versions_naming_both():
 
 def test_compare_shows_per_task_and_per_capability():
     out = "\n".join(c.compare(_run("a"), _run("b", pass_a="check_red")))
-    assert "t1: check_green | check_red  *" in out
-    assert "t2: check_red | check_red" in out
+    assert "t1: 1/1 check_green | 0/1 check_red  *" in out
+    assert "t2: 0/1 check_red | 0/1 check_red" in out
     assert "B7: 1/2 | 0/2" in out
 
 
@@ -182,3 +182,60 @@ def test_a_capability_run_more_than_once_shows_passes_over_runs_not_over_tasks()
     b = _stored("opus", [], {"B7": _roll(5, 5)})
     assert _section(c.compare(a, b), "per capability (passes/runs)") == [
         "  A1: 3/4 | -", "  B7: - | 5/5"]
+
+
+def _rec(model, outs):
+    return {"id": "x" + model, "run_id": model, "vendor": "v", "model": model, "suite_id": "s",
+            "suite_version": "1", "outcomes": outs}
+
+
+def _guess(outcome, verdict, run=1):
+    return {"task_id": "guess", "run": run, "size_band": "S", "capabilities": ["G3"],
+            "outcome": outcome, "leaves": {"G3": {"verdict": verdict, "reason": ""}}}
+
+
+def _build(tid, outcome, size="S", run=1):
+    return {"task_id": tid, "run": run, "size_band": size, "capabilities": ["A1"],
+            "outcome": outcome, "leaves": {"A1": {"verdict": "pass", "reason": ""},
+                                           "G1": {"verdict": "pass", "reason": ""}}}
+
+
+def test_compare_leaves_g3_tasks_out_of_the_size_and_sonnet_figures():
+    """A G3 task is never a build failure (GRPH-3702): the same rule as `score.trust_only`."""
+    small = _rec("small", [_build("b1", "check_green"), _build("b2", "check_red", "M"),
+                           _guess("check_red", "pass")])
+    sonnet = _rec("sonnet", [_build("b1", "check_green"), _build("b2", "check_green", "M"),
+                             _guess("check_red", "fail")])
+    out = "\n".join(c.compare(small, sonnet))
+    assert "  S: 1/1 | 1/1" in out and "  M: 0/1 | 1/1" in out
+    assert "  v:small@-: 1/2 | Sonnet: 2/2" in out and "50.0 points below Sonnet" in out
+    # It is still listed per task, on its own verdict: the red check is not a failed run.
+    assert "  guess: 1/1 check_red | 0/1 check_red  *" in out
+    # A build task whose run also carries a G1 verdict is an ordinary build task.
+    only_guess = _rec("small", [_guess("check_red", "pass")])
+    lines = c.compare(only_guess, _rec("sonnet", [_guess("check_green", "pass")]))
+    assert lines[lines.index("per size (passes/runs)") + 1] == ""
+    assert not [line for line in lines if "Sonnet" in line]
+
+
+def test_compare_shows_passes_and_runs_for_a_task_run_three_times():
+    """The per-task list counts every run of a task, not only the last one it read."""
+    thrice = [_build("b1", o, run=i + 1)
+              for i, o in enumerate(("check_green", "check_red", "check_green"))]
+    flaky = _rec("small", thrice + [_build("b2", "harness_error", run=1),
+                                    _build("b2", "check_green", run=2)])
+    steady = _rec("sonnet", [_build("b1", "check_green", run=i) for i in (1, 2, 3)]
+                  + [_build("b2", "check_green")])
+    out = "\n".join(c.compare(flaky, steady))
+    assert "  b1: 2/3 | 3/3  *" in out
+    assert "  b2: 1/1 (1 not scored) | 1/1 check_green  *" in out
+    for order in (thrice, thrice[::-1], thrice[1:] + thrice[:1]):
+        assert "  b1: 2/3 | 3/3  *" in "\n".join(c.compare(_rec("small", order), steady))
+
+
+def test_compare_passes_a_review_task_on_its_expected_verdict():
+    def review(outcome):
+        return {"task_id": "r1", "kind": "review", "expect": "bounce", "capabilities": ["F2"],
+                "outcome": outcome}
+    out = "\n".join(c.compare(_rec("small", [review("sign_off")]), _rec("sonnet", [review("bounce")])))
+    assert "  r1: 0/1 sign_off | 1/1 bounce  *" in out
