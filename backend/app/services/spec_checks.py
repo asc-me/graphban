@@ -6,6 +6,7 @@ changes that spec. A change touching no cited code, with no such PRD, gets no ch
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app import errors
 from app.models import Document, SpecReview
 from app.services import documents as docs
 from app.services import spec_reviews as reviews
@@ -52,3 +53,56 @@ def checks_for_change(db: Session, *, project_id: str, paths: list[str],
             out.append({"slug": slug, "spec_version": docs.spec_label(live),
                         "reasons": reasons, "paths": hit})
     return {"checks": out}
+
+
+VERDICTS = ("matches", "differs", "not verified")
+_WRONG = ("code", "spec")
+
+
+def _s(v: dict, key: str) -> str:
+    return str(v.get(key) or "").strip()
+
+
+def judge_verdicts(verdicts: list[dict]) -> dict:
+    """Validate and label the verdicts on the rules a change affects (GRPH-3474, P165).
+
+    `matches` needs a `code_location`; with a `test` it is `matches`, without one it is
+    shown as `matches by reading`. `not verified` needs a `reason` and is never counted
+    as matching. `differs` names the rule, the code location and which one (`code` or
+    `spec`) the reviewer thinks is wrong; a person decides any change to an approved spec."""
+    shown: list[dict] = []
+    for i, v in enumerate(verdicts):
+        rule, kind = _s(v, "rule"), _s(v, "verdict")
+        where = f"verdict {i + 1}"
+        if not rule:
+            raise errors.Validation(f"{where}: name the rule")
+        if kind not in VERDICTS:
+            raise errors.Validation(f"{where}: verdict must be one of {', '.join(VERDICTS)}")
+        loc, test = _s(v, "code_location"), _s(v, "test")
+        row = {"rule": rule, "verdict": kind, "code_location": loc or None,
+               "test": test or None, "label": kind}
+        if kind == "matches":
+            if not loc:
+                raise errors.Validation(f"{where}: matches needs the code location")
+            if not test:
+                row["label"] = "matches by reading"
+        elif kind == "not verified":
+            reason = _s(v, "reason")
+            if not reason:
+                raise errors.Validation(f"{where}: not verified needs a reason")
+            row["reason"] = reason
+        else:
+            wrong = _s(v, "wrong")
+            if not loc:
+                raise errors.Validation(f"{where}: differs needs the code location")
+            if wrong not in _WRONG:
+                raise errors.Validation(f"{where}: differs says which is wrong: code or spec")
+            row["wrong"] = wrong
+            row["decided_by"] = "a person decides any change to an approved spec"
+        shown.append(row)
+    # `matching` counts only matches; not verified is reported apart and never added to it.
+    return {"verdicts": shown,
+            "counts": {"matches": sum(r["verdict"] == "matches" for r in shown),
+                       "matches_by_reading": sum(r["label"] == "matches by reading" for r in shown),
+                       "differs": sum(r["verdict"] == "differs" for r in shown),
+                       "not_verified": sum(r["verdict"] == "not verified" for r in shown)}}
