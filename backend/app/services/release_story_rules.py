@@ -125,13 +125,15 @@ def _ticket_title(card: dict, texts: dict) -> str:
 
 
 def make_plain(card: dict, texts: dict) -> dict:
-    """Drop claims, picture and sources, and restore the ticket title. Under the hood
-    is a list of ticket titles; leftover text would still open in the sheet."""
+    """Drop claims, picture, sources and try-it, and restore the ticket title. Under the
+    hood is a list of ticket titles; leftover text or a leftover place would still open
+    in the sheet, and a leftover unknown page would still mark the card."""
     card["group"] = story_svc.UNDER_THE_HOOD
     card["title"] = _ticket_title(card, texts)
     card["what_changed"] = ""
     card["how_it_helps"] = ""
     card["picture"] = None
+    card["try_it"] = None
     card["sources"] = []
     card["large"] = False
     return card
@@ -147,15 +149,26 @@ def _title_problems(card: dict, texts: dict, records: set[float] | frozenset) ->
             for n in sorted(numbers(title) - own - set(records))]
 
 
+def _try_it_problems(card: dict) -> list[str]:
+    """"Try it out" must point to a page in this release's list of pages (or be a command)."""
+    place = card.get("try_it")
+    if not place:
+        return []
+    from app.services import app_pages
+
+    why = app_pages.check_try_it(place)
+    return [f"{card['ticket']}: try it out: {why}"] if why else []
+
+
 def check_card(card: dict, texts: dict, records: set[float] | frozenset = frozenset()) -> list[str]:
     """The reasons `card` fails; an empty list means it passes.
 
     A plain card never fails a claim rule. Its title is still checked: the page shows it.
     A card's own ticket is always a source for its title."""
     if is_plain(card):
-        return _title_problems(card, texts, records)
+        return _title_problems(card, texts, records) + _try_it_problems(card)
     t = card["ticket"]
-    problems: list[str] = []
+    problems: list[str] = _try_it_problems(card)
     claims = {"what_changed": card.get("what_changed") or "",
               "how_it_helps": card.get("how_it_helps") or ""}
     for claim, text in claims.items():
