@@ -492,20 +492,20 @@ def preview_description(items: list[dict], *, box_url: str = "",
 
 # ---- replaying the picked work -------------------------------------------------------------
 
-def _changed_paths(repo_path: Path | str, target: str, head: str | None = None) -> list[str]:
-    args = ["diff", "--name-only", "-z", "--no-renames", target]
-    if head is not None:
-        args.append(head)
-    done = _git(repo_path, *args)
+def _changed_paths(repo_path: Path | str, target: str) -> list[str]:
+    # Inspect the index write-tree will use, even when the checkout hides gitlinks.
+    done = _git(repo_path, "diff", "--cached", "--name-only", "-z", "--no-renames",
+                "--ignore-submodules=none", target)
     if done.returncode != 0:
         raise ContributeError("the prepared changes could not be read")
     return [path for path in (done.stdout or "").split("\0") if path]
 
 
 def _unmerged_paths(repo_path: Path | str) -> list[str]:
-    done = _git(repo_path, "diff", "--name-only", "-z", "--diff-filter=U")
+    done = _git(repo_path, "diff", "--cached", "--name-only", "-z", "--diff-filter=U",
+                "--ignore-submodules=none")
     if done.returncode != 0:
-        return []
+        raise ContributeError("the replay conflicts could not be read")
     return [path for path in (done.stdout or "").split("\0") if path]
 
 
@@ -546,18 +546,16 @@ def _last_unpicked_ticket(repo_path: Path | str, integration_ref: str, path: str
     return ""
 
 
-def _numstat(repo_path: Path | str, target: str, head: str | None = None) -> list[dict]:
-    args = ["diff", "--numstat", "-z", "--no-renames", target]
-    if head is not None:
-        args.append(head)
-    done = _git(repo_path, *args)
+def _numstat(repo_path: Path | str, target: str, tree: str) -> list[dict]:
+    done = _git(repo_path, "diff", "--numstat", "-z", "--no-renames",
+                "--ignore-submodules=none", target, tree)
     if done.returncode != 0:
         raise ContributeError("the prepared change sizes could not be read")
     files: list[dict] = []
     for chunk in (done.stdout or "").split("\0"):
         if not chunk:
             continue
-        parts = chunk.split("\t")
+        parts = chunk.split("\t", 2)
         if len(parts) != 3:
             raise ContributeError("the changed file list was not readable")
         added, deleted, path = parts
@@ -571,9 +569,21 @@ def _numstat(repo_path: Path | str, target: str, head: str | None = None) -> lis
     return files
 
 
-def _blob_version(repo_path: Path | str, revision: str, path: str) -> str:
-    done = _git(repo_path, "rev-parse", "--verify", "--quiet", f"{revision}:{path}")
-    return (done.stdout or "").strip() if done.returncode == 0 else "deleted"
+def _tree_versions(repo_path: Path | str, target: str, tree: str,
+                   never_sent: list[str]) -> dict[str, str]:
+    # Raw tree entries give the exact object IDs, including gitlinks, in one pass.
+    done = _git(repo_path, "diff", "--raw", "--no-abbrev", "-z", "--no-renames",
+                "--ignore-submodules=none", target, tree)
+    if done.returncode != 0:
+        raise ContributeError("the prepared tree could not be verified")
+    records = (done.stdout or "").split("\0")
+    versions = {}
+    for metadata, path in zip(records[:-1:2], records[1::2], strict=True):
+        if is_excluded(path, never_sent):
+            raise ContributeError(f"could not leave {path} out of the prepared branch")
+        _, _, _, object_id, status = metadata.split()
+        versions[path] = "deleted" if status == "D" else object_id
+    return versions
 
 
 def _commit_env(repo_path: Path | str, env: dict) -> dict:
@@ -719,14 +729,17 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
                         f"{(lines[-1] if lines else str(picked.returncode))[:160]}")
             _restore_excluded(worktree, target_commit, never_sent, env)
 
-        files = _numstat(worktree, target_commit)
-        if not files:
-            raise ContributeError("nothing to send")
         tree = _git(worktree, "write-tree", env=env)
         tree_sha = (tree.stdout or "").strip()
         if tree.returncode != 0 or not tree_sha:
             tail = ((tree.stderr or tree.stdout or "").strip().splitlines() or [""])[-1]
             raise ContributeError(f"could not write the prepared tree: {tail[:160]}")
+        versions = _tree_versions(worktree, target_commit, tree_sha, never_sent)
+        if not versions:
+            raise ContributeError("nothing to send")
+        files = _numstat(worktree, target_commit, tree_sha)
+        if {entry["path"] for entry in files} != versions.keys():
+            raise ContributeError("the preview does not match the prepared tree")
         message_args = ["-m", title]
         if description:
             message_args += ["-m", description]
@@ -741,10 +754,6 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
         if updated.returncode != 0:
             raise ContributeError("the prepared branch could not be named")
 
-        versions = {
-            entry["path"]: _blob_version(worktree, new_sha, entry["path"])
-            for entry in files
-        }
         size = sum(entry["additions"] + entry["deletions"] for entry in files)
         return {
             "repo": str(setting.get("repo") or request.get("repo") or ""),

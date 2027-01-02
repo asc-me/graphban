@@ -203,6 +203,42 @@ def test_prepared_branch_starts_at_target_and_holds_only_picked_tickets(tmp_path
         assert done.returncode != 0, absent
 
 
+def test_ignored_submodules_are_filtered_and_the_tree_matches_the_preview(tmp_path, monkeypatch):
+    repo, target_bare, _, target_base = _repo_with_ticket_commits(tmp_path)
+    _use_target(monkeypatch, target_bare)
+    _run(repo, "config", "diff.ignoreSubmodules", "all")
+    gitlink = _run(repo, "rev-parse", "HEAD")
+    for path in ("vendor/lib", "public/lib"):
+        _run(repo, "update-index", "--add", "--cacheinfo", f"160000,{gitlink},{path}")
+    _commit(repo, {"ok.txt": "ok\n"}, "GRPH-4: add libraries")
+    _push_main(repo)
+
+    preview = contribute.build_preview(
+        repo, _request(items=[{"id": "GRPH-4", "title": "Add libraries"}]),
+        _setting(), integration_branch="main")
+
+    branch = preview["branch"]
+    assert _run(repo, "ls-tree", "-r", "--name-only", branch).splitlines() == [
+        "README.md", "ok.txt", "public/lib"]
+    assert _run(repo, "ls-tree", "-r", branch, "public/lib") == (
+        f"160000 commit {gitlink}\tpublic/lib")
+    changed = _run(repo, "diff", "--ignore-submodules=none", "--name-only",
+                   target_base, branch).splitlines()
+    assert [entry["path"] for entry in preview["files"]] == changed
+    assert preview["file_versions"] == {
+        path: _run(repo, "rev-parse", f"{branch}:{path}") for path in changed
+    }
+
+
+def test_an_unfiltered_tree_is_rejected_before_naming_the_branch(tmp_path, monkeypatch):
+    repo, target_bare, _, _ = _repo_with_ticket_commits(tmp_path)
+    _use_target(monkeypatch, target_bare)
+    monkeypatch.setattr(contribute, "_restore_excluded", lambda *args: None)
+    with pytest.raises(contribute.ContributeError, match="could not leave .* out"):
+        contribute.build_preview(repo, _request(), _setting(), integration_branch="main")
+    assert not _run(repo, "branch", "--list", contribute.branch_name(_request()["id"]))
+
+
 def test_preview_is_plain_and_names_unpicked_dependencies(tmp_path, monkeypatch):
     repo, target_bare, _target_work, _target_base = _repo_with_ticket_commits(tmp_path)
     monkeypatch.setattr(
