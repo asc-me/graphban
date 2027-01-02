@@ -267,4 +267,35 @@ def test_release_path_fake_model_draft_rules_correction_then_page(client, auth, 
     assert card["ticket"] == held and card["send_backs"] == 1 and card["model"] == "sonnet"
     monkeypatch.setattr(instance_update, "fetch_story", lambda tag: {**story, "cards": [
         {**story["cards"][0], "what_changed": "Now 42 pages"}]})
-    assert client.get("/api/platform/release-story/v", headers=auth).json()["state"] == "none"
+    # Reading an approved page checks shape only: an unsourced number still shows.
+    shown = client.get("/api/platform/release-story/v", headers=auth).json()
+    assert shown["state"] == "present"
+    assert shown["story"]["cards"][0]["what_changed"] == "Now 42 pages"
+
+
+def test_approved_page_still_shows_after_a_ticket_in_it_is_edited(client, auth, proj, db,
+                                                                  monkeypatch):
+    from app.models import Item
+    from app.services import instance_update
+    from tests.test_releases import A, _post, _task
+
+    held = _task(client, auth, proj, db, "held ticket", commit=A)
+    item = db.query(Item).filter(Item.project_id == proj, Item.title == "held ticket").one()
+    item.description = "Search took 9 ms and now takes 2 ms"
+    db.commit()
+    assert _post(client, auth, proj, tag="v", version="v").status_code == 201
+    facts = {held: {"model": "sonnet", "send_backs": 0, "prd": None}}
+    story = rs.make_story("v", facts, {"cards": [
+        {"ticket": held, "group": "Better", "title": "Faster",
+         "what_changed": "Takes 2 ms, measured by CI on the test runner",
+         "how_it_helps": "waits less", "order": 1,
+         "sources": [{"claim": "how_it_helps", "kind": "ticket", "ref": held},
+                     {"claim": "what_changed", "kind": "ticket", "ref": held}]}]})
+    monkeypatch.setattr(instance_update, "fetch_story", lambda tag: story)
+    assert client.get("/api/platform/release-story/v", headers=auth).json()["state"] == "present"
+    item.title = "held ticket edited"
+    item.description = "Search is quicker"
+    db.commit()
+    body = client.get("/api/platform/release-story/v", headers=auth).json()
+    assert body["state"] == "present"
+    assert body["story"]["cards"][0]["ticket"] == held

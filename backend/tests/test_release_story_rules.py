@@ -70,26 +70,65 @@ def test_records_and_words_and_keys_are_not_flagged():
     assert rules.numbers("twice and 5") == {2.0, 5.0}
 
 
-def test_make_story_applies_rules_when_texts_given():
+def test_one_page_is_not_a_number_when_the_release_has_more_than_one_ticket():
+    texts = {**TEXTS, "GRPH-3": {"ticket": "Other", "evidence": "", "prd_section": ""}}
+    records = rules.record_numbers({"GRPH-1": {}, "GRPH-2": {}, "GRPH-3": {}})
+    assert 1.0 not in records
+    for prose in ("Everything is now on one page", "in one place"):
+        c = _card(what_changed=prose, sources=[_src("what_changed")])
+        assert rules.check_card(c, texts, records) == []
+    assert rules.numbers("one page") == set()
+    assert rules.numbers("once") == set()
+    assert 1.0 in rules.numbers("one ms")
+    assert 1.0 in rules.numbers("one times faster")
+
+
+def test_plain_card_with_a_number_in_the_title_passes():
+    texts = {"GRPH-1": {"ticket": "Run 4 checks at the same time", "evidence": "",
+                        "prd_section": ""}}
+    plain = _card(group="Under the hood", title="Run 4 checks at the same time")
+    assert rules.check_card(plain, texts) == []
+    drafted = _card(group="New", title="Run 4 checks at the same time",
+                    what_changed="Checks run together", sources=[_src("what_changed")])
+    assert rules.check_card(drafted, texts) == []
+
+
+def test_make_story_marks_a_card_when_texts_given():
     facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
     draft = {"cards": [{"ticket": "GRPH-1", "group": "New", "title": "A", "order": 1,
                         "what_changed": "Now 42", "sources": [_src("what_changed")]}]}
     assert rs.make_story("v", facts, draft)
-    with pytest.raises(rs.StoryInvalid, match="42"):
-        rs.make_story("v", facts, draft, source_texts=TEXTS)
+    marked = rs.make_story("v", facts, draft, source_texts=TEXTS)
+    assert any("42" in r for r in marked["cards"][0]["reasons"])
 
 
-def test_save_story_and_read_story_refuse_an_unsourced_number():
+def test_save_story_marks_an_unsourced_number_and_read_story_keeps_the_page():
     facts = {"GRPH-1": {"model": None, "send_backs": 0, "prd": None}}
     draft = {"release": "v", "cards": [{"ticket": "GRPH-1", "group": "New", "title": "A",
                                         "order": 1, "what_changed": "Now 42",
                                         "sources": [_src("what_changed")]}]}
-    with pytest.raises(rs.StoryInvalid, match="42"):
-        rs.save_story(draft, facts, TEXTS)
+    saved = rs.save_story(draft, facts, TEXTS)
+    assert any("42" in r for r in saved["cards"][0]["reasons"])
     with pytest.raises(rs.StoryInvalid, match="source texts"):
         rs.save_story(draft, facts, None)
-    assert rs.read_story(draft, facts, source_texts=TEXTS) is None
+    shown = rs.read_story(saved, facts)
+    assert shown is not None and shown["cards"][0]["what_changed"] == "Now 42"
     ok = {"release": "v", "cards": [{"ticket": "GRPH-1", "group": "New", "title": "A",
                                      "order": 1, "what_changed": "Search is quicker",
                                      "sources": [_src("what_changed")]}]}
     assert rs.save_story(ok, facts, TEXTS)["cards"][0]["what_changed"] == "Search is quicker"
+
+
+def test_ninety_five_ticket_release_with_numbered_titles_is_saved_and_read_back():
+    facts = {f"GRPH-{i}": {"model": None, "send_backs": 0, "prd": None} for i in range(1, 96)}
+    texts = {k: {"ticket": f"Run {i} checks at the same time\n", "evidence": "",
+                 "prd_section": ""} for i, k in enumerate(facts, 1)}
+    cards = [{"ticket": k, "group": "Under the hood", "title": f"Run {i} checks at the same time",
+              "order": i, "what_changed": "", "how_it_helps": "", "sources": []}
+             for i, k in enumerate(facts, 1)]
+    saved = rs.save_story({"release": "v", "cards": cards}, facts, texts)
+    assert len(saved["cards"]) == 95
+    assert all(not c.get("reasons") for c in saved["cards"])
+    got = rs.read_story(saved, facts)
+    assert got is not None and len(got["cards"]) == 95
+    assert [c["title"] for c in got["cards"]] == [c["title"] for c in cards]

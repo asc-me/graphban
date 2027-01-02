@@ -268,7 +268,7 @@ def test_batch_gets_three_minutes_and_a_hung_call_is_ended(monkeypatch):
     assert rsd.BATCH_SECONDS == 180
 
 
-def test_draft_cards_retries_then_plain_cards_an_unsourced_number(db, proj):
+def test_draft_cards_marks_an_unsourced_number_and_keeps_the_card(db, proj):
     rel = _setup(db, proj)
     item = db.get(Item, "in-1")
     facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
@@ -285,13 +285,32 @@ def test_draft_cards_retries_then_plain_cards_an_unsourced_number(db, proj):
                                        {"claim": "how_it_helps", "kind": "ticket", "ref": t}]}]}
 
     out = rsd.draft_cards(entries, facts, ask, clock=Clock(), source_texts=texts)
-    assert len(calls) == 2
-    assert out["state"] == "partial"
-    assert out["cards"][0]["group"] == "Under the hood"
-    assert "42" not in (out["cards"][0]["what_changed"] or "")
+    assert len(calls) == 1
+    assert out["cards"][0]["what_changed"] == "Now 42 pages"
+    assert any("42" in r for r in out["cards"][0]["reasons"])
 
 
-def test_draft_cards_retries_then_plain_cards_a_source_outside_the_release():
+def test_one_bad_card_of_ten_is_marked_and_the_other_nine_stay_drafted():
+    es, calls = _entries(10), []
+
+    def ask(prompt, timeout=None):
+        calls.append(1)
+        r = _good(_tickets_in(prompt))
+        r["cards"][0]["what_changed"] = "Now 42 pages"
+        return r
+
+    out = rsd.draft_cards(es, _facts(es), ask, clock=Clock())
+    assert len(calls) == 1
+    cards = {c["ticket"]: c for c in out["cards"]}
+    assert cards["T-0"]["what_changed"] == "Now 42 pages"
+    assert any("42" in r for r in cards["T-0"]["reasons"])
+    for i in range(1, 10):
+        assert cards[f"T-{i}"]["title"] == f"AI T-{i}"
+        assert not cards[f"T-{i}"].get("reasons")
+        assert cards[f"T-{i}"]["group"] == "New"
+
+
+def test_draft_cards_marks_a_source_outside_the_release():
     es, calls = _entries(1), []
 
     def ask(prompt, timeout=None):
@@ -302,6 +321,32 @@ def test_draft_cards_retries_then_plain_cards_a_source_outside_the_release():
         return r
 
     out = rsd.draft_cards(es, _facts(es), ask, clock=Clock())
-    assert len(calls) == 2
-    assert out["state"] == "partial"
-    assert out["cards"][0]["title"] == "Title 0"
+    assert len(calls) == 1
+    assert out["cards"][0]["title"] == "AI T-0"
+    assert any("T-99" in r for r in out["cards"][0]["reasons"])
+
+
+def test_a_number_only_in_the_prd_section_text_passes(db, proj):
+    from app.models import Prd, PrdVersion
+
+    rel = _setup(db, proj)
+    item = db.get(Item, "in-1")
+    item.prd_id, item.prd_section, item.baseline_at_claim = "GRPH-P9", "Speed", "1.0"
+    item.description = "Search is quicker"
+    db.add(Prd(id="GRPH-P9", project_id=proj, number=9, title="Speed",
+               body="## Speed\n\nSearch now takes 40 ms.\n"))
+    db.add(PrdVersion(prd_id="GRPH-P9", project_id=proj, version="1.0",
+                      body="## Speed\n\nSearch now takes 40 ms.\n"))
+    db.commit()
+    facts = {item.key: {"model": None, "send_backs": 0, "prd": None}}
+    texts = rsd.release_source_texts(db, rel, facts)
+    assert "40" in texts[item.key]["prd_section"]
+    assert rsd.ticket_entry(item, db)["prd_section"] != "Speed"
+    assert "40" in rsd.ticket_entry(item, db)["prd_section"]
+    from app.services import release_story_rules as rules
+
+    card = {"ticket": item.key, "group": "Better", "title": "Faster",
+            "what_changed": "Takes 40 ms, measured by CI on the test runner",
+            "how_it_helps": "", "sources": [{"claim": "what_changed", "kind": "prd_section",
+                                             "ref": item.key}]}
+    assert rules.check_card(card, texts) == []

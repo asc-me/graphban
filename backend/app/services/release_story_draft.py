@@ -13,8 +13,9 @@ import threading
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Item, Release
+from app.models import Item, Prd, PrdVersion, Release
 from app.services import fleet
+from app.services import prds as prds_svc
 from app.services import release_story as story_svc
 from app.services import release_story_rules as rules
 from app.services.scrub import scrub
@@ -70,10 +71,33 @@ def _notes(evidence) -> list[str]:
     return out
 
 
-def ticket_entry(item: Item) -> dict:
+def prd_section_text(db: Session, item: Item) -> str:
+    """The PRD section body at the version the ticket was built from, or the heading."""
+    heading = item.prd_section or ""
+    if not item.prd_id or not heading:
+        return heading
+    body = None
+    version = item.baseline_at_claim
+    if version:
+        row = db.scalars(select(PrdVersion).where(
+            PrdVersion.prd_id == item.prd_id, PrdVersion.version == version,
+            PrdVersion.project_id == item.project_id)).first()
+        if row is not None:
+            body = row.body
+    if body is None:
+        prd = db.get(Prd, (item.project_id, item.prd_id))
+        body = prd.body if prd is not None else None
+    if not body:
+        return heading
+    text = prds_svc.section_bodies(body).get(heading)
+    return text if text is not None else heading
+
+
+def ticket_entry(item: Item, db: Session | None = None) -> dict:
     """One ticket as the model sees it. Built field by field, so nothing else can leak in."""
     description = item.description or ""
     clauses, _ = fleet.parse_acceptance(description)
+    section = prd_section_text(db, item) if db is not None else (item.prd_section or "")
     return {
         "ticket": item.key,
         "title": _clean(item.title),
@@ -81,7 +105,7 @@ def ticket_entry(item: Item) -> dict:
         "acceptance": [_clean(c) for c in clauses],
         "type": item.kind or "",
         "areas": [_clean(t) for t in (item.touchpoints or []) if isinstance(t, str)],
-        "prd_section": _clean(item.prd_section or ""),
+        "prd_section": _clean(section),
         "measurements": _measurements(item.evidence),
         "notes": _notes(item.evidence),
     }
@@ -97,14 +121,16 @@ def model_input(db: Session, release: Release) -> dict:
     facts = story_svc.ticket_facts(db, release)
     return {"instructions": INSTRUCTIONS, "max_large_cards": MAX_LARGE,
             "release": release.version,
-            "tickets": [ticket_entry(i) for i in release_items(db, release, facts)]}
+            "tickets": [ticket_entry(i, db) for i in release_items(db, release, facts)]}
 
 
 def release_source_texts(db: Session, release: Release,
                          facts: dict[str, dict] | None = None) -> dict[str, dict]:
     """What each ticket in the release says, for the source and number checks."""
     facts = facts if facts is not None else story_svc.ticket_facts(db, release)
-    return rules.source_texts(release_items(db, release, facts))
+    items = release_items(db, release, facts)
+    sections = {i.key: prd_section_text(db, i) for i in items}
+    return rules.source_texts(items, sections)
 
 
 def source_texts_for_tag(db: Session, tag: str) -> dict[str, dict] | None:
@@ -170,7 +196,7 @@ def _batch_cards(raw, batch: list[dict], orders: dict[str, int], facts: dict,
             raise story_svc.StoryInvalid(f"unexpected card for {card['ticket']}")
         problems = rules.check_card(card, texts, records)
         if problems:
-            raise story_svc.StoryInvalid("; ".join(problems))
+            card["reasons"] = problems
         seen.add(card["ticket"])
         out.append(card)
     if seen != wanted:
@@ -207,8 +233,9 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
     """Draft cards for `entries` (ticket_entry dicts, in release order) 10 tickets at a time.
 
     `ask(prompt, timeout=seconds)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that
-    raises, is invalid, fails the source and number rules, or takes over 3 minutes is retried
-    once; then its tickets become plain cards. After 30 minutes, or when `should_stop()` is
+    raises, is invalid, or takes over 3 minutes is retried once; then its tickets become
+    plain cards. A card that fails a source or number rule is kept and marked with the
+    reasons; the batch is not retried for that. After 30 minutes, or when `should_stop()` is
     true, every unfinished ticket becomes a plain card and what is done is kept. `kept` holds
     cards a person edited: they are left exactly as they are and never sent to the model.
     `source_texts` is what each ticket's sources say; when omitted it is built from `entries`.
