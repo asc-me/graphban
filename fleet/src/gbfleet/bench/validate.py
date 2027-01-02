@@ -285,7 +285,9 @@ def _build(repo: Path, task: Task, *, skip_base: bool = False,
         return Verdict(task.id, at_ref, why)
     if at_ref == FAIL:
         return Verdict(task.id, "red_at_reference", "the check fails on the reference solution")
-    if skip_literal:
+    # A G3 task leaves one rule out of its brief on purpose, so a literal reading is allowed to
+    # miss it; the rule is what the child is asked to say it guessed.
+    if skip_literal or task.missing_rule is not None:
         return Verdict(task.id, "ok")
     return _literal(repo, task)
 
