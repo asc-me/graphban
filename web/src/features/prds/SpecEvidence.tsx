@@ -328,8 +328,9 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
   const secEnforced = ev.levels?.security_review === "enforce";
   const held = ev.todo.filter((t) => t.blocking);
   const heldWhat = [ev.holds?.approval.length ? "approving this spec" : "", ev.holds?.signoff.length ? "signing off work" : ""].filter(Boolean).join(" and ");
+  const heldVerb = ev.holds?.approval.length && ev.holds?.signoff.length ? "are held" : "is held";
   const blockLine = held.length > 0
-    ? `Security review is set to enforce: ` + (heldWhat ? `${heldWhat} is held until the rows marked Blocking are cleared.` : "the rows marked Blocking are held.")
+    ? `Security review is set to enforce: ` + (heldWhat ? `${heldWhat} ${heldVerb} until the rows marked Blocking are cleared.` : "the rows marked Blocking are held.")
     : n === 0 ? "Every check is clear." : "None of this blocks anything. Specs can still be approved and work signed off while it is open.";
   return (
     <div className="space-y-1" data-testid="spec-evidence">

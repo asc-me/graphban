@@ -143,10 +143,13 @@ export function ReviewLevelControls({ projectId, slug, canEdit, differingRules }
   const r = level.data.ratings;
   const findings = review.data && review.data.status !== "Not reviewed" ? review.data.findings : [];
   const differs = differingRules ?? (review.data && review.data.status !== "Not reviewed" ? review.data.final_check?.named.differs ?? [] : []);
-  const chooseLevel = (l: (typeof LEVELS)[number]) => {
+  const chooseLevel = async (l: (typeof LEVELS)[number]) => {
     setErr(null);
     if (l === "enforce") {
-      if (!window.confirm(`${enforceQuestion(preview)}\nSet the level to enforce?`)) return;
+      // Read again on click: a review asked for or turned off since the tab opened
+      // must not leave the question naming yesterday's holds.
+      const fresh = preview.isPending ? preview : await preview.refetch();
+      if (!window.confirm(`${enforceQuestion(fresh)}\nSet the level to enforce?`)) return;
     }
     setLevel.mutate(l, { onError: fail });
   };

@@ -55,6 +55,7 @@ describe("review level controls", () => {
     setup("owner", true);
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
     fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
     await waitFor(() => expect(m.setSpecReviewLevel).toHaveBeenCalledWith("p", "enforce"));
     confirm.mockRestore();
   });
@@ -70,7 +71,7 @@ describe("review level controls", () => {
     await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(await screen.findByTestId("level-enforce"));
-    expect(confirm).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(confirm).toHaveBeenCalledTimes(1));
     expect(String(confirm.mock.calls[0][0])).toMatch(/rule 'r1' differs/);
     expect(m.setSpecReviewLevel).not.toHaveBeenCalled();
     confirm.mockRestore();
@@ -81,6 +82,7 @@ describe("review level controls", () => {
     await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(String(confirm.mock.calls[0][0])).toMatch(/auth:.*required security review has not been made/);
     expect(String(confirm.mock.calls[0][0])).not.toMatch(/would hold nothing/);
     confirm.mockRestore();
@@ -91,6 +93,7 @@ describe("review level controls", () => {
     await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(String(confirm.mock.calls[0][0])).toMatch(/billing: open high finding/);
     confirm.mockRestore();
   });
@@ -109,8 +112,24 @@ describe("review level controls", () => {
     await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());
     const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
     fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
     expect(String(confirm.mock.calls[0][0])).toMatch(/could not be worked out/);
     expect(String(confirm.mock.calls[0][0])).not.toMatch(/would hold nothing/);
+    confirm.mockRestore();
+  });
+
+  it("choosing enforce names how many more holds there are past eight", async () => {
+    const holds = Array.from({ length: 10 }, (_, i) => `spec-${i}: open high finding SF-${i}`);
+    setup("owner", true, holds);
+    await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    const asked = String(confirm.mock.calls[0][0]);
+    expect(asked).toMatch(/spec-0: open high finding SF-0/);
+    expect(asked).toMatch(/spec-7: open high finding SF-7/);
+    expect(asked).not.toMatch(/spec-8:/);
+    expect(asked).toMatch(/and 2 more/);
     confirm.mockRestore();
   });
 

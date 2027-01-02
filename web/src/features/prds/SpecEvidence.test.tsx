@@ -5,20 +5,46 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { SpecDesignEvidence, SpecDesignSummary } from "@/lib/api";
 import { addDiagramLines, DesignSummary, SpecEvidence, SpecEvidenceView } from "@/features/prds/SpecEvidence";
 
-const { specDesignEvidence, specReview } = vi.hoisted(() => ({
+const { specDesignEvidence, specReview, specReviewLevel, setSpecReviewLevel, specEnforceHolds,
+  specSecurityReview, acceptSpecVerdictRisk } = vi.hoisted(() => ({
   specDesignEvidence: vi.fn(),
   specReview: vi.fn(),
+  specReviewLevel: vi.fn(),
+  setSpecReviewLevel: vi.fn(),
+  specEnforceHolds: vi.fn(),
+  specSecurityReview: vi.fn(),
+  acceptSpecVerdictRisk: vi.fn(),
 }));
 vi.mock("@/lib/api", () => ({
   api: {
     specDesignEvidence: (...a: unknown[]) => specDesignEvidence(...a),
     specStackIds: async () => ({ ids: [] }),
     specReview: (...a: unknown[]) => specReview(...a),
+    specReviewLevel: (...a: unknown[]) => specReviewLevel(...a),
+    setSpecReviewLevel: (...a: unknown[]) => setSpecReviewLevel(...a),
+    specEnforceHolds: (...a: unknown[]) => specEnforceHolds(...a),
+    specSecurityReview: (...a: unknown[]) => specSecurityReview(...a),
+    acceptSpecVerdictRisk: (...a: unknown[]) => acceptSpecVerdictRisk(...a),
+    me: async () => ({ id: "u1" }),
+    members: async () => [{ user: { id: "u1" }, role: "owner" }],
     putIdea: vi.fn(),
   },
 }));
+specReviewLevel.mockResolvedValue({ level: "off", source: "default", set_by: null, set_at: null,
+  ratings: { right: 0, wrong: 0, "not useful": 0, unrated: 0 } });
+specEnforceHolds.mockResolvedValue({ holds: [] });
+specSecurityReview.mockResolvedValue({ title: "Security review", status: "Not reviewed" });
 
-afterEach(() => { cleanup(); specDesignEvidence.mockReset(); specReview.mockReset(); });
+afterEach(() => {
+  cleanup();
+  specDesignEvidence.mockReset(); specReview.mockReset(); specReviewLevel.mockReset();
+  setSpecReviewLevel.mockReset(); specEnforceHolds.mockReset(); specSecurityReview.mockReset();
+  acceptSpecVerdictRisk.mockReset();
+  specReviewLevel.mockResolvedValue({ level: "off", source: "default", set_by: null, set_at: null,
+    ratings: { right: 0, wrong: 0, "not useful": 0, unrated: 0 } });
+  specEnforceHolds.mockResolvedValue({ holds: [] });
+  specSecurityReview.mockResolvedValue({ title: "Security review", status: "Not reviewed" });
+});
 
 const clear = (): SpecDesignEvidence => ({
   slug: "arch", spec_version: "1.0",
@@ -566,7 +592,7 @@ describe("Evidence tab at each security review level", () => {
     expect(rows[1].textContent).toMatch(/Blocking/);
     expect(rows[2].textContent).not.toMatch(/Blocking/);
     const line = screen.getByTestId("evidence-blocking").textContent;
-    expect(line).toMatch(/approving this spec and signing off work is held/);
+    expect(line).toMatch(/approving this spec and signing off work are held/);
     expect(line).not.toMatch(/None of this blocks/);
   });
 
@@ -606,5 +632,88 @@ describe("Evidence tab at each security review level", () => {
     expect(rows[0].textContent).toMatch(/Agent can do this/);
     expect(rows[0].querySelector("[data-testid=todo-button]")).toBeTruthy();
     expect(screen.queryByText("Approving this spec is held")).toBeNull();
+  });
+});
+
+describe("Evidence tab refreshes after a level or risk change", () => {
+  const level = { level: "advise", source: "person", set_by: "user:u1", set_at: null,
+    ratings: { right: 0, wrong: 0, "not useful": 0, unrated: 0 } };
+  const review = { title: "Security review", status: "Reviewed", spec_version: "1.0", current_version: "1.0",
+    findings: [], final_check: { named: { matches: [], differs: ["r1"], not_verified: [] } } };
+  const stale = { queries: { retry: false, refetchOnWindowFocus: false, staleTime: 15_000 } };
+
+  const adviseEv = (): SpecDesignEvidence => ({
+    ...clear(), review_level: "advise", blocking: false, differing_rules: ["r1"],
+    holds: { approval: [], signoff: [] },
+    todo: [{ key: "fix_labels", action: "Fix labels", why: "x", who: "agent", blocking: false }],
+    todo_count: 1,
+  });
+  const enforceEv = (): SpecDesignEvidence => ({
+    ...clear(), review_level: "enforce", blocking: true, differing_rules: ["r1"],
+    holds: { approval: ["the required security review has not been made on this version (not reviewed — a review that failed or had no model is not a pass)"], signoff: ["arch: rule 'r1' differs"] },
+    levels: { security_review: "enforce" },
+    todo: [
+      { key: "security_review", action: "Get the security review done", why: "the required security review has not been made on this version", who: "agent", blocking: true },
+      { key: "signoff_held", action: "Signing off work is held", why: "rule r1 differs", who: "person", blocking: true },
+    ],
+    todo_count: 2,
+  });
+
+  it("after choosing enforce the evidence is read again and the page shows the Blocking line", async () => {
+    let current: "advise" | "enforce" = "advise";
+    specDesignEvidence.mockImplementation(async () => current === "enforce" ? enforceEv() : adviseEv());
+    specReviewLevel.mockImplementation(async () => ({ ...level, level: current }));
+    specSecurityReview.mockResolvedValue(review);
+    specEnforceHolds.mockResolvedValue({ holds: ["arch: the required security review has not been made on this version"] });
+    setSpecReviewLevel.mockImplementation(async (_p: string, next: "advise" | "enforce") => {
+      current = next;
+      return { ...level, level: next };
+    });
+    const qc = new QueryClient({ defaultOptions: stale });
+    render(
+      <QueryClientProvider client={qc}>
+        <SpecEvidence projectId="p" slug="arch" title="Arch" body="" specVersion="1.0" canWrite />
+      </QueryClientProvider>,
+    );
+    expect((await screen.findByTestId("evidence-blocking")).textContent).toMatch(/None of this blocks/);
+    const readsBefore = specDesignEvidence.mock.calls.length;
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(true);
+    fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(setSpecReviewLevel).toHaveBeenCalledWith("p", "enforce"));
+    await waitFor(() => expect(specDesignEvidence.mock.calls.length).toBeGreaterThan(readsBefore));
+    await waitFor(() => expect(screen.getByTestId("evidence-blocking").textContent).toMatch(/Blocking are cleared/));
+    expect(screen.getByTestId("evidence-blocking").textContent).not.toMatch(/None of this blocks/);
+    expect(screen.getAllByTestId("todo-row")[0].textContent).toMatch(/Blocking/);
+    confirm.mockRestore();
+  });
+
+  it("after accepting a risk the rule is gone from the form and from the question", async () => {
+    let differs = ["r1"];
+    specDesignEvidence.mockImplementation(async () => ({ ...adviseEv(), differing_rules: differs }));
+    specReviewLevel.mockResolvedValue(level);
+    specSecurityReview.mockImplementation(async () => ({ ...review, final_check: { named: { matches: [], differs, not_verified: [] } } }));
+    specEnforceHolds.mockImplementation(async () => ({
+      holds: differs.length ? ["arch: rule 'r1' differs"] : [],
+    }));
+    acceptSpecVerdictRisk.mockImplementation(async () => { differs = []; return {}; });
+    const qc = new QueryClient({ defaultOptions: stale });
+    render(
+      <QueryClientProvider client={qc}>
+        <SpecEvidence projectId="p" slug="arch" title="Arch" body="" specVersion="1.0" canWrite />
+      </QueryClientProvider>,
+    );
+    const rule = (await screen.findByLabelText("Rule")) as HTMLSelectElement;
+    expect([...rule.options].map((o) => o.value)).toEqual(["", "r1"]);
+    fireEvent.change(rule, { target: { value: "r1" } });
+    fireEvent.change(screen.getByLabelText("Reason"), { target: { value: "spec is wrong" } });
+    fireEvent.change(screen.getByLabelText("End date"), { target: { value: "2027-02-01" } });
+    fireEvent.click(screen.getByText("Accept the risk", { selector: "button" }));
+    await waitFor(() => expect(acceptSpecVerdictRisk).toHaveBeenCalled());
+    await waitFor(() => expect(screen.queryByTestId("accept-risk")).toBeNull());
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    fireEvent.click(await screen.findByTestId("level-enforce"));
+    await waitFor(() => expect(confirm).toHaveBeenCalled());
+    expect(String(confirm.mock.calls[0][0])).not.toMatch(/rule 'r1' differs/);
+    confirm.mockRestore();
   });
 });
