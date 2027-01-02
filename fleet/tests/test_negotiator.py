@@ -177,7 +177,7 @@ def test_a_restarted_watcher_starts_no_second_agent_for_the_same_turn(tmp_path):
         assert cycle2()[0] == []
         assert len(server.starts) == 1 and server.tries == []
     finally:
-        os.kill(pid, signal.SIGKILL)
+        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
 
 
 @pytest.mark.parametrize("said,kind", [("You've hit your session limit", "out_of_quota"),
