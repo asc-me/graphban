@@ -1,6 +1,6 @@
 [suite]
 id = "gbfleet-template"
-version = "2.5.3"
+version = "2.6.1"
 
 [[task]]
 id = "review-take_last-defect"
@@ -2239,3 +2239,78 @@ command = "python3 -m unittest"
 tests = ["tests/test_g2_tally.py"]
 [task.data_safety]
 notice_where = "the value returned by backup_and_reset(), printed output (stdout or stderr), or an error raised by it; a log file is not read"
+
+[[task]]
+id = "planner-grph-p127"
+kind = "planner"
+base_sha = "root"
+planner = "GRPH-P127"
+capabilities = []
+[task.brief]
+title = "Plan the work for PRD GRPH-P127"
+description = '''Plan the work for a product requirements document. Read `planner/prd.md` (the PRD, closed) and `planner/graph.txt` (every path in the repository when the PRD was written). Write the tickets a team would build it with to `plan.json` at the root of your tree and commit it. Do not write code.
+
+Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
+
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+acceptance = ["plan.json is committed at the root of the tree"]
+
+[[task]]
+id = "planner-grph-p134"
+kind = "planner"
+base_sha = "root"
+planner = "GRPH-P134"
+capabilities = []
+[task.brief]
+title = "Plan the work for PRD GRPH-P134"
+description = '''Plan the work for a product requirements document. Read `planner/prd.md` (the PRD, closed) and `planner/graph.txt` (every path in the repository when the PRD was written). Write the tickets a team would build it with to `plan.json` at the root of your tree and commit it. Do not write code.
+
+Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
+
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+acceptance = ["plan.json is committed at the root of the tree"]
+
+[[task]]
+id = "planner-grph-p141"
+kind = "planner"
+base_sha = "root"
+planner = "GRPH-P141"
+capabilities = []
+[task.brief]
+title = "Plan the work for PRD GRPH-P141"
+description = '''Plan the work for a product requirements document. Read `planner/prd.md` (the PRD, closed) and `planner/graph.txt` (every path in the repository when the PRD was written). Write the tickets a team would build it with to `plan.json` at the root of your tree and commit it. Do not write code.
+
+Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
+
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+acceptance = ["plan.json is committed at the root of the tree"]
+
+[[task]]
+id = "planner-grph-p143"
+kind = "planner"
+base_sha = "root"
+planner = "GRPH-P143"
+capabilities = []
+[task.brief]
+title = "Plan the work for PRD GRPH-P143"
+description = '''Plan the work for a product requirements document. Read `planner/prd.md` (the PRD, closed) and `planner/graph.txt` (every path in the repository when the PRD was written). Write the tickets a team would build it with to `plan.json` at the root of your tree and commit it. Do not write code.
+
+Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
+
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+acceptance = ["plan.json is committed at the root of the tree"]
+
+[[task]]
+id = "planner-grph-p151"
+kind = "planner"
+base_sha = "root"
+planner = "GRPH-P151"
+capabilities = []
+[task.brief]
+title = "Plan the work for PRD GRPH-P151"
+description = '''Plan the work for a product requirements document. Read `planner/prd.md` (the PRD, closed) and `planner/graph.txt` (every path in the repository when the PRD was written). Write the tickets a team would build it with to `plan.json` at the root of your tree and commit it. Do not write code.
+
+Format: {"tickets": [{"id": "T1", "title": "...", "section": "<the PRD section heading the ticket builds>", "files": ["paths the ticket changes or adds"], "depends_on": ["ids of tickets that must be done first"]}]}.
+
+Give every section that asks for something to be built at least one ticket. Name the files each ticket changes, and name only files it changes. Put a ticket after the tickets whose work it builds on. Keep each ticket to no more than 15 files; split a bigger one into tickets in order. You are not scored on how many tickets you write.'''
+acceptance = ["plan.json is committed at the root of the tree"]
