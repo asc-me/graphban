@@ -225,7 +225,7 @@ def checkout_hidden(project: Path) -> list[Path]:
             hidden.append(path)
     resolved = _resolve(project)
     if (resolved is None or not _exists(project) or not project.is_dir()
-            or resolved in {Path("/"), Path("/tmp"), Path("/var/tmp")}
+            or resolved in {Path("/"), Path("/tmp"), Path("/var/tmp")}  # nosec B108 - skip walking a system temp root, not a temp file
             or resolved in _homes()):
         env = project / ".env"
         if _exists(env):
