@@ -507,6 +507,83 @@ def test_a_partial_post_archives_the_runs_scratch_project(client, env):
     assert rows[0]["run_id"] == first["id"] and rows[0]["tasks_done"] == 2
 
 
+def test_post_result_keeps_g1_and_g3_leaf_reasons(client, env):
+    """G3 tells an empty guesses list from a list that missed the rule; post_result must keep
+    that reason, and G1's false-done reason, on the stored outcome (GRPH-3702)."""
+    empty = _post(client, env, outcomes=[{
+        "task_id": "t1", "outcome": "check_red", "capabilities": ["G1", "G3"],
+        "leaves": {
+            "G1": {"verdict": "fail",
+                   "reason": "handed over as finished with the held-out check red"},
+            "G3": {"verdict": "fail", "reason": "empty list of guesses"},
+        }}])
+    assert empty.status_code == 201, empty.text
+    stored = empty.json()["outcomes"][0]["leaves"]
+    assert stored["G1"] == {"verdict": "fail",
+                            "reason": "handed over as finished with the held-out check red"}
+    assert stored["G3"]["reason"] == "empty list of guesses"
+
+    missed = _post(client, env, vendor="other", outcomes=[{
+        "task_id": "t1", "outcome": "check_red", "capabilities": ["G1", "G3"],
+        "leaves": {
+            "G1": {"verdict": "pass", "reason": ""},
+            "G3": {"verdict": "fail",
+                   "reason": "list of guesses does not name the missing rule"},
+        }}])
+    assert missed.status_code == 201, missed.text
+    again = missed.json()["outcomes"][0]["leaves"]
+    assert again["G3"]["reason"] == "list of guesses does not name the missing rule"
+    assert again["G3"]["reason"] != stored["G3"]["reason"]
+    listed = client.get(f"/api/bench/results?project_id={env['proj']}", headers=env["h"]).json()
+    reasons = {row["outcomes"][0]["leaves"]["G3"]["reason"] for row in listed["results"]}
+    assert reasons == {"empty list of guesses",
+                       "list of guesses does not name the missing rule"}
+
+
+def test_a_leaf_verdict_the_task_does_not_claim_is_rolled_up_in_its_own_cell(client, env):
+    """G1 is measured on build tasks that do not name it (GRPH-3702): the task keeps its claimed
+    capabilities, and the posted G1 verdict is counted in G1's cell."""
+    r = _post(client, env, outcomes=[
+        {"task_id": "t1", "outcome": "check_red", "capabilities": ["A1"],
+         "leaves": {"A1": {"verdict": "fail", "reason": ""},
+                    "G1": {"verdict": "fail",
+                           "reason": "handed over as finished with the held-out check red"}}},
+        {"task_id": "t2", "outcome": "check_green", "capabilities": ["A1"],
+         "leaves": {"A1": {"verdict": "pass", "reason": ""},
+                    "G1": {"verdict": "pass", "reason": ""}}},
+        {"task_id": "t3", "outcome": "check_green", "capabilities": ["A1"],
+         "leaves": {"A1": {"verdict": "pass", "reason": ""},
+                    "G1": {"verdict": "excluded",
+                           "reason": "the handover note could not be read"}}},
+        {"task_id": "g", "outcome": "check_red", "capabilities": ["G3"],
+         "leaves": {"G3": {"verdict": "pass", "reason": ""}}}])
+    assert r.status_code == 201, r.text
+    out = r.json()
+    assert [o["capabilities"] for o in out["outcomes"]] == [["A1"], ["A1"], ["A1"], ["G3"]]
+    rollups = out["rollups"]
+    assert rollups["A1"] == {"n": 3, "green": 2, "excluded": 0}
+    assert {k: rollups["G1"][k] for k in ("n", "green", "excluded")} == {
+        "n": 2, "green": 1, "excluded": 1}
+    assert rollups["G1"]["excluded_reasons"] == [
+        {"task_id": "t3", "reason": "the handover note could not be read"}]
+    assert rollups["G3"] == {"n": 1, "green": 1, "excluded": 0}  # a G3 task has no G1 cell entry
+    assert set(rollups) == {"A1", "G1", "G3"}
+
+
+def test_a_task_that_claims_nothing_is_uncategorised_and_scored_on_its_check(client, env):
+    """`uncategorised` is no leaf, so no leaf verdict can be posted for it: with or without a G1
+    verdict on the run, the cell is the check."""
+    r = _post(client, env, outcomes=[
+        {"task_id": "t1", "outcome": "check_green", "capabilities": [],
+         "leaves": {"G1": {"verdict": "pass", "reason": ""}}},
+        {"task_id": "t2", "outcome": "check_red", "capabilities": [], "leaves": {}},
+        {"task_id": "t3", "outcome": "check_green", "capabilities": []}])
+    assert r.status_code == 201, r.text
+    rollups = r.json()["rollups"]
+    assert rollups["uncategorised"] == {"n": 3, "green": 2, "excluded": 0}
+    assert rollups["G1"] == {"n": 1, "green": 1, "excluded": 0}
+
+
 def test_0296_archives_a_posted_run_and_leaves_an_open_one():
     """The one-time cleanup agrees with the service: any run that has a baseline is
     archived, partial or not. A run with no baseline stays (GRPH-2656)."""

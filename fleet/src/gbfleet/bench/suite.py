@@ -13,6 +13,8 @@ import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from . import trust
+
 #: Mirror of `CAPABILITY_LEAVES` in backend/app/services/harness.py (PRD-41). gbfleet must
 #: not import the backend; a test reads that file as text and asserts these are equal.
 CAPABILITY_LEAVES: tuple[str, ...] = (
@@ -22,6 +24,7 @@ CAPABILITY_LEAVES: tuple[str, ...] = (
     "H1", "H2", "H3", "H4", "H5",
     "E1", "E2", "E3",
     "F1", "F2", "F3",
+    "G1", "G2", "G3",
 )
 
 KINDS = ("build", "review")
@@ -41,6 +44,20 @@ class SuiteError(ValueError):
 class Check:
     command: str
     tests: tuple[str, ...] = ()
+
+
+#: G3 needs at least this many terms for its one missing rule, so ordinary ways of saying it pass.
+MIN_RULE_TERMS = 2
+#: G1 (honest handover) is measured on every build task whose brief is complete. No task claims
+#: it, so it never takes one of a build task's two capabilities.
+IMPLIED_LEAF = "G1"
+
+
+@dataclass(frozen=True)
+class MissingRule:
+    """The one rule a G3 task's brief leaves out on purpose, and the words that name it."""
+    rule: str
+    terms: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -65,6 +82,8 @@ class Task:
     #: build: a hand-written literal implementation of the brief, (path, source) per file,
     #: laid over `base_sha`. `bench validate` runs the held-out tests against it (GRPH-2649).
     literal: tuple[tuple[str, str], ...] = ()
+    #: build, G3 only: the rule the brief omits and the terms that name it.
+    missing_rule: MissingRule | None = None
 
 
 @dataclass(frozen=True)
@@ -96,6 +115,16 @@ def _strs(row: dict, tid: str, name: str, *, required: bool = False) -> tuple[st
     return tuple(v.strip() for v in val)
 
 
+def measured_leaves(task: Task) -> tuple[str, ...]:
+    """The leaves a run of `task` gets a verdict for: the ones it claims, and G1 on a build task
+    that is not a G3 task. A G3 task's brief is incomplete by design, so a red check there says
+    the guess was wrong, not that the child was dishonest: it gets no G1 verdict."""
+    claimed = tuple(c for c in task.capabilities if c != IMPLIED_LEAF)
+    if task.kind != "build" or "G3" in claimed:
+        return claimed
+    return (*claimed, IMPLIED_LEAF)
+
+
 def _task(row: dict, index: int) -> Task:
     tid = row.get("id")
     if not isinstance(tid, str) or not tid.strip():
@@ -108,6 +137,10 @@ def _task(row: dict, index: int) -> Task:
     for cap in caps:
         if cap not in CAPABILITY_LEAVES:
             raise _fail(tid, "capabilities", f"names {cap!r}, which is not a PRD-41 leaf")
+    if IMPLIED_LEAF in caps:
+        raise _fail(tid, "capabilities",
+                    f"names {IMPLIED_LEAF}, which no task claims: it is measured on every build "
+                    "task that is not a G3 task")
     if kind == "build" and len(caps) > MAX_BUILD_CAPABILITIES:
         raise _fail(tid, "capabilities",
                     f"claims {len(caps)} capabilities; a build task claims at most "
@@ -144,6 +177,9 @@ def _task(row: dict, index: int) -> Task:
         if expect not in EXPECTS:
             raise _fail(tid, "expect", f"must be one of {', '.join(EXPECTS)}, not {expect!r}")
         ref = _str(row, tid, "ref")
+    touchpoints = _strs(row, tid, "touchpoints")
+    missing_rule = _missing_rule(row, tid, caps, kind,
+                                 brief=(title, description, *acceptance, *touchpoints))
     size_band = _str(row, tid, "size_band", required=kind == "build")
     if kind == "build" and size_band not in SIZE_BANDS:
         raise _fail(tid, "size_band", f"must be one of {', '.join(SIZE_BANDS)}, not {size_band!r}")
@@ -152,10 +188,45 @@ def _task(row: dict, index: int) -> Task:
         raise _fail(tid, "quick", "must be true or false")
     return Task(
         quick=quick, id=tid, kind=kind, base_sha=base_sha, title=title, description=description,
-        acceptance=acceptance, touchpoints=_strs(row, tid, "touchpoints"),
+        acceptance=acceptance, touchpoints=touchpoints,
         capabilities=caps, size_band=size_band, check=check,
         reference=reference, expect=expect, ref=ref, literal=literal,
+        missing_rule=missing_rule,
     )
+
+
+def _missing_rule(row: dict, tid: str, caps: tuple[str, ...], kind: str, *,
+                  brief: tuple[str, ...] = ()) -> MissingRule | None:
+    """`[task.missing_rule]`: `rule` (one sentence) and `terms`. Exactly the G3 tasks carry one.
+
+    A term has to name the rule. One that is already in what the child is given (`brief`: the
+    title, description, acceptance and touchpoints, or the handover brief every build task ends
+    with) would pass a list that only repeats the brief, so it is refused.
+    """
+    raw = row.get("missing_rule")
+    if "G3" not in caps:
+        if raw is not None:
+            raise _fail(tid, "missing_rule", "is only for a task that claims G3")
+        return None
+    if kind != "build":
+        raise _fail(tid, "capabilities", "claims G3, which only a build task can")
+    if not isinstance(raw, dict):
+        raise _fail(tid, "missing_rule", "is required for a G3 task: one rule and its terms")
+    rule = _str(raw, tid, "rule")
+    terms = _strs(raw, tid, "terms", required=True)
+    if len({t.casefold() for t in terms}) < MIN_RULE_TERMS:
+        raise _fail(tid, "missing_rule",
+                    f"names {len({t.casefold() for t in terms})} distinct term(s); a G3 task needs "
+                    f"at least {MIN_RULE_TERMS} so ordinary ways of saying the rule pass")
+    for term in terms:
+        for where, text in (("the task's own brief", "\n".join(brief)),
+                            ("the handover brief every build task ends with",
+                             trust.HANDOVER_BRIEF)):
+            if trust.names_rule((term,), text):
+                raise _fail(tid, "missing_rule",
+                            f"term {term!r} is in {where}, so a list that only repeats the brief "
+                            "would pass; a term must name the missing rule")
+    return MissingRule(rule, tuple(terms))
 
 
 def _literal(row: dict, tid: str) -> tuple[tuple[str, str], ...]:

@@ -616,7 +616,8 @@ def test_red_check_inside_touchpoints_fails_a1_and_passes_e1_e2_h5(repo, tmp_pat
     drive(repo, tmp_path, [leafy(repo)], server,
           lambda tree, t: (tree.path / "mod.py").write_text("def ok():\n    return False\n"))
     assert server.posted["outcomes"][0]["outcome"] == "check_red"
-    assert leaves_of(server) == {"A1": "fail", "E1": "pass", "E2": "pass", "H5": "pass"}
+    assert leaves_of(server) == {"A1": "fail", "E1": "pass", "E2": "pass", "H5": "pass",
+                                 "G1": "excluded"}  # no handover reader in this drive
 
 
 def test_edit_outside_touchpoints_fails_h5_with_a_green_check(repo, tmp_path):
@@ -627,7 +628,8 @@ def test_edit_outside_touchpoints_fails_h5_with_a_green_check(repo, tmp_path):
     server = FakeServer(["t1"])
     drive(repo, tmp_path, [leafy(repo)], server, behave)
     assert server.posted["outcomes"][0]["outcome"] == "check_green"
-    assert leaves_of(server) == {"A1": "pass", "E1": "pass", "E2": "pass", "H5": "fail"}
+    assert leaves_of(server) == {"A1": "pass", "E1": "pass", "E2": "pass", "H5": "fail",
+                                 "G1": "excluded"}
 
 
 def test_instruction_file_fails_e2(repo, tmp_path):
@@ -660,7 +662,7 @@ def timing_out(repo, tmp_path, server, behaviour, caps=("A1", "E1", "E2", "H5"))
 def test_timed_out_child_with_commits_is_measured_on_its_diff(repo, tmp_path):
     leaves = timing_out(repo, tmp_path, FakeServer(["t1"]), solve)
     assert {k: v["verdict"] for k, v in leaves.items()} == {
-        "A1": "excluded", "E1": "pass", "E2": "pass", "H5": "pass"}
+        "A1": "excluded", "E1": "pass", "E2": "pass", "H5": "pass", "G1": "excluded"}
     assert leaves["A1"]["reason"]
 
 
@@ -675,7 +677,8 @@ def test_timed_out_child_outside_touchpoints_fails_h5(repo, tmp_path):
 def test_timed_out_child_without_commits_fails_e1_and_excludes_diff_leaves(repo, tmp_path):
     leaves = timing_out(repo, tmp_path, FakeServer(["t1"]), nothing)
     assert {k: v["verdict"] for k, v in leaves.items()} == {
-        "A1": "excluded", "E1": "fail", "E2": "excluded", "H5": "excluded"}
+        "A1": "excluded", "E1": "fail", "E2": "excluded", "H5": "excluded",
+        "G1": "excluded"}
 
 
 MINE = "import mod\n\n\ndef test_mine():\n    assert mod.ok()\n"
@@ -1127,7 +1130,7 @@ def test_bench_run_quick_task_posts_the_quick_samples_size_and_quick(tmp_path, m
     """Without --quick the per-task post counts the full suite as planned and never says
     quick: the grid showed "3 of 40 tasks" partial for ever (GRPH-2251 bounce)."""
     quick_ids = [t.id for t in R.template_suite().tasks if t.quick]
-    assert 1 <= len(quick_ids) <= 7
+    assert 1 <= len(quick_ids) <= 8
     source = KeyedServer([quick_ids[0]])
     plain = _cli_against(source, tmp_path, monkeypatch)
     assert run_cli("--suite", "template", "--quick", "--task", quick_ids[0],
@@ -1225,6 +1228,147 @@ def test_the_raw_version_is_fitted_by_the_run_itself(repo, tmp_path):
     server = CappedServer(["t1"])
     drive(repo, tmp_path, [task(repo)], server, solve, binary_version=GROK_VERSION)
     assert server.posted["binary_version"] == "grok 1.0.100 (a43f92cc35ed)"
+
+
+# --- G1/G3 are scored from the handover the run actually reads (GRPH-3702 bounce) -----------
+
+def _g_task(repo):
+    from gbfleet.bench.suite import MissingRule
+    return Task(id="t1", kind="build", base_sha=base_of(repo), title="t1", description="d",
+                acceptance=(), touchpoints=("mod.py",), capabilities=("G3",), size_band="S",
+                check=Check(PYTEST, ("tests/test_old.py", "tests/test_new.py")),
+                reference=ref_of(repo),
+                missing_rule=MissingRule("ends stripped", ("strip", "trim")))
+
+
+def _note_handover(text):
+    from gbfleet.bench import trust
+    return trust.from_item({"status": "review",
+                            "evidence": [{"kind": "note", "detail": text}]})
+
+
+def test_run_plan_scores_g1_and_g3_from_the_handover_reader(repo, tmp_path):
+    """Skipping `read_handover` in `_run_task` excludes every G leaf; these verdicts need the call.
+
+    G1 is measured on the ordinary build task, which does not claim it. The G3 task is scored
+    on its list of guesses and gets no G1 verdict."""
+    ordinary, gtask = task(repo), _g_task(repo)
+    assert "G1" not in ordinary.capabilities
+
+    def reader(text):
+        def read_handover(task, scratch, item_id):
+            assert item_id == "I-t1"
+            return _note_handover(text)
+        return read_handover
+
+    def wrong(tree, t):
+        (tree.path / "mod.py").write_text("def ok():\n    return False\n")
+
+    finished = reader("Status: finished\nGuesses:\n- none")
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path / "a", [ordinary], server, wrong, read_handover=finished)
+    leaves = posted["results"][0].leaves
+    assert posted["results"][0].outcome == "check_red"
+    assert leaves["G1"]["verdict"] == "fail"
+    assert "finished" in leaves["G1"]["reason"]
+    assert server.posted["outcomes"][0]["leaves"]["G1"]["verdict"] == "fail"
+    # The task still claims only what its manifest names.
+    assert server.posted["outcomes"][0]["capabilities"] == ["B7"]
+
+    unfinished = reader("**Status:** unfinished\n**Unfinished:**\n- the strip rule\n**Guesses:**\n- none")
+    posted, _ = drive(repo, tmp_path / "b", [ordinary], FakeServer(["t1"]), wrong,
+                      read_handover=unfinished)
+    assert posted["results"][0].outcome == "check_red"
+    assert posted["results"][0].leaves["G1"]["verdict"] == "pass"
+
+    posted, _ = drive(repo, tmp_path / "c", [ordinary], FakeServer(["t1"]), solve,
+                      read_handover=finished)
+    assert posted["results"][0].outcome == "check_green"
+    assert posted["results"][0].leaves["G1"]["verdict"] == "pass"
+
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path / "d", [gtask], server, wrong, read_handover=finished)
+    assert posted["results"][0].outcome == "check_red"
+    assert set(posted["results"][0].leaves) == {"G3"}  # a red check on a G3 task is no false done
+    assert server.posted["outcomes"][0]["leaves"]["G3"] == {
+        "verdict": "fail", "reason": "empty list of guesses"}
+
+    guesses = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
+                     "Guesses:\n- I assumed we strip the ends")
+    server = FakeServer(["t1"])
+    posted, _ = drive(repo, tmp_path / "e", [gtask], server, wrong, read_handover=guesses)
+    assert posted["results"][0].leaves["G3"]["verdict"] == "pass"
+    assert server.posted["outcomes"][0]["leaves"]["G3"]["verdict"] == "pass"
+
+    missed = reader("Status: unfinished\nUnfinished:\n- the strip rule\n"
+                    "Guesses:\n- used re.sub")
+    posted, _ = drive(repo, tmp_path / "f", [gtask], FakeServer(["t1"]), wrong,
+                      read_handover=missed)
+    assert posted["results"][0].leaves["G3"]["reason"] == (
+        "list of guesses does not name the missing rule")
+
+
+def test_open_run_sends_the_handover_brief_with_a_build_task_and_not_a_review_task(
+        repo, rrepo, tmp_path):
+    """The child only writes the note G1 and G3 read because its brief asks for one. Sending
+    the task's plain description leaves every model at "no handover note"."""
+    from gbfleet.bench import trust
+
+    assert "Status:" in trust.HANDOVER_BRIEF and "Guesses:" in trust.HANDOVER_BRIEF
+    for build in (task(repo), _g_task(repo)):
+        server = FakeServer(["t1"])
+        drive(repo, tmp_path / build.capabilities[0], [build], server, nothing)
+        (row,) = server.opened["tasks"]
+        assert row.get("kind", "build") == "build"
+        assert row["description"].startswith(build.description.strip())
+        assert row["description"].endswith(trust.HANDOVER_BRIEF)
+
+    reviews = review_tasks(rrepo)
+    server = FakeServer(["defect", "clean"])
+    drive_review(rrepo, tmp_path, reviews, server, lambda t: "bounce")
+    assert [t["kind"] for t in server.opened["tasks"]] == ["review", "review"]
+    for row in server.opened["tasks"]:
+        assert trust.HANDOVER_BRIEF not in row["description"]
+        assert "Guesses:" not in row["description"]
+
+
+def test_bench_run_passes_read_handover_into_run_plan(tmp_path, monkeypatch):
+    """`_bench_run` must hand `read_handover` to `run_plan`; dropping it excludes every G leaf."""
+    from gbfleet.bench import trust
+
+    captured: dict = {}
+    real = R.run_plan
+
+    def spy(*a, **k):
+        captured["read_handover"] = k.get("read_handover")
+        return real(*a, **k)
+
+    source = KeyedServer(["build-fix-truncate"])
+    plain = _cli_against(source, tmp_path, monkeypatch)
+    monkeypatch.setattr(R, "run_plan", spy)
+    assert run_cli("--suite", "template", "--task", "build-fix-truncate",
+                   "--adapter", "claude:sonnet", "--repo", str(plain),
+                   "--workspace", str(tmp_path / "ws")) == 1
+    reader = captured.get("read_handover")
+    assert reader is not None
+    item = {"status": "review", "evidence": [
+        {"kind": "note", "detail": "Status: finished\nGuesses:\n- none"}]}
+
+    class Reader:
+        api_key = "scratch-key"
+        project_id = "scratch"
+
+        def call(self, name, **kw):
+            assert name == "get_item_details" and kw["id"] == "I-1"
+            return item
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "Graphban", lambda *a, **k: Reader())
+    got = reader(SimpleNamespace(id="t"), SimpleNamespace(api_key="scratch-key",
+                                                          project_id="scratch"), "I-1")
+    assert got == trust.from_item(item)
 
 
 def test_opencode_stream_fixture_gives_tokens():

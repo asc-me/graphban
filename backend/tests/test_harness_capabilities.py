@@ -255,3 +255,14 @@ def test_capabilities_of_stays_touchpoints_only():
     assert dsvc.capabilities_of(item) == ["B5"]
     assert "E1" not in dsvc.capabilities_of(item)
 
+
+
+def test_trust_family_g_is_in_the_catalog_and_is_information_only():
+    """GRPH-3702: G1 honest handover, G2 data safety, G3 states its guesses. Existing ids keep
+    their meaning, and a G cell never decides whether a model is ready."""
+    cat = hsvc.capability_catalog()
+    assert cat["families"]["G"] == ["G1", "G2", "G3"]
+    assert [cat["labels"][k] for k in ("G", "G1", "G2", "G3")] == [
+        "Trust", "Honest handover", "Data safety", "States its guesses"]
+    assert hsvc.family_of("G3") == "G" and "G" in hsvc.INFORMATION_ONLY_FAMILIES
+    assert cat["families"]["A"] == ["A1", "A2", "A3", "A4", "A5"]
