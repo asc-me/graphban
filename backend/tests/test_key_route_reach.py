@@ -104,6 +104,12 @@ CANNOT_REACH = {
         "project.contribution_owner_or_admin refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/contributions/requests"):
         "a person picks tickets: _contribution_person refuses keys before looking up the project",
+    ("POST", "/api/projects/{project_id}/releases/{version}/draft/approve"):
+        "release_story.needs_owner_or_admin refuses keys before looking up the project",
+    ("POST", "/api/projects/{project_id}/releases/{version}/draft/cards/{ticket}/confirm-security"):
+        "release_story.needs_owner_or_admin refuses keys before looking up the project",
+    ("POST", "/api/projects/{project_id}/releases/{version}/draft/cards/{ticket}/remove-security"):
+        "release_story.needs_owner_or_admin refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/archive"):
         "project.archive_person_only refuses keys before looking up the project",
     ("POST", "/api/projects/{project_id}/unarchive"):
