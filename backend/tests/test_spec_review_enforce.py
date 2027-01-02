@@ -170,3 +170,46 @@ def test_ratings_are_counted_and_only_a_person_rates(db, pid):  # noqa: F811
         reviews.set_review_level(db, project_id=pid, level="loud", actor="user:u1", role="owner")
     with pytest.raises(reviews.NotPermitted):
         reviews.set_review_level(db, project_id=pid, level="off", actor="user:u1", role="member")
+
+
+def test_a_reviewer_that_did_not_run_is_not_reviewed_at_advise_and_holds_at_enforce(db, pid):  # noqa: F811
+    """Failed, timed out or no model: no review is stored, and that is never a pass."""
+    _idea(db, pid, SPEC)
+    reviews.set_review_required(db, project_id=pid, slug="auth-flow", required=True,
+                                actor="user:u1")
+    section = reviews.security_review(db, project_id=pid, slug="auth-flow")
+    assert section["status"] == "Not reviewed"
+    assert reviews.approval_holds(db, project_id=pid, slug="auth-flow") == []  # advise
+    _level(db, pid, "enforce")
+    holds = reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    assert holds and "not reviewed" in holds[0] and "failed" in holds[0]
+    with pytest.raises(errors.Refused) as held:
+        reviews.require_approval_clear(db, project_id=pid, slug="auth-flow")
+    assert held.value.rule_id == "spec_review.approval_held"
+
+
+def test_only_the_newest_verdict_for_a_rule_at_the_commit_holds(db, pid):  # noqa: F811
+    from app.models import SpecChangeVerdict
+
+    _idea(db, pid, SPEC)
+    _store_differs(db, pid, FULL)
+    _level(db, pid, "enforce")
+    assert len(reviews.signoff_holds(db, project_id=pid, commit=FULL)) == 1
+    old = db.query(SpecChangeVerdict).filter_by(project_id=pid).one()
+    old.created_at = datetime.now(timezone.utc) - timedelta(hours=1)
+    db.add(SpecChangeVerdict(
+        id="SCV-newer", project_id=pid, slug="auth-flow", commit=FULL,
+        verdicts=[{"rule": "r1", "verdict": "match"}],
+        created_at=datetime.now(timezone.utc)))
+    db.commit()
+    assert reviews.signoff_holds(db, project_id=pid, commit=FULL) == []
+
+
+def test_signoff_without_a_commit_asks_for_one_and_lists_no_differences(db, pid):  # noqa: F811
+    _idea(db, pid, SPEC)
+    _store_differs(db, pid, "elsewhere")
+    assert reviews.signoff_holds(db, project_id=pid, commit=None) == []  # advise
+    _level(db, pid, "enforce")
+    holds = reviews.signoff_holds(db, project_id=pid, commit=None)
+    assert holds == [reviews.NAME_THE_COMMIT]
+    assert not any("differs" in h for h in holds)

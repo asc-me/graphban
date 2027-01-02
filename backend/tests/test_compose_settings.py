@@ -101,3 +101,30 @@ def test_an_unset_value_leaves_the_code_default():
         if getattr(parsed, field) != declared:
             wrong[name] = (fallback, declared)
     assert not wrong, f"compose fallback differs from the code default: {wrong}"
+
+
+def test_llm_timeout_reaches_the_api_and_the_proxy_with_default_90():
+    """GRPH-3791: `.env` LLM_TIMEOUT_SECONDS reaches both; the web entrypoint derives its wait."""
+    compose = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    for service in ("api", "web"):
+        assert compose["services"][service]["environment"]["LLM_TIMEOUT_SECONDS"] == \
+            "${LLM_TIMEOUT_SECONDS:-90}"
+    assert Settings(_env_file=None).llm_timeout_seconds == 90
+
+
+def test_every_documented_setting_is_passed_or_marked_not_available():
+    """Sabotage: delete a passed name from compose, or an unpassed one from the marked list."""
+    doc = (ROOT / "docs" / "configuration.md").read_text(encoding="utf-8")
+    documented = set()
+    for line in doc.splitlines():
+        if line.startswith("| `"):
+            documented |= set(re.findall(r"`([A-Z][A-Z0-9_]{2,})`", line.split("|")[1]))
+    assert {"LLM_TIMEOUT_SECONDS", "SECRET_ENCRYPTION_KEY"} <= documented
+    marked_line = next(ln for ln in doc.splitlines()
+                       if ln.startswith("**Not available on the packaged server**"))
+    marked = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", marked_line))
+    compose_text = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    passed = set(_api_environment()) | set(re.findall(r"\$\{([A-Z][A-Z0-9_]+)", compose_text))
+    unaccounted = documented - passed - marked
+    assert not unaccounted, f"documented, neither passed by compose nor marked: {sorted(unaccounted)}"
+    assert not (marked & set(_api_environment())), "marked unavailable but compose passes it"
