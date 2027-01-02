@@ -4275,19 +4275,26 @@ _OTHER_PROJECT_MATERIAL = (
 #: the other project's records. Every other string in them was written by a person or agent
 #: there, so it is fenced whatever its key (tags, touchpoints, section names, links, lane basis,
 #: a test receipt's engine, an area name, attestation adapter/commit/range, declared vendor).
+#: A name a ticket or PRD write accepts as free text is never listed here (GRPH-3746):
+#: `assignee`, a verdict's `outcome`, and the agent-id fields (`claimed_by`, `built_by`,
+#: `reviewed_by`, `review_claimed_by`, `agent`, `agent_id`) that claim tools stamp from
+#: the caller-supplied `agent_id`.
 _SERVER_SET_KEYS = frozenset({
     "id", "item", "item_id", "other_item", "project_id", "prd_id", "line_id", "status",
     "state", "kind", "type", "severity", "fidelity", "priority", "version", "key",
-    "blocked_by", "assignee", "claimed_by", "review_claimed_by", "built_by", "reviewed_by",
-    "agent", "agent_id", "schema_version",
+    "blocked_by", "schema_version",
     "created_at", "updated_at", "recorded_at", "claimed_at", "ready", "tier", "reach",
     "test_scope", "found_bug", "scope", "checklist", "a", "b",
-    "failure_class", "bounce_kind", "bounce_risk", "session_id", "attempt_id",
-    "outcome"})
+    "failure_class", "bounce_kind", "bounce_risk", "session_id", "attempt_id"})
+
+#: Caller-supplied agent ids. The `_id` suffix must not leave them unmarked.
+_CALLER_AGENT_ID_KEYS = frozenset({"agent_id", "parent_agent_id", "target_agent_id"})
 
 
 def _is_server_set(key: str | None) -> bool:
-    return bool(key) and (key in _SERVER_SET_KEYS or key.endswith(("_id", "_ids", "_at")))
+    if not key or key in _CALLER_AGENT_ID_KEYS:
+        return False
+    return key in _SERVER_SET_KEYS or key.endswith(("_id", "_ids", "_at"))
 
 
 def _as_other_project_material(value: Any, own_project: str | None, under: str | None = None,
