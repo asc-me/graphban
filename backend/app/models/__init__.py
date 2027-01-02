@@ -820,6 +820,12 @@ class Item(Base):
     title: Mapped[str] = mapped_column(String)
     description: Mapped[str] = mapped_column(Text, default="")
     status: Mapped[str] = mapped_column(String, default="backlog")
+    #: Whether the target repository has this ticket (GRPH-3565, P170). A second fact on
+    #: the ticket, never its status: `not_sent`, `proposed`, `changes_requested`,
+    #: `accepted` or `declined` (services/contributions.CONTRIBUTION_STATES). Merging here
+    #: leaves a ticket `done` and `not_sent` until a contribution is sent.
+    contribution_state: Mapped[str] = mapped_column(
+        String, default="not_sent", server_default="not_sent", nullable=False)
     tags: Mapped[list] = mapped_column(JSON, default=list)
     touchpoints: Mapped[list] = mapped_column(JSON, default=list)  # files/globs/modules the item affects
     #: The one area of the project this item belongs to (GRPH-3486), by name. Suggested from the
@@ -2883,6 +2889,50 @@ class SpecFinding(Base):
     accepted_by: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_reason: Mapped[str | None] = mapped_column(String, nullable=True)
     accepted_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecChangeVerdict(Base):
+    """Verdicts on the rules a change affects (GRPH-3475, P165).
+
+    Stored so the final check can reuse an earlier match. Each verdict carries the hashes of
+    the cited code, its test and the locked dependencies at the commit that was checked.
+    A later check reuses a match only when those hashes are unchanged."""
+
+    __tablename__ = "spec_change_verdicts"
+    __table_args__ = (Index("ix_spec_change_verdicts_spec", "project_id", "slug"),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String, default="", server_default="")
+    commit: Mapped[str] = mapped_column(String)
+    verdicts: Mapped[list] = mapped_column(JSON)
+    recorded_by: Mapped[str] = mapped_column(String, default="", server_default="")
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
+class SpecFinalCheck(Base):
+    """The final check of one PRD against one approved spec version (GRPH-3475, P165).
+
+    One row per PRD and spec version. `verdicts` is every rule of that version; `plan` is
+    which rules reused an earlier verdict. Close reads this row and never a list the client
+    sends."""
+
+    __tablename__ = "spec_final_checks"
+    __table_args__ = (Index("ux_spec_final_checks_prd_spec", "prd_id", "slug", "spec_version",
+                            unique=True),)
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"))
+    prd_id: Mapped[str] = mapped_column(String)
+    slug: Mapped[str] = mapped_column(String)
+    spec_version: Mapped[str] = mapped_column(String)
+    commit: Mapped[str] = mapped_column(String)
+    verdicts: Mapped[list] = mapped_column(JSON)
+    plan: Mapped[list] = mapped_column(JSON)
+    counts: Mapped[dict] = mapped_column(JSON)
+    recorded_by: Mapped[str] = mapped_column(String, default="", server_default="")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 

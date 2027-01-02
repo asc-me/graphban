@@ -1,7 +1,7 @@
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import * as React from "react";
 
-import { api, type GitLabConsentBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type ProjectLinkAsk, type SpecSearchKind } from "./api";
+import { api, type GitLabConsentBody, type LinkAnswerBody, type OAuthAccess, type OAuthAuthorizeRequest, type GitLabRotateBody, type OriginAppInstallBody, type OwnerCloseBody, type ProjectLinkAsk, type SpecSearchKind } from "./api";
 import { httpsAddress, probeTrust, reportedHttpsPort } from "@/lib/https";
 import type { CountsInclude, FlowPageQuery, RunsFilter, MyInvite, OnboardingMark, ProposalDecision, SetupConfirm } from "./types";
 import type { AutoUpdatePatch, ContributionSetting, ContributionWrite, EventsQuery, FleetPolicy, GitopsPatch, RoutingReplayProposal, Item, ItemCreateBody, ItemDetail, LessonFilters, LogExportPatch, Project, ProjectArea, RequestItem, RuleProfileApplyWrite, RuleToggleBatchWrite, RuleToggleWrite, ShardClass } from "./types";
@@ -66,6 +66,8 @@ export const keys = {
   prdRequests: (id: string) => ["prd-requests", id] as const,
   prdSuggestions: (id: string) => ["prd-request-suggestions", id] as const,
   closeReport: (id: string) => ["close-report", id] as const,
+  prdFinalCheck: (id: string) => ["prd-final-check", id] as const,
+  prdCloseReadiness: (id: string) => ["prd-close-readiness", id] as const,
   prdCompleteness: (id: string) => ["prd-completeness", id] as const,
   prdEvidence: (id: string) => ["prd-evidence", id] as const,
   auditCoverage: (id: string) => ["audit-coverage", id] as const,
@@ -74,6 +76,7 @@ export const keys = {
    *  per-deployment choice: the same committed catalog resolves differently in two projects. */
   fleetTierMap: (projectId?: string) => ["fleet-tier-map", projectId] as const,
   updateCheck: ["update-check"] as const,
+  releaseStory: (tag: string) => ["release-story", tag] as const,
   https: ["https"] as const,
   autoUpdate: ["auto-update"] as const,
   rulePack: ["rule-pack"] as const,
@@ -87,6 +90,7 @@ export const keys = {
   registrationStatus: ["registration-status"] as const,
   orgGitops: (orgId: string) => ["org-gitops", orgId] as const,
   contributions: (projectId: string, repo?: string) => ["contributions", projectId, repo ?? null] as const,
+  contributionReady: (projectId: string) => ["contribution-ready", projectId] as const,
 };
 
 // ── Deploy config + Organizations (hosted-only, AL-74b) ────────────────────
@@ -547,6 +551,30 @@ export function usePrds(projectId?: string) {
 
 export function useCloseReport(id: string) {
   return useQuery({ queryKey: keys.closeReport(id), queryFn: () => api.closeReport(id), enabled: !!id });
+}
+
+export function usePrdFinalCheck(id: string) {
+  return useQuery({ queryKey: keys.prdFinalCheck(id), queryFn: () => api.prdFinalCheck(id), enabled: !!id, retry: false });
+}
+
+/** Read when the close dialog opens, not with the page: `enabled` is the dialog being open. */
+export function useCloseReadiness(id: string, enabled: boolean) {
+  return useQuery({
+    queryKey: keys.prdCloseReadiness(id), queryFn: () => api.closeReadiness(id),
+    enabled: !!id && enabled, retry: false, staleTime: 0,
+  });
+}
+
+export function useClosePrd(id: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: import("./api").ClosePrdBody) => api.closePrd(id, body),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: keys.closeReport(id) });
+      qc.invalidateQueries({ queryKey: keys.prdCloseReadiness(id) });
+      qc.invalidateQueries({ queryKey: keys.prdFinalCheck(id) });
+    },
+  });
 }
 
 export function usePrdCompleteness(id: string) {
@@ -1580,6 +1608,14 @@ export function useSyncUnlink() {
   });
 }
 
+export function useReleaseStory(tag: string) {
+  return useQuery({
+    queryKey: keys.releaseStory(tag),
+    queryFn: () => api.releaseStory(tag),
+    retry: false,
+  });
+}
+
 export function useUpdateCheck() {
   return useQuery({
     queryKey: keys.updateCheck,
@@ -1807,6 +1843,20 @@ export function usePutProjectAreas(projectId: string) {
   });
 }
 
+/** True when any stored repository sends finished work to another repository (GRPH-3565). */
+export function hasSendingRepository(contributions: ContributionSetting[] | undefined): boolean {
+  return (contributions ?? []).some((c) => c.method === "fork" || c.method === "shared");
+}
+
+/** Every stored contribution setting for the project (GRPH-3555, GRPH-3565). */
+export function useContributions(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributions(projectId),
+    queryFn: () => api.contributions(projectId),
+    enabled: !!projectId,
+  });
+}
+
 /** One repository's contribution setting (GRPH-3555, GRPH-3559, P170). A repository with no
  * stored row reads as `own`. */
 export function useContribution(projectId: string, repo: string) {
@@ -1815,6 +1865,15 @@ export function useContribution(projectId: string, repo: string) {
     queryFn: () => api.contributions(projectId, repo),
     enabled: !!projectId && !!repo,
     select: (data): ContributionSetting | undefined => data.contributions[0],
+  });
+}
+
+/** Finished `not_sent` tickets grouped by PRD or line (GRPH-3565, P170). */
+export function useContributionReady(projectId: string) {
+  return useQuery({
+    queryKey: keys.contributionReady(projectId),
+    queryFn: () => api.contributionReady(projectId),
+    enabled: !!projectId,
   });
 }
 
@@ -2066,6 +2125,70 @@ export function useProjectLinks(projectId: string) {
     queryKey: ["project-links", projectId],
     queryFn: () => api.projectLinks(projectId),
     enabled: !!projectId,
+  });
+}
+
+/** The link's page (GRPH-3678): every few seconds while agents are at work, slowly otherwise. */
+export function useLinkPage(linkId: string) {
+  return useQuery({
+    queryKey: ["link-page", linkId],
+    queryFn: () => api.projectLinkPage(linkId),
+    enabled: !!linkId,
+    refetchInterval: (q) => {
+      const s = q.state.data?.state;
+      return s === "negotiating" || s === "nothing_to_agree" ? 3000 : 30000;
+    },
+  });
+}
+
+const refreshLink = (qc: ReturnType<typeof useQueryClient>, linkId: string) =>
+  Promise.all([
+    qc.invalidateQueries({ queryKey: ["link-page", linkId] }),
+    qc.invalidateQueries({ queryKey: ["link-negotiation", linkId] }),
+    qc.invalidateQueries({ queryKey: ["project-links"] }),
+  ]);
+
+/** The text to sign, its hash, and what changed since this person last signed (GRPH-3679). */
+export function useLinkNegotiation(linkId: string, enabled = true) {
+  return useQuery({
+    queryKey: ["link-negotiation", linkId],
+    queryFn: () => api.linkNegotiation(linkId),
+    enabled: !!linkId && enabled,
+    retry: false,
+  });
+}
+
+export function useSignLinkContract(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (hash: string) => api.signLinkContract(linkId, hash),
+    // A refused signature still refetches: the page then shows the text as it is now.
+    onSettled: () => refreshLink(qc, linkId),
+  });
+}
+
+export function useSendBackLinkContract(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (note: string) => api.sendBackLinkContract(linkId, note),
+    onSettled: () => refreshLink(qc, linkId),
+  });
+}
+
+export function useAnswerLinkClause(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: LinkAnswerBody) => api.answerLinkClause(linkId, body),
+    onSettled: () => { void refreshLink(qc, linkId); void qc.invalidateQueries({ queryKey: ["triage-feed"] }); },
+  });
+}
+
+export function usePutLinkActions(linkId: string) {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ direction, actions }: { direction: "forward" | "back"; actions: string[] }) =>
+      api.putLinkActions(linkId, direction, actions),
+    onSettled: () => refreshLink(qc, linkId),
   });
 }
 

@@ -1649,6 +1649,20 @@ export interface TriageProjectLinkRow extends TriageFeedBase {
   agree_contract?: boolean;
 }
 
+/** The clause question a contract negotiation asked, shown in the linked project too (GRPH-3671). */
+export interface TriageNegotiationQuestionRow extends TriageFeedBase {
+  kind: "negotiation_question";
+  question: string | null;
+  options: string[];
+  link_id: string | null;
+  negotiation_id: string;
+  clause_id: number | null;
+  cause: string;
+  action?: string | null;
+  from: { id: string; name: string | null };
+  to: { id: string };
+}
+
 export type TriageFeedRow =
   | TriageRequestRow
   | TriageBlockerRow
@@ -5881,6 +5895,34 @@ export interface ContributionBranchCount {
   merged_count: number;
 }
 
+/** Whether the target repository has a ticket (GRPH-3565, P170). A second fact on the
+ * ticket beside its status: merging here leaves it `done` and `not_sent`. */
+export type ContributionState =
+  | "not_sent"
+  | "proposed"
+  | "changes_requested"
+  | "accepted"
+  | "declined";
+
+/** One finished ticket ready to be sent to a target (GRPH-3565, P170). */
+export interface ContributionReadyItem {
+  id: string;
+  title: string;
+  status: string;
+  contribution_state: ContributionState;
+  prd_id: string | null;
+  line_id: string | null;
+  repo: string;
+}
+
+/** Finished `not_sent` tickets grouped by PRD, line, or neither (GRPH-3565, P170). */
+export interface ContributionReadyGroup {
+  kind: "prd" | "line" | "none";
+  id: string | null;
+  title: string;
+  items: ContributionReadyItem[];
+}
+
 /** The fields a person saves for one repository. */
 export interface ContributionWrite {
   repo: string;
@@ -5890,3 +5932,34 @@ export interface ContributionWrite {
   auto_merge?: boolean;
   never_sent_paths?: string[];
 }
+
+/** Release story (GRPH-3767): one card per ticket, from `release-story.json`. */
+export type StoryGroup = "New" | "Better" | "Fixed" | "Under the hood";
+export type PictureTemplate =
+  | "before_after_bars" | "before_after_screens" | "steps"
+  | "allowed_refused" | "list_with_states" | "page_outline";
+export interface StoryCard {
+  ticket: string;
+  group: StoryGroup;
+  title: string;
+  what_changed: string;
+  how_it_helps: string;
+  prd: string | null;
+  model: string | null;
+  send_backs: number;
+  large: boolean;
+  order: number;
+  picture: { template: PictureTemplate; values: Record<string, unknown> } | null;
+  try_it: string | null;
+  sources: { claim: string; kind: string; ref: string }[];
+}
+export interface ReleaseStory {
+  format_version: number;
+  release: string;
+  totals: { tickets: number; by_group: Record<StoryGroup, number> };
+  cards: StoryCard[];
+}
+/** `none`: no usable story, show the grouped notes. `linked`: this server holds the tickets. */
+export type ReleaseStoryResponse =
+  | { state: "none"; tag: string }
+  | { state: "present"; tag: string; story: ReleaseStory; linked: boolean };

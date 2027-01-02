@@ -594,9 +594,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "create_prd",
         "description": (
-            "Author a PRD (the durable handoff artifact). Use `## ` markdown headings for sections — "
-            "decompose_prd turns each into tracked work. Pass `body` for a full draft or `template` "
-            "(standard|blank) for a skeleton. Returns the PRD incl. id."
+            "Author a PRD. Use `## ` headings; decompose_prd tracks each. Pass `body` or "
+            "`template` (standard|blank). Returns the PRD incl. id."
         ),
         "inputSchema": {
             "type": "object",
@@ -1179,8 +1178,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "record_spec_review",
         "description": (
-            "Record this key's security review of its one system spec. Needs `commit`, "
-            "`sound` and `not_checked`; findings optional."
+            "Record this key's security review of its one system spec. Needs `sound` and "
+            "`not_checked`; findings optional. With `prd_id`: that PRD's final check "
+            "instead, a verdict per rule; `tests_passed` {test: bool} reuses an unchanged one."
         ),
         "inputSchema": {
             "type": "object",
@@ -1192,9 +1192,12 @@ TOOLS: list[dict[str, Any]] = [
                 "findings": {"type": "array", "items": {"type": "object"}},
                 "not_true": {"type": "array", "items": {"type": "object"}},
                 "decisions": {"type": "array", "items": {"type": "string"}},
+                "prd_id": {"type": "string"},
+                "verdicts": {"type": "array", "items": {"type": "object"}},
+                "tests_passed": {"type": "object"},
                 "agent_id": {"type": "string"},
             },
-            "required": ["slug", "commit", "sound", "not_checked"],
+            "required": ["slug", "commit"],
         },
         "outputSchema": {"type": "object"},
     },
@@ -1529,9 +1532,8 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "request_rebaseline",
         "description": (
-            "Ask for new frozen intent on an approved PRD, in your OWN words. Does NOT "
-            "approve: it re-opens the grill, and the existing baseline governs until a new "
-            "one is earned. Cannot ADD sections (that is a sub-PRD); refused on a closed PRD."
+            "Ask for new frozen intent on an approved PRD. Re-opens the grill; the current "
+            "baseline governs until a new one is earned. Cannot add sections; refused if closed."
         ),
         "inputSchema": {
             "type": "object",
@@ -1590,10 +1592,9 @@ TOOLS: list[dict[str, Any]] = [
     {
         "name": "close_prd",
         "description": (
-            "Close a PRD — terminal and irreversible. Gates on DISPOSITION, not delivery: "
-            "every section with nothing delivered (prd_acceptance view=completeness) must "
-            "appear exactly once as promoted (to an item or successor PRD) or deferred with a "
-            "reason. No edit, rebaseline or reopen after; post-close work is a new PRD."
+            "Close a PRD. Terminal. Gates on disposition, not delivery: each undelivered "
+            "section is promoted or deferred with a reason. Refused while a final-check rule "
+            "differs or was not verified: a person decides those, in the web app."
         ),
         "inputSchema": {
             "type": "object",
@@ -4357,7 +4358,8 @@ def tool_take_turn(call: ToolCall) -> Any:
     key = _refuse_unless_negotiation_key(call)
     neg = neg_svc.take_turn(
         call.db, negotiation_id=key.negotiation_id, side=key.negotiation_side,
-        answers=call.args.get("answers"), new_clauses=call.args.get("new_clauses"))
+        answers=call.args.get("answers"), new_clauses=call.args.get("new_clauses"),
+        defer=call.defer)
     return {"id": neg.id, "state": neg.state, "turn_side": neg.turn_side,
             "rounds": neg.rounds}
 
@@ -4573,6 +4575,7 @@ def tool_remove_project_link(call: ToolCall) -> Any:
     link, removed = project_links_svc.remove(
         db, from_project_id=pid, to_project_id=to_id,
         agent_id=_agent_for_call(db, key, args, session_id), key_id=key.id,
+        defer=call.defer,
     )
     payload = project_links_svc.as_dict(link)
     if removed:
@@ -6461,6 +6464,16 @@ def tool_record_spec_review(call: ToolCall) -> Any:
             403, "record_spec_review records the agent registered on this key",
             rule_id="spec_review.seat_only",
             hint="pass the agent_id register_agent returned")
+    if args.get("prd_id"):
+        # The final check (GRPH-3475): the reviewer's other record, on the same seat and
+        # the same one spec. The key's write scope decides which PRD it may name.
+        from app.services import spec_checks as checks_svc
+
+        prd = _writable_prd(db, args["prd_id"], call.allowed, key)
+        return checks_svc.run_final_check(
+            db, prd=prd, commit=str(args.get("commit") or ""), verdicts=args.get("verdicts"),
+            tests_passed=args.get("tests_passed"), recorded_by=f"agent:{agent.id}",
+            slug=str(args.get("slug") or ""))
     return reviews_svc.record_review(
         db, project_id=call.pid, slug=str(args.get("slug") or ""),
         commit=str(args.get("commit") or ""), sound=args.get("sound"),
@@ -6928,7 +6941,10 @@ def tool_close_prd(call: ToolCall) -> Any:
     try:
         out = dict(prd_svc.close_prd(
             db, prd, dispositions=args["dispositions"], verdict=args.get("verdict", ""),
-            closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key)))
+            closed_by=f"agent:{key.name or key.id}", created_by=_key_user_id(db, key),
+            # Not in the schema, and refused by the service when sent (GRPH-3475): only a
+            # person decides a rule that differs or was not verified.
+            rule_decisions=args.get("rule_decisions") or None))
         # The outputSchema says `disclosure` is a string, and a JUDGED close has no
         # disclosure to make — the record keeps None so a mechanical close can never be
         # read as judged, but the wire says "" or a strict client refuses a close that
@@ -6939,7 +6955,9 @@ def tool_close_prd(call: ToolCall) -> Any:
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         # Conflict, not validation: the request is well-formed and permitted — the PRD
         # simply is not accounted for yet, and the message says what is outstanding.
-        raise errors.Conflict(str(e), hint="disposition the outstanding sections first")
+        person = "only a person decides" in str(e)
+        raise errors.Conflict(str(e), hint="a person closes this PRD in the web app" if person
+                              else "disposition the outstanding sections first")
 
 
 def tool_learning_loop(call: ToolCall) -> Any:

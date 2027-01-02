@@ -32,7 +32,7 @@ const clear = (): SpecDesignEvidence => ({
   labels: { status: "measured", crossings: [], stores: [], counts: { crossings: 0, crossings_labelled: 0, crossings_unlabelled: 0, crossings_contradicted: 0, stores: 0, stores_labelled: 0 } },
   rules: { rules: [], counts: { rules: 0, passing: 0, failing: 0, stale: 0, unchecked: 0 } },
   security_review: { status: "reviewed", required: true, needed: false, matched: ["text: sign-in"], reason: "", set_by: null, set_at: null, source: "proposed",
-    review: { title: "Security review", status: "Reviewed", spec_version: "1.0", current_version: "1.0", commit: "abc1234", reviewer: "user:2", model: "", independent: true, reviewed_at: "2026-12-03T00:00:00Z", sound: [], not_checked: [], not_true: [], decisions: [], changed_sections: [], findings: [] } },
+    review: { title: "Security review", status: "Reviewed", spec_version: "1.0", current_version: "1.0", commit: "abc1234", reviewer: "user:2", model: "", independent: true, reviewed_at: "2026-12-03T00:00:00Z", sound: [], not_checked: [], not_true: [], decisions: [], changed_sections: [], findings: [], final_check: null } },
   project_head_sha: "headbbb",
   todo: [], todo_count: 0, blocking: false,
 });

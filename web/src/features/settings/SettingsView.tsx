@@ -16,6 +16,7 @@ import { GitHubAppPanel } from "@/features/settings/GitHubAppPanel";
 import { LogExportPanel } from "@/features/settings/LogExportPanel";
 import { RegistrationStatusPanel } from "@/features/settings/RegistrationStatus";
 import { UpdatesPanel } from "@/features/settings/UpdatesPanel";
+import { ReleaseStoryRoute } from "@/features/settings/ReleaseStoryPage";
 import { ApiKeysPanel } from "@/features/settings/ApiKeysPanel";
 import { CloudOrgLinkPanel } from "@/features/settings/CloudOrgLinkPanel";
 import { SyncLinkPanel } from "@/features/settings/SyncLinkPanel";
@@ -154,6 +155,10 @@ function SelfHostPane({ pathname }: { pathname: string }) {
   if (pathname.startsWith(settingsPath("deployment/https"))) return <HttpsPanel />;
   if (pathname.startsWith(settingsPath("deployment/github"))) return <GitHubAppPanel />;
   if (pathname.startsWith(settingsPath("deployment/installations"))) return <InstallationsSection />;
+  if (pathname.startsWith(`${settingsPath("deployment/updates")}/`)) {
+    const tag = decodeURIComponent(pathname.slice(settingsPath("deployment/updates").length + 1).split("/")[0] || "");
+    if (tag) return <ReleaseStoryRoute tag={tag} />;
+  }
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/log-export"))) return <LogExportPanel />;
   if (pathname.startsWith(settingsPath("deployment/registration"))) return <RegistrationStatusPanel />;
@@ -284,6 +289,10 @@ function HostedPane({ pathname }: { pathname: string }) {
     return <Navigate to={settingsPath("deployment/providers")} replace />;
   }
   if (pathname.startsWith(settingsPath("deployment/sync"))) return <CloudOrgLinkPanel />;
+  if (pathname.startsWith(`${settingsPath("deployment/updates")}/`)) {
+    const tag = decodeURIComponent(pathname.slice(settingsPath("deployment/updates").length + 1).split("/")[0] || "");
+    if (tag) return <ReleaseStoryRoute tag={tag} />;
+  }
   if (pathname.startsWith(settingsPath("deployment/updates"))) return <UpdatesPanel />;
   if (pathname.startsWith(settingsPath("deployment/providers"))) return <CredentialsPanel />;
   if (pathname.startsWith(settingsPath("project/providers"))) {

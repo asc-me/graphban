@@ -226,6 +226,7 @@ def list_link_targets(
 def remove_project_link(
     project_id: str,
     link_id: str,
+    background: BackgroundTasks,
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
@@ -243,7 +244,7 @@ def remove_project_link(
     try:
         link, removed = project_links_svc.remove(
             db, from_project_id=link.from_project_id, to_project_id=link.to_project_id,
-            user_id=user.id,
+            user_id=user.id, defer=background.add_task,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e
@@ -259,7 +260,7 @@ def remove_project_link(
         try:
             other, other_removed = project_links_svc.remove(
                 db, from_project_id=other.from_project_id, to_project_id=other.to_project_id,
-                user_id=user.id)
+                user_id=user.id, defer=background.add_task)
         except Validation as e:
             raise HTTPException(422, str(e)) from e
         if other_removed:
@@ -937,6 +938,25 @@ def get_contributions(
     return {"contributions": rows}
 
 
+@router.get("/{project_id}/contributions/ready")
+def get_ready_contributions(
+    project_id: str,
+    db: Session = Depends(get_db),
+    who=Depends(_contribution_reader),
+):
+    """Finished tickets the target does not have yet, grouped by PRD or line (GRPH-3565).
+
+    Only `done` tickets that are `not_sent` and build in a repository whose method sends
+    work to a target (`fork` or `shared`) appear; not done, already sent, or `own`/`follow`
+    repositories are left out. A signed-in project reader or an agent API key may read.
+    """
+    if isinstance(who, User):
+        authz.require_readable(db, who.id, project_id)
+    elif project_id not in authz.key_readable_ids(db, who):
+        raise HTTPException(404, "project not found")
+    return {"groups": contributions_svc.ready_groups(db, project_id)}
+
+
 @router.put("/{project_id}/contributions")
 def set_contribution(
     project_id: str,
@@ -1262,7 +1282,7 @@ class TurnOnIn(BaseModel):
 
 class ClauseAnswerIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
-    clause_id: int
+    clause_id: int | None = None
     option: str | None = None
     text: str | None = None
     accept_ruling: int | None = None
@@ -1299,6 +1319,18 @@ def _signing_call(db: Session, user: User, link_id: str, action: str, fn):
             db, user, action=action, target_type="project_link", target_id=link.id,
             project_id=pid, meta={"negotiation_id": neg.id, "state": out["state"]})
     return out
+
+
+@links_router.get("/{link_id}")
+def get_project_link(
+    link_id: str,
+    db: Session = Depends(get_db),
+    user: User = Depends(get_current_user),
+):
+    """The link's page (GRPH-3678): to a person who can read either project; 404 otherwise."""
+    from app.services import negotiations as negotiations_svc
+
+    return negotiations_svc.link_page(db, _link_for_person(db, user, link_id))
 
 
 @links_router.get("/{link_id}/negotiation")
@@ -1348,9 +1380,11 @@ def answer_link_clause(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    """A signed-in owner of either project answers the question on a clause the agents stopped
-    on (GRPH-3672): an option, their own words, or the arbiter's recommendation, and
-    optionally the action the clause needs turned on. Keys and agents never reach it."""
+    """A signed-in owner of either project answers the question the agents stopped on: a clause
+    question (GRPH-3672) with `clause_id`, or the failed-turn question with no `clause_id`
+    (GRPH-3771), whose one option is `Try again`. An option, their own words, or the arbiter's
+    recommendation, and optionally the action the clause needs turned on. Keys and agents
+    never reach it."""
     from app.services import negotiation_questions as nq
 
     _, neg = _negotiation_for_person(db, user, link_id)

@@ -24,6 +24,8 @@ from app.services import negotiations as neg_svc
 
 from tests.test_arbiter_key import db  # noqa: F401 - fixture
 from tests.test_arbiter_queue import _ask, _project, _start as _arbiter_start, wk  # noqa: F401
+from tests.test_project_link_consent import _key as _link_key, _person as _link_person
+from tests.test_project_link_consent import _project as _link_project
 
 GIVE_UP = "negotiation.turn"
 
@@ -293,3 +295,209 @@ def test_only_the_watcher_key_reaches_the_turn_routes(client, auth, db, wk):
                          ("post", "/api/arbiter/turns/tries")):
         r = getattr(client, method)(path, headers={"X-API-Key": plain})
         assert r.status_code == 403, (path, r.text)
+
+
+# ── Answering Try again after two failures (GRPH-3771) ───────────────────────────────
+
+def _two_owner_world(client, auth, db):
+    """A live link with one clause and one running negotiation on the to side's turn, with
+    separate owners of the linking and linked projects."""
+    a = _link_project(client, auth, "TryLinker")
+    b = _link_project(client, auth, "TryLinked")
+    link = ProjectLink(id="pjl_try", from_project_id=a, to_project_id=b)
+    db.add(link)
+    db.commit()
+    neg = neg_svc.start(db, link_id=link.id)
+    neg.state = "running"
+    db.commit()
+    neg_svc.take_turn(db, negotiation_id=neg.id, side="from", new_clauses=["pay in 30 days"])
+    oa, ua = _link_person(a, "owner")
+    ob, ub = _link_person(b, "owner")
+    return {"a": a, "b": b, "link": link.id, "neg": neg.id,
+            "oa": oa, "ob": ob, "ua": ua, "ub": ub}
+
+
+def _open_failures(client, wk, w):
+    """Two failed starts on the open turn, leaving one open question."""
+    turn = _turns(client, wk)["turns"][0]
+    assert turn["negotiation_id"] == w["neg"]
+    first = _go(client, wk, turn)
+    assert first.status_code == 201, first.text
+    assert _end(client, wk, first.json()["start_id"], "exited", detail="one")["told_person"] is False
+    second = _go(client, wk, turn)
+    assert second.status_code == 201, second.text
+    assert _end(client, wk, second.json()["start_id"], "exited", detail="two")["told_person"] is True
+    return turn
+
+
+def _answer_link(client, w, headers, **body):
+    return client.post(f"/api/project-links/{w['link']}/negotiation/answer",
+                       json=body, headers=headers)
+
+
+def _last_start_succeeds(client, wk, w):
+    turn = _turns(client, wk)["turns"][0]
+    assert turn["negotiation_id"] == w["neg"] and turn["can_start"] is True, turn
+    r = _go(client, wk, turn)
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _question_rows(db, w):
+    db.expire_all()
+    return nq.for_project(db, w["a"])
+
+
+@pytest.mark.parametrize("which", ["oa", "ob"])
+def test_an_owner_of_either_project_answers_try_again_on_the_link(
+        client, auth, db, wk, which):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    qid = _question_rows(db, w)[0].id
+    r = _answer_link(client, w, w[which], option="Try again")
+    assert r.status_code == 200, r.text
+    assert r.json()["clause_id"] is None
+    db.expire_all()
+    q = db.get(Item, qid)
+    assert q.status == "done" and q.decision["answer"]["choice"] == "Try again"
+    assert _question_rows(db, w) == []
+    _last_start_succeeds(client, wk, w)
+
+
+def test_a_writer_a_stranger_a_key_and_an_agent_are_refused(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    writer, _ = _link_person(w["a"], "member", "write")
+    r = _answer_link(client, w, writer, option="Try again")
+    assert r.status_code == 403, r.text
+    other = _link_project(client, auth, "TryElsewhere")
+    stranger, _ = _link_person(other, "owner")
+    r = _answer_link(client, w, stranger, option="Try again")
+    assert r.status_code in (403, 404), r.text
+    key = _link_key(client, auth, w["a"])
+    r = client.post(f"/api/project-links/{w['link']}/negotiation/answer",
+                    json={"option": "Try again"}, headers={"X-API-Key": key})
+    assert r.status_code == 401, r.text
+    q = _question_rows(db, w)[0]
+    mcp = client.post("/api/mcp", json={
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "answer_wait", "arguments": {"wait": q.key, "option": "Try again"}}},
+        headers={"X-API-Key": key})
+    assert mcp.status_code == 200, mcp.text
+    assert mcp.json()["result"].get("isError") is True, mcp.json()
+    assert len(_question_rows(db, w)) == 1
+    assert _answer_link(client, w, w["oa"], option="Try again").status_code == 200
+
+
+def test_after_try_again_two_more_failures_ask_again_once(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    assert _answer_link(client, w, w["oa"], option="Try again").status_code == 200
+    turn = _turns(client, wk)["turns"][0]
+    start = _go(client, wk, turn).json()["start_id"]
+    first = _end(client, wk, start, "exited", detail="after 1")
+    assert first["counted"] is True and first["told_person"] is False
+    turn = _turns(client, wk)["turns"][0]
+    start = _go(client, wk, turn).json()["start_id"]
+    second = _end(client, wk, start, "exited", detail="after 2")
+    assert second["counted"] is True and second["told_person"] is True
+    assert len(_question_rows(db, w)) == 1
+    db.expire_all()
+    total = [it for it in db.scalars(select(Item))
+             if "contract-clause" in (it.tags or [])
+             and ((it.decision or {}).get("negotiation") or {}).get("cause") == "agent_failed"]
+    assert len(total) == 2
+    turn = _turns(client, wk)["turns"][0]
+    assert turn["can_start"] is False and turn["why"]["reason"] == "needs_person"
+
+
+def test_editing_the_answered_ticket_does_not_change_failures_count(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    key = _question_rows(db, w)[0].key
+    assert _answer_link(client, w, w["oa"], option="Try again").status_code == 200
+    turn = _turns(client, wk)["turns"][0]
+    start = _go(client, wk, turn).json()["start_id"]
+    assert _end(client, wk, start, "exited", detail="first new")["told_person"] is False
+    edited = client.patch(f"/api/items/{key}", json={"description": "edited after answer"},
+                          headers=w["oa"])
+    assert edited.status_code == 200, edited.text
+    turn = _turns(client, wk)["turns"][0]
+    start = _go(client, wk, turn).json()["start_id"]
+    assert _end(client, wk, start, "exited", detail="second new")["told_person"] is True
+    assert len(_question_rows(db, w)) == 1
+
+
+def _feed_ids(client, project_id, headers):
+    r = client.get(f"/api/projects/{project_id}/triage", headers=headers)
+    assert r.status_code == 200, r.text
+    return {row["id"]: row for row in r.json()["rows"]}
+
+
+def test_triage_in_both_projects_leads_to_an_answer_that_works(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    q = _question_rows(db, w)[0]
+    linking = _feed_ids(client, w["a"], w["oa"])[q.key]
+    assert linking["kind"] == "blocker"
+    assert linking["decision"]["options"] == ["Try again"]
+    # The linking project's Triage posts to the ordinary answer route.
+    r = client.post(f"/api/items/{q.key}/answer", json={"option": "Try again"}, headers=w["oa"])
+    assert r.status_code == 200, r.text
+    _last_start_succeeds(client, wk, w)
+
+
+def test_linked_project_triage_row_names_the_link_answer(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    q = _question_rows(db, w)[0]
+    row = _feed_ids(client, w["b"], w["ob"])[q.key]
+    assert row["kind"] == "negotiation_question"
+    assert row["link_id"] == w["link"] and row["clause_id"] is None
+    assert "Try again" in row["next_step"]
+    r = _answer_link(client, w, w["ob"], option="Try again")
+    assert r.status_code == 200, r.text
+    _last_start_succeeds(client, wk, w)
+
+
+def test_stopping_the_negotiation_closes_the_question(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    q = _question_rows(db, w)[0]
+    key, qid = q.key, q.id
+    assert key in _feed_ids(client, w["a"], w["oa"])
+    assert key in _feed_ids(client, w["b"], w["ob"])
+    r = client.delete(f"/api/projects/{w['a']}/links/{w['link']}", headers=w["oa"])
+    assert r.status_code == 200, r.text
+    assert _question_rows(db, w) == [] and nq.for_project(db, w["b"]) == []
+    assert key not in _feed_ids(client, w["a"], w["oa"])
+    assert key not in _feed_ids(client, w["b"], w["ob"])
+    db.expire_all()
+    closed = db.get(Item, qid)
+    assert closed.status == "done"
+    assert (closed.decision or {}).get("answer", {}).get("closed") is True
+
+
+def test_a_taken_turn_closes_the_question(client, auth, db, wk):
+    _watch(client, wk)
+    w = _two_owner_world(client, auth, db)
+    _open_failures(client, wk, w)
+    q = _question_rows(db, w)[0]
+    key, qid = q.key, q.id
+    clause = neg_svc.clauses(db, w["neg"])[0]
+    neg_svc.take_turn(db, negotiation_id=w["neg"], side="to",
+                      answers=[{"clause_id": clause.id, "verb": "accept"}])
+    assert _question_rows(db, w) == [] and nq.for_project(db, w["b"]) == []
+    assert key not in _feed_ids(client, w["a"], w["oa"])
+    assert key not in _feed_ids(client, w["b"], w["ob"])
+    db.expire_all()
+    closed = db.get(Item, qid)
+    assert closed.status == "done"
+    assert (closed.decision or {}).get("answer", {}).get("closed") is True

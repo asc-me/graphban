@@ -756,9 +756,13 @@ once: it only recommends, and the person decides on the Triage page
   arbiter's model check and machine pause apply. A start with no ending is given up after 20
   minutes; a turn already stored counts as finished (`taken`), so an agent that died leaves the
   earlier turns saved and the turn open. The second failure on one turn files one question in
-  the linking project (in both projects' Triage) offering `Try again`. A negotiation's view says
-  why nothing runs (`not_running`): no model, no machine, out of quota, signed out on a named
-  machine, behind arbiter questions, or a person asked.
+  the linking project (in both projects' Triage) offering `Try again`. An owner of either project
+  answers it on `POST /api/project-links/{id}/negotiation/answer` with no clause and
+  `option: "Try again"` (GRPH-3771); the turn then gets two fresh tries and failures count from
+  the answer time, not from a later edit of the ticket. The question closes when the negotiation
+  stops or a still-running agent stores the turn. A negotiation's view says why nothing runs
+  (`not_running`): no model, no machine, out of quota, signed out on a named machine, behind
+  arbiter questions, or a person asked.
 - **The same watcher runs the contract agents (GRPH-3676, GRPH-P174).** Each cycle of
   `gbfleet until --on ruling-wanted --all-projects`, after the arbiter's questions,
   (`arbiter_server.cycle` → `negotiator.start_turns`) reads `GET /api/arbiter/turns` and asks
