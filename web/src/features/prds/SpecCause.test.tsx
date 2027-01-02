@@ -181,6 +181,17 @@ describe("GRPH-3735", () => {
     await waitFor(() => expect(a.filePrd).toHaveBeenCalledWith({ kind: "part", key: "app:web" }));
   });
 
+  it("the open trail and its File as a PRD gap / That's not the cause buttons take the full row on a phone", () => {
+    render(<SpecCauseTag cause={prdGap()} actions={actions()} />);
+    fireEvent.click(screen.getByTestId("cause-tag"));
+    const panel = screen.getByTestId("cause-panel");
+    expect(panel.className).toMatch(/w-full/);
+    expect(panel.className).toMatch(/basis-full/);
+    expect(screen.getByTestId("cause-actions").className).toMatch(/max-sm:\[&>button\]:w-full/);
+    expect(screen.getByTestId("cause-file-prd").textContent).toBe("File as a PRD gap");
+    expect(screen.getByTestId("cause-reject").textContent).toBe("That's not the cause");
+  });
+
   it("names the gap in the tag when a row has more than one cause", () => {
     render(<SpecCauseTag cause={cause()} named />);
     expect(screen.getByTestId("cause-tag").textContent).toBe("Possible prompt issue: app:web");
