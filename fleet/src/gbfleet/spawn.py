@@ -617,7 +617,15 @@ def clear_child_tmp(child: Child) -> bool:
                      checkouts=[str(k) for k in kept],
                      detail="a checkout in the child's temp directory has work on no remote")
         return False
-    shutil.rmtree(tmp, ignore_errors=True)
+    def _writable(func, path, _exc):
+        # Git marks object files read-only; Windows refuses to delete those.
+        try:
+            os.chmod(path, 0o700)
+            func(path)
+        except OSError:
+            pass
+
+    shutil.rmtree(tmp, onerror=_writable)
     return not tmp.exists()
 
 

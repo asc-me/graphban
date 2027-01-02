@@ -93,7 +93,7 @@ def test_file_limit_pressure_is_reported_once_with_numbers(tmp_path: Path, monke
     sp._pressure_reported.clear()
     st = SimpleNamespace(f_blocks=1000, f_bavail=900, f_frsize=4096,
                          f_files=1_048_576, f_ffree=164_782)  # 85% of files, 10% of space
-    monkeypatch.setattr(os, "statvfs", lambda p: st)
+    monkeypatch.setattr(os, "statvfs", lambda p: st, raising=False)
     sp.report_tmp_pressure(tmp_path)
     sp.report_tmp_pressure(tmp_path)
     assert [e[0] for e in events] == ["tmp_pressure"]

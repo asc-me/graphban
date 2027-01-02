@@ -596,8 +596,7 @@ def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
 
 
 #: GRPH-3781. Appended to every child's instruction.
-TMPDIR_NOTE = ("\nMake scratch checkouts and test trees under $TMPDIR (your own temp directory, "
-               "removed after you exit), never at a fixed /tmp path.")
+TMPDIR_NOTE = "\nScratch checkouts go under $TMPDIR (yours, removed on exit), not a fixed /tmp path."
 
 
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
