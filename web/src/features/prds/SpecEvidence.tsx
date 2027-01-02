@@ -332,12 +332,14 @@ export function SpecEvidenceView({ ev, canEdit, stackIds = [], onSave, onReview,
               <div className="min-w-0 flex-1">
                 <p className="font-medium">{t.action}{t.blocking && <span className="ml-2 rounded border px-1 text-[10.5px]">Blocking</span>}</p>
                 <p className="text-small text-muted">{t.why}</p>
-                <span className={`mt-1 inline-block rounded px-1.5 py-0.5 text-[10.5px] ${t.who === "agent" ? "border border-accent text-accent" : "border border-solid border-line-3 text-fg-2"}`} data-testid="who-tag" data-who={t.who}>
-                  {t.who === "agent" ? "Agent can do this" : "Needs a person"}
-                </span>
-                {(ev.causes?.length ?? 0) > 0 && (t.key === "settle_match" || t.key === "fix_labels") && (
-                  <SpecCauseTags causes={ev.causes ?? []} need={t.key === "fix_labels" ? "label" : "spec"} actions={canEdit ? causeActions : undefined} />
-                )}
+                <div className="mt-1 flex flex-wrap items-center gap-1.5" data-testid="todo-tags">
+                  <span className={`inline-block rounded px-1.5 py-0.5 text-[10.5px] ${t.who === "agent" ? "border border-accent text-accent" : "border border-solid border-line-3 text-fg-2"}`} data-testid="who-tag" data-who={t.who}>
+                    {t.who === "agent" ? "Agent can do this" : "Needs a person"}
+                  </span>
+                  {(ev.causes?.length ?? 0) > 0 && (t.key === "settle_match" || t.key === "fix_labels") && (
+                    <SpecCauseTags causes={ev.causes ?? []} need={t.key === "fix_labels" ? "label" : "spec"} actions={canEdit ? causeActions : undefined} />
+                  )}
+                </div>
               </div>
               {button(t)}
             </li>

@@ -577,6 +577,9 @@ def file_prompt_issue(db: Session, project_id: str, kind: str, key: str, person:
     t, row = _confirmed(db, project_id, kind, key, PROMPT_ISSUE)
     if row.filed_item_id:
         return {"filed": True, "item_id": row.filed_item_id}
+    if row.reported_request_id and not local:
+        rid = row.reported_request_id
+        return {"filed": False, "sent": True, "request_id": None if rid == "sent" else rid}
     offer = report_offer(project_id, t)
     if offer and not local:
         return {"filed": False, "report_offer": offer}
@@ -605,6 +608,9 @@ def send_report(db: Session, project_id: str, kind: str, key: str, person: str, 
     if not (person or "").startswith("user:"):
         raise errors.Validation("only a signed-in person can send a report")
     t, row = _confirmed(db, project_id, kind, key, PROMPT_ISSUE)
+    if row.reported_request_id:
+        rid = row.reported_request_id
+        return {"sent": True, "request_id": None if rid == "sent" else rid}
     offer = report_offer(project_id, t)
     if offer is None:
         raise errors.Validation("no report to Graphban is offered for this cause")

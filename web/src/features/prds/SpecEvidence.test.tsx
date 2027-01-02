@@ -496,13 +496,20 @@ describe("Cause tags (GRPH-3736)", () => {
     trail: { status: "traced", range: null, tickets: [{ id: "GRPH-1", title: "t" }], prd_section: null, instructions: null, missing: [] },
   };
 
-  it("a tag sits under its row; a member who cannot edit gets no buttons", () => {
+  it("a tag sits beside who can do it, wrapping on one row; a member who cannot edit gets no buttons", () => {
     const ev = { ...withTodo(clear(), ["settle_match", "agent"]), causes: [cause] };
     render(<SpecEvidenceView ev={ev} canEdit={false} />);
     const row = screen.getByTestId("todo-row");
+    const tags = screen.getByTestId("todo-tags");
+    expect(tags.className).toMatch(/flex-wrap/);
+    expect(tags.querySelector("[data-testid=who-tag]")).toBeTruthy();
+    expect(tags.querySelector("[data-testid=cause-tag]")?.textContent).toBe("Possible PRD gap");
     expect(row.querySelector("[data-testid=cause-tag]")?.textContent).toBe("Possible PRD gap");
     fireEvent.click(screen.getByTestId("cause-tag"));
     expect(screen.queryByTestId("cause-confirm")).toBeNull();
+    const panel = screen.getByTestId("cause-panel");
+    expect(tags.contains(panel)).toBe(true);
+    expect(panel.className).toMatch(/basis-full/);
   });
 
   it("the Specs page lists undecided causes and counts trails with a missing step", async () => {

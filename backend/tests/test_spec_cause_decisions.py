@@ -143,6 +143,36 @@ def test_the_report_is_offered_and_sent_only_as_the_person_read_it(
     assert r.status_code == 200 and sent[0]["title"] == "T edited" and sent[0]["detail"] == "D edited"
 
 
+def test_a_second_report_returns_the_first_result_and_does_not_send_again(
+        client, auth, key, proj, db, monkeypatch):
+    gap = _prompt_issue(monkeypatch, client, auth, key, proj, db)
+    client.post("/api/specs/causes/decide", headers=auth, json=gap | {"decision": "confirmed"})
+    sent = []
+    from app.services import upstream as up
+    monkeypatch.setattr(up, "submit_upstream",
+                        lambda **kw: sent.append(kw) or {"request": {"id": "REQ-1"}})
+    monkeypatch.setattr(causes, "report_offer", lambda pid, t: {
+        "component": "grph", "type": "feedback", "title": "T", "detail": "D"})
+    first = client.post("/api/specs/causes/report", headers=auth,
+                        json=gap | {"title": "T", "detail": "D"})
+    assert first.status_code == 200 and first.json()["request_id"] == "REQ-1"
+    second = client.post("/api/specs/causes/report", headers=auth,
+                         json=gap | {"title": "T again", "detail": "D again"})
+    assert second.status_code == 200 and second.json() == first.json()
+    assert len(sent) == 1
+    offered = client.post("/api/specs/causes/file", headers=auth, json=gap)
+    assert offered.status_code == 200 and offered.json().get("report_offer") is None
+    assert offered.json().get("sent") is True and offered.json().get("request_id") == "REQ-1"
+    evidence = client.get("/api/specs/auth-flow/evidence", params={"project_id": proj},
+                          headers=auth)
+    # The saved decision is what the page reads after a reload.
+    row = db.query(SpecCauseDecision).one()
+    assert row.reported_request_id == "REQ-1"
+    causes_out = evidence.json().get("causes") or []
+    saved = next(c for c in causes_out if c["gap"] == {"kind": "part", "key": "app:web"})
+    assert saved["decision"]["reported_request_id"] == "REQ-1"
+
+
 def test_get_document_returns_the_cause_and_its_trail_for_a_live_spec(
         client, auth, key, proj, db, gap):
     from app.services import documents as docs
