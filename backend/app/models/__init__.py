@@ -6297,6 +6297,36 @@ class RepoContribution(Base):
     last_look: Mapped[dict | None] = mapped_column(JSON, nullable=True)
 
 
+class ContributionSentFile(Base):
+    """The exact version of one file sent in a contribution (GRPH-3563, P170).
+
+    Recorded per `(project_id, repo, contribution_id, path)`. A later update reads these
+    versions to tell whether the target's version of a conflicting file is exactly the
+    version we sent, so that conflict can keep our version instead of filing a ticket.
+    No row for a file means nothing was sent for it. Written by
+    `services/contributions`."""
+
+    __tablename__ = "contribution_sent_files"
+    __table_args__ = (
+        UniqueConstraint(
+            "project_id", "repo", "contribution_id", "path",
+            name="uq_contribution_sent_files_project_repo_contribution_path",
+        ),
+    )
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    repo: Mapped[str] = mapped_column(String, nullable=False)
+    #: The contribution this file version was sent with.
+    contribution_id: Mapped[str] = mapped_column(String, nullable=False)
+    path: Mapped[str] = mapped_column(String, nullable=False)
+    #: The git blob id of the file version sent (never its bytes).
+    file_version: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class ArbiterWatcherReport(Base):
     """What a watcher key last reported about itself (GRPH-3426): one row per key and machine."""
 
@@ -6826,6 +6856,7 @@ from app.models.drain import (  # noqa: E402,F401
 # after `_key_of` is defined because `MemoryShard` uses it.
 from app.models.knowledge import (  # noqa: E402,F401
     AppTopology,
+    StackFirstSeen,
     CodeEdge,
     CodeNode,
     CodeRef,

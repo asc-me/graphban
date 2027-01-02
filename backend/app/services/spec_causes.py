@@ -1,0 +1,261 @@
+"""Trace a gap in a live spec to the work behind it (GRPH-3732, GRPH-P176).
+
+Two halves, and neither calls a model or the network:
+
+* `record_first_seen` runs inside `stack.replace_app_topology`, in the same transaction as
+  the new map. For each part and connection the replaced map did not hold, it keeps the
+  commit range between the two maps and the files the producer named as proof.
+* `trail` and `summary` only read. A trail has four steps: the gap, the merged ticket in that
+  range whose changes touched the proof files, that ticket's PRD section at the version it was
+  built from, and the instructions its agent received.
+
+A step the ledger cannot prove is named in `missing` (D1: no trail, no tag). Two or more
+tickets that could have added the part are all named and none is picked. A change no ticket
+covers ends the trail at `no_ticket`. The server has no checkout: commits and changed files
+are the ones the ledger holds for merged items (the merge receipt, and the declared
+touchpoints the supervisor gates the branch against).
+"""
+# area: core
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from fnmatch import fnmatch
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Delegation, Item, StackFirstSeen
+
+PART = "part"
+CONNECTION = "connection"
+
+# Trail statuses.
+TRACED = "traced"          # one ticket; `missing` may still name a later step
+AMBIGUOUS = "ambiguous"    # two or more tickets could have added it; none is picked
+NO_TICKET = "no_ticket"    # a change merged with no ticket: the trail ends there
+UNKNOWN = "unknown"        # an earlier step is missing: the range, or the files that prove it
+
+
+def _aware(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=timezone.utc)
+
+
+def connection_key(a: str, b: str) -> str:
+    """One key for a connection whichever way round it is read."""
+    x, y = sorted((a, b))
+    return f"{x} > {y}"
+
+
+def _files(entry: dict) -> list[str]:
+    out: list[str] = []
+    provs = [entry.get("provenance")]
+    extra = entry.get("provenances")
+    if isinstance(extra, list):
+        provs.extend(extra)
+    for p in provs:
+        f = p.get("file") if isinstance(p, dict) else None
+        if isinstance(f, str) and f.strip() and f.strip() not in out:
+            out.append(f.strip())
+    return out
+
+
+def record_parts(components, infrastructure, external_services, unresolved, edges
+                 ) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    """`(parts, connections)` of a posted record: graph id or connection key -> proof files.
+
+    Ids follow the exported map (`app:<dir>`, `infra:<id>`, `ext:<id>`, `unresolved:<id>`)."""
+    from app.services import stack as stack_svc
+
+    parts: dict[str, list[str]] = {}
+    produced: dict[str, str] = {}
+    for comp in components or []:
+        if not isinstance(comp, dict):
+            continue
+        directory = comp.get("dir") if isinstance(comp.get("dir"), str) else ""
+        # A posted record is already normalised, and so is the row kept from one.
+        gid = stack_svc.own_node_id(directory)
+        parts[gid] = _files(comp)
+        produced[str(comp.get("id") or directory or ".")] = gid
+    for group, prefix in ((infrastructure, "infra"), (external_services, "ext"),
+                          (unresolved, "unresolved")):
+        for item in group or []:
+            if isinstance(item, dict) and item.get("id"):
+                gid = f"{prefix}:{item['id']}"
+                parts[gid] = _files(item)
+                produced[str(item["id"])] = gid
+    conns: dict[str, list[str]] = {}
+    for e in edges or []:
+        if not isinstance(e, dict):
+            continue
+        a, b = produced.get(str(e.get("from") or "")), produced.get(str(e.get("to") or ""))
+        if a and b and a != b:
+            conns[connection_key(a, b)] = _files(e)
+    return parts, conns
+
+
+def record_first_seen(db: Session, project_id: str, old, norm: dict, *, at: datetime) -> int:
+    """Keep the range for each part and connection `old` did not hold. Adds rows and does not
+    commit: the caller commits them with the map. `old` is the replaced `AppTopology` row, or
+    None. With no old map, or one without a commit, there is no range to keep."""
+    if old is None or not (old.mapped_sha or "") or not (norm.get("mapped_sha") or ""):
+        return 0
+    before_parts, before_conns = record_parts(old.components, old.infrastructure,
+                                              old.external_services, old.unresolved, old.edges)
+    parts, conns = record_parts(norm["components"], norm["infrastructure"], norm["external"],
+                                norm["unresolved"], norm["edges"])
+    have = {(r.kind, r.key) for r in db.scalars(
+        select(StackFirstSeen).where(StackFirstSeen.project_id == project_id))}
+    added = 0
+    for kind, now, prior in ((PART, parts, before_parts), (CONNECTION, conns, before_conns)):
+        for key, files in sorted(now.items()):
+            if key in prior or (kind, key) in have:
+                continue
+            db.add(StackFirstSeen(
+                project_id=project_id, kind=kind, key=key, from_sha=old.mapped_sha,
+                to_sha=norm["mapped_sha"], from_at=_aware(old.mapped_at), to_at=_aware(at),
+                files=list(files)))
+            added += 1
+    return added
+
+
+# ── reading a trail ──────────────────────────────────────────────────────────
+
+def _touches(touchpoints, files: list[str]) -> bool:
+    for tp in touchpoints or []:
+        if not isinstance(tp, str) or not tp.strip():
+            continue
+        tp = tp.strip()
+        base = tp.rstrip("*").rstrip("/")
+        for f in files:
+            if f == tp or fnmatch(f, tp) or (base and f.startswith(base + "/")):
+                return True
+    return False
+
+
+def _merged_in(db: Session, project_id: str, lo: datetime, hi: datetime) -> list[Item]:
+    from app.services import audit_export
+
+    rows = list(db.scalars(select(Item).where(Item.project_id == project_id,
+                                              Item.status == "done").order_by(Item.id)))
+    times = audit_export.merge_times(db, rows)
+    out = []
+    for it in rows:
+        t = _aware(times.get(it.id))
+        if t is not None and lo < t <= hi and audit_export.is_merged(it):
+            out.append(it)
+    return out
+
+
+def _prd_step(db: Session, item: Item) -> dict:
+    from app.models import PrdVersion
+    from app.services import prds as prds_svc
+
+    if not item.prd_id or not item.prd_section:
+        return {"recorded": False, "reason": "the ticket names no PRD section"}
+    version = item.baseline_at_claim
+    if not version:
+        return {"recorded": False, "prd_id": item.prd_id, "section": item.prd_section,
+                "reason": "the version the ticket was built from was not recorded"}
+    row = db.scalars(select(PrdVersion).where(PrdVersion.prd_id == item.prd_id,
+                                              PrdVersion.version == version)).first()
+    body = prds_svc.section_bodies(row.body or "").get(item.prd_section) if row else None
+    if body is None:
+        return {"recorded": False, "prd_id": item.prd_id, "section": item.prd_section,
+                "version": version, "reason": "that section is not in the recorded version"}
+    return {"recorded": True, "prd_id": item.prd_id, "section": item.prd_section,
+            "version": version, "text": body}
+
+
+def _instructions_step(db: Session, item: Item) -> dict:
+    from app.services import agent_instructions
+
+    rows = list(db.scalars(select(Delegation).where(Delegation.item_id == item.id)
+                           .order_by(Delegation.created_at, Delegation.id)))
+    if not rows:
+        return {"recorded": False, "reason": "no delegation recorded for the ticket"}
+    chosen = next((d for d in reversed(rows) if d.outcome == "signed_off"), rows[-1])
+    got = agent_instructions.for_delegation(db, chosen)
+    if not got["recorded"]:
+        return {"recorded": False, "delegation_id": chosen.id, "hash": got.get("hash"),
+                "reason": "the instructions were not recorded, or are past 180 days"}
+    return {"recorded": True, "delegation_id": chosen.id, "hash": got["hash"],
+            "text": got["text"], "skills": got["skills"]}
+
+
+def trail(db: Session, project_id: str, kind: str, key: str) -> dict:
+    """The trail for one part (`kind=part`, a graph id) or connection (`kind=connection`, a
+    `connection_key`). Reads only."""
+    gap = {"kind": kind, "key": key}
+    row = db.scalars(select(StackFirstSeen).where(
+        StackFirstSeen.project_id == project_id, StackFirstSeen.kind == kind,
+        StackFirstSeen.key == key)).first()
+    out = {"gap": gap, "status": UNKNOWN, "range": None, "tickets": [],
+           "prd_section": None, "instructions": None, "missing": []}
+    if row is None:
+        out["missing"].append("range: no commit range was recorded for this part")
+        return out
+    out["range"] = {"from": row.from_sha, "to": row.to_sha}
+    files = list(row.files or [])
+    if not files:
+        out["missing"].append("files: the producer named no file that proves this part")
+        return out
+    lo, hi = _aware(row.from_at), _aware(row.to_at)
+    if lo is None or hi is None:
+        out["missing"].append("range: the time of the range was not recorded")
+        return out
+    hits = [it for it in _merged_in(db, project_id, lo, hi) if _touches(it.touchpoints, files)]
+    if not hits:
+        out["status"] = NO_TICKET
+        return out
+    out["tickets"] = [{"id": it.id, "title": it.title} for it in hits]
+    if len(hits) > 1:
+        out["status"] = AMBIGUOUS
+        return out
+    item = hits[0]
+    out["status"] = TRACED
+    out["prd_section"] = _prd_step(db, item)
+    out["instructions"] = _instructions_step(db, item)
+    for name in ("prd_section", "instructions"):
+        if not out[name]["recorded"]:
+            out["missing"].append(f"{name}: {out[name]['reason']}")
+    return out
+
+
+def gaps(db: Session, project_id: str) -> list[tuple[str, str]]:
+    """The gaps on the Evidence tab: parts and connections the live specs do not draw, and
+    connections and stores whose label is missing or contradicted."""
+    from app.services import spec_evidence as ev
+
+    m = ev.match(db, project_id)
+    out: list[tuple[str, str]] = []
+    if m.get("status") == ev.MEASURED:
+        out = [(PART, n) for n in m["components"]["recorded_not_drawn"]]
+        for label in m["connections"]["recorded_not_drawn"]:
+            a, _, b = label.partition(" > ")
+            out.append((CONNECTION, connection_key(a, b)))
+    # A missing or contradicted label starts from the connection or store that lacks it.
+    lab = ev.labels(db, project_id)
+    for c in lab.get("crossings") or []:
+        if c.get("stack") and (not c["labelled"] or c["contradicted"]):
+            out.append((CONNECTION, c["stack"]))
+    for st in lab.get("stores") or []:
+        if st.get("stack") and not st["labelled"]:
+            out.append((PART, st["stack"]))
+    return sorted(set(out))
+
+
+def summary(db: Session, project_id: str) -> dict:
+    """Every gap's trail and the counts the Specs page shows. `with_missing_step` is how many
+    trails name a missing step, so recording that has stopped working is noticed."""
+    trails = [trail(db, project_id, k, key) for k, key in gaps(db, project_id)]
+    return {
+        "trails": trails,
+        "counts": {
+            "trails": len(trails),
+            "with_missing_step": sum(bool(t["missing"]) for t in trails),
+            "ambiguous": sum(t["status"] == AMBIGUOUS for t in trails),
+            "no_ticket": sum(t["status"] == NO_TICKET for t in trails),
+        },
+    }

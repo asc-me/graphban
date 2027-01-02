@@ -546,24 +546,28 @@ def labels(db: Session, project_id: str) -> dict:
             unprotected = labelled and transit == "none"
             local = labelled and transit == "local"
             contradicted = False
+            # GRPH-3732: the map connection the crossing is drawn for, when both ends link.
+            a = resolve_stack_id(d.stack_links.get(c.source, ""), nodes) if c.source in d.stack_links else None
+            b = resolve_stack_id(d.stack_links.get(c.target, ""), nodes) if c.target in d.stack_links else None
+            stack_key = " > ".join(sorted((a, b))) if a and b and a != b else None
             if transit == "tls" and state == MEASURED:
-                a = resolve_stack_id(d.stack_links.get(c.source, ""), nodes) if c.source in d.stack_links else None
-                b = resolve_stack_id(d.stack_links.get(c.target, ""), nodes) if c.target in d.stack_links else None
                 e = edges.get(frozenset((a, b))) if a and b else None
                 proto = (e or {}).get("protocol", "").strip().lower()
                 contradicted = proto in _PLAIN
             crossings.append({"connection": f"{slug}:{c.source} > {c.target}",
                               "labelled": labelled, "contradicted": contradicted,
                               "auth": auth, "transit": transit,
-                              "unprotected": unprotected, "local": local})
+                              "unprotected": unprotected, "local": local, "stack": stack_key})
         for bid in d.boxes:
             is_store = bid in d.data or bid in d.db_boxes
             if not is_store and bid in d.stack_links:
                 nid = resolve_stack_id(d.stack_links[bid], nodes)
                 is_store = bool(nid and (nodes.get(nid) or {}).get("kind") == "infra")
             if is_store:
+                nid_s = (resolve_stack_id(d.stack_links[bid], nodes)
+                         if bid in d.stack_links else None)
                 stores.append({"box": f"{slug}:{bid}", "classes": d.data.get(bid, []),
-                               "labelled": bid in d.data})
+                               "labelled": bid in d.data, "stack": nid_s})
     return {
         "status": INCOMPLETE if unreadable else MEASURED,
         "crossings": crossings, "stores": stores,

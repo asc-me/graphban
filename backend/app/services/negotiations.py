@@ -184,6 +184,14 @@ def turns(db: Session, negotiation_id: str) -> list[ContractTurn]:
         ContractTurn.negotiation_id == negotiation_id).order_by(ContractTurn.id)))
 
 
+def side_turn_count(db: Session, negotiation_id: str, side: str) -> int:
+    """Turns a side took since a person last answered in their own words: that answer gives
+    the negotiation a fresh turn allowance (GRPH-3672)."""
+    rows = turns(db, negotiation_id)
+    last = max((t.id for t in rows if t.verb == "answer"), default=0)
+    return len({t.round for t in rows if t.id > last and t.side == side})
+
+
 def waiting_for(clause: ContractClause, side: str) -> bool:
     """An open clause whose current text this side has not accepted."""
     return clause.state == "open" and side not in (clause.accepted_by or [])
@@ -216,7 +224,7 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         by_id: dict[int, dict] = {}
         found: dict[int, tuple[str, dict]] = {}  # clause -> (cause, detail) for a question
         kept_before = sum(1 for c in rows.values() if c.state != "dropped")
-        side_turns = len({t.round for t in turns(db, neg.id) if t.side == side})
+        side_turns = side_turn_count(db, neg.id, side)
         if side_turns >= nq.SIDE_TURN_LIMIT:
             raise Validation(
                 f"the {side} side has taken {nq.SIDE_TURN_LIMIT} turns; no further turn")
@@ -316,7 +324,7 @@ def take_turn(db: Session, *, negotiation_id: str, side: str,
         live = [c for c in kept if c.state != "needs_person"]
         stopped = len(live) != len(kept)
         next_side = _other(side)
-        next_turns = len({t.round for t in turns(db, neg.id) if t.side == next_side})
+        next_turns = side_turn_count(db, neg.id, next_side)
         if stopped and all(c.state == "agreed" for c in live):
             # Nothing else can move: only a person can.
             neg.state, neg.turn_side = "needs_person", None
@@ -426,7 +434,8 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
     for t in all_turns:
         by_clause.setdefault(t.clause_id, []).append({
             "round": t.round, "side": t.side, "verb": t.verb, "text": t.text,
-            "reason": t.reason})
+            "reason": t.reason,
+            **({"from_a_person": True, "by": t.agent_id} if t.side == "person" else {})})
     rows = clauses(db, neg.id)
     mine, theirs = side_project(link, side), side_project(link, _other(side))
     # The other project's ticket text is only read when the link's action list allows it,
@@ -464,4 +473,7 @@ def view(db: Session, *, negotiation_id: str, side: str) -> dict:
             "body": project_links._documents().body_text(base)}),
         "base_contract_version": neg.base_contract_version,
         "not_running": _not_running(db, neg),
+        # What a person said on a clause, as an instruction to both sides (GRPH-3672).
+        "from_a_person": [{"clause_id": t.clause_id, "verb": t.verb, "text": t.text,
+                           "by": t.agent_id} for t in all_turns if t.side == "person"],
     }

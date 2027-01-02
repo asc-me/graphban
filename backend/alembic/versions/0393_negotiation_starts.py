@@ -3,16 +3,16 @@
 Adds `negotiation_starts`: one row per start of an agent on one turn, with a unique
 `open_slot` so the database allows one open start per turn. Reversible.
 
-Revision ID: 0391
-Revises: 0390
+Revision ID: 0393
+Revises: 0392
 """
 from typing import Sequence, Union
 
 import sqlalchemy as sa
 from alembic import op
 
-revision: str = "0391"
-down_revision: Union[str, None] = "0390"
+revision: str = "0393"
+down_revision: Union[str, None] = "0392"
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 

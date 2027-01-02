@@ -182,6 +182,8 @@ _NO_SCHEDULER = {
     ("services/assistant_tools.py", "_edit_diagram"): (1, "writes only `description`"),
     ("services/ci_pull.py", "_poll_merges"): (1, "writes only `evidence`"),
     ("services/ci_pull.py", "_write"): (1, "writes only `evidence`"),
+    ("services/contributions.py", "file_update_problem"): (
+        1, "writes only `title`, `description` and `touchpoints`"),
     ("services/drains.py", "hold_lapsed"): (1, "writes `blocked`, never `done`"),
     ("services/evals.py", "_run_extract_lessons"): (1, "writes only `evidence`"),
     ("services/project_sync_proposals.py", "_apply_edit"): (

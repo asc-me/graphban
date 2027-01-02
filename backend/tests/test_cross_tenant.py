@@ -153,6 +153,7 @@ PROBE_PARAMS = {
     "/api/projects/{project_id}/rules/import-runs/{run_id}": {"run_id": "1"},
     "/api/projects/{project_id}/audit-export": {"start": "2026-12-01T00:00:00Z",
                                                "end": "2026-12-02T00:00:00Z"},
+    "/api/projects/{project_id}/contributions/sent-files": {"repo": "acme/app"},
 }
 
 # Deliberately EMPTY, and that is a finding rather than an oversight: every one of the 36
