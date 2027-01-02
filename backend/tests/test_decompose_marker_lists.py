@@ -51,6 +51,19 @@ def test_a_marker_in_backticks_or_a_fence_stays_text():
     assert prd_svc._strip_section_markers(fenced) == fenced
 
 
+def test_a_multiline_inline_code_span_stays_in_the_preamble():
+    """One backtick span, no blank line: the closer is the line after the marker.
+
+    The base keeps that text whole in the preamble. Cutting a new block at the HTML
+    line drops the closer, the strip leaves a blank line, and `section_pieces` returns
+    `` `sample `` and `` end` ``.
+    """
+    body = "`sample\n<!-- buildable -->\nend`"
+    assert prd_svc._strip_section_markers(body) == body
+    assert prd_svc.section_pieces(body) == (body, [])
+    assert prd_svc._section_marker(body) is None
+
+
 # The "Writing the draft" section of GRPH-P177, in the shape that was refused: the
 # marker directly above its list of what the draft does.
 _P177_WRITING_THE_DRAFT = f"""# Release story

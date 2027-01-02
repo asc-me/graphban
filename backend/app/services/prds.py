@@ -5286,7 +5286,9 @@ _LIST_MARK = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])(?:[ \t]+|$)")
 _BLOCK_START = re.compile(r"\s*(?:$|<!--|#{1,6}\s|\|)")
 _HEADING_LINE = re.compile(r"\s*#{1,6}\s")
 #: A line whose block start is an HTML comment. It still belongs to an open code span
-#: when that span's closer sits on the same line (`Example \`a` / `<!-- framing -->\``).
+#: when that span's closer sits on the same line (`Example \`a` / `<!-- framing -->\``),
+#: or on a later line of the same paragraph when the span is the example rather than
+#: two stray backticks with prose on both sides (GRPH-3747).
 _HTML_BLOCK_LINE = re.compile(r"\s*<!--")
 
 
@@ -5332,8 +5334,9 @@ def _span_closes_on(block_lines: list[str], line: str) -> bool:
     """True when `line` holds the closer of a backtick span opened above it.
 
     Cutting the line off at `_BLOCK_START` would leave the opener unclosed, so a marker
-    on this line would read as a declaration. A closer that is not on this line still
-    does not reach back: a run with no closer in the block is literal text.
+    on this line would read as a declaration. A closer on a later line is
+    `_span_closes_before_paragraph_end`. A run with no closer before the paragraph
+    ends is still literal text.
     """
     if not block_lines:
         return False
@@ -5352,14 +5355,75 @@ def _span_closes_on(block_lines: list[str], line: str) -> bool:
     return False
 
 
+def _breaks_inline_span(depth: int, item: bool, content: str, quoted: int, para: bool) -> bool:
+    """A line an open backtick span cannot cross. An HTML comment is not one of them."""
+    if item or depth > quoted or (depth < quoted and not para):
+        return True
+    if _MARKER_FENCE.match(content):
+        return True
+    return bool(_BLOCK_START.match(content) and not _HTML_BLOCK_LINE.match(content))
+
+
+def _span_closes_before_paragraph_end(block_lines: list[str], lines: list[str], html_at: int,
+                                      quoted: int) -> bool:
+    """True when a backtick span opened above `html_at` closes before the paragraph ends
+    and the marker line sits inside it.
+
+    `` `sample / <!-- buildable --> / end` `` is one span: the closer is the line after
+    the marker, and there is no blank line. Starting a new block at the marker drops
+    the closer, `_strip_section_markers` turns the marker line into a blank line, and
+    `section_pieces` cuts the example in two (GRPH-3747).
+
+    A stray backtick, the marker, and another backtick, with words on both sides, does
+    not count. That closer does not reach back across the HTML line (GRPH-3663).
+    """
+    if not block_lines or html_at >= len(lines):
+        return False
+    parts = list(block_lines)
+    para = bool(block_lines[-1].strip()) and not _HEADING_LINE.match(block_lines[-1])
+    at = html_at
+    while at < len(lines):
+        depth, item, content = _marker_line(lines[at])
+        if at != html_at and _breaks_inline_span(depth, item, content, quoted, para):
+            break
+        parts.append(content)
+        para = bool(content.strip()) and not _HEADING_LINE.match(content)
+        at += 1
+    before = "\n".join(block_lines)
+    text = "\n".join(parts)
+    boundary = len(before)
+    pos = 0
+    while token := _MARKER_TOKEN.search(text, pos):
+        pos = token.end()
+        if not (ticks := token.group("ticks")):
+            continue
+        closer = re.compile(rf"(?<!`){ticks}(?!`)").search(text, pos)
+        if not closer:
+            continue
+        if token.start() < boundary < closer.end():
+            if text[:token.start()].strip() and text[closer.end():].strip():
+                return False
+            return True
+        pos = closer.end()
+    return False
+
+
+def _html_stays_in_span(block_lines: list[str], html_line: str, lines: list[str],
+                        html_at: int, quoted: int) -> bool:
+    """True when an HTML-comment line belongs to the open code span, not a new block."""
+    return (_span_closes_on(block_lines, html_line)
+            or _span_closes_before_paragraph_end(block_lines, lines, html_at, quoted))
+
+
 def _marker_blocks(body: str) -> list[str]:
     """`body` without its fenced code, cut where an inline code span has to end.
 
     Each line is read without its container markers, so a fence that opens on a list
     item or inside a blockquote is a fence, and a code span runs on across the lines
     of one quoted paragraph. A list item, a deeper quote, a blank line, a heading and a
-    table row each start a new block. So does a `<!--` line, unless it closes a code
-    span opened above it.
+    table row each start a new block. So does a `<!--` line, unless a code span opened
+    above it closes on that line, or closes before the paragraph ends and is not two
+    stray backticks with prose on both sides.
 
     Indentation alone is never code. A marker indented under a list item is a
     declaration, and the reading page (`web/src/lib/markdown.tsx`) draws no indented
@@ -5372,6 +5436,7 @@ def _marker_blocks(body: str) -> list[str]:
     at = 0
     while at < len(lines):
         depth, item, content = _marker_line(lines[at])
+        index = at
         at += 1
         opened = _MARKER_FENCE.match(content)
         if opened:
@@ -5382,7 +5447,7 @@ def _marker_blocks(body: str) -> list[str]:
         starts_block = item or depth > quoted or (depth < quoted and not para)
         if not starts_block and _BLOCK_START.match(content):
             starts_block = not (_HTML_BLOCK_LINE.match(content)
-                                and _span_closes_on(blocks[-1], content))
+                                and _html_stays_in_span(blocks[-1], content, lines, index, quoted))
         if starts_block:
             blocks.append([])
             quoted = depth
@@ -5395,8 +5460,9 @@ def _section_marker(body: str) -> str | None:
     """The first real marker in a section: "framing", "buildable" or None (GRPH-3663).
 
     A marker quoted in inline code or a fenced block is an example, not a declaration.
-    A fence or a span behind a list marker or inside a blockquote is still code, and a
-    code span may close on the marker's own line.
+    A fence or a span behind a list marker or inside a blockquote is still code. A code
+    span may close on the marker's own line, or on a later line of the same paragraph
+    when that span is the example and not two stray backticks.
     """
     for block in _marker_blocks(body):
         pos = 0
@@ -5451,7 +5517,7 @@ def _strip_section_markers(body: str) -> str:
         starts_block = item or depth > quoted or (depth < quoted and not para)
         if not starts_block and _BLOCK_START.match(content):
             starts_block = not (_HTML_BLOCK_LINE.match(content)
-                                and _span_closes_on(blocks[-1], content))
+                                and _html_stays_in_span(blocks[-1], content, lines, index, quoted))
         if starts_block:
             blocks.append([])
             where.append([])
