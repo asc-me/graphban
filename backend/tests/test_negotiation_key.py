@@ -250,37 +250,77 @@ def test_get_negotiation_gives_no_ticket_text_while_read_tickets_is_off(client, 
     assert "their secret plan" in on["other_title"] and on["other_status"] == "blocked"
 
 
-def test_every_free_text_field_of_the_other_projects_ticket_is_marked(client, db, world):
+def test_every_free_text_field_of_the_other_projects_ticket_is_marked(client, db, world, auth):
+    from app.models import ProjectArea
     from app.services import link_actions
+    from app.services import prds as prd_svc
 
     mark = "ZQX-MARKER"
-    db.add(Item(id="nk-4", project_id=world["a"], number=4, title=f"{mark} title",
-                description=f"{mark} desc", status="next", tags=[f"{mark}-tag"],
-                touchpoints=[f"{mark}/file.py"], prd_section=f"{mark} section",
-                blocker=f"{mark} blocker",
-                evidence=[{"kind": "url", "detail": f"{mark} d", "url": f"https://{mark}.x"}]))
+    writer = client.post("/api/api-keys", json={"name": "writer", "project_id": world["a"],
+                                                "scopes": ["read", "write"]},
+                         headers=auth).json()["plaintext"]
+    created = _ok(client, writer, "create_item", {
+        "project_id": world["a"], "title": f"{mark} title", "description": f"{mark} desc",
+        "tags": [f"{mark}-tag"], "touchpoints": [f"{mark}/file.py"],
+        "prd_section": f"{mark} section", "status": "next"})
+    item_id = created["id"]
+    _ok(client, writer, "update_item", {
+        "id": item_id,
+        "evidence": [
+            {"kind": "url", "detail": f"{mark} d", "url": f"https://{mark}.x"},
+            {"kind": "test", "detail": f"{mark} run", "engine": f"{mark}-ENGINE",
+             "scope": "full", "passed": 1, "failed": 0},
+        ]})
+    peer = _ok(client, writer, "create_item", {
+        "project_id": world["a"], "title": f"{mark} peer",
+        "touchpoints": [f"{mark}/file.py"], "status": "next"})
+    db.add(ProjectArea(project_id=world["a"], name=f"{mark}-area", kind="subject",
+                       paths=[], position=0))
+    row = db.get(Item, item_id)
+    row.area = f"{mark}-area"
+    row.blocker = f"{mark} blocker"
+    row.evidence = list(row.evidence or []) + [{
+        "kind": "attestation", "detail": f"{mark} attested",
+        "adapter": f"{mark}-adapter", "commit": f"{mark}-commit",
+        "range": [f"{mark}-range"], "predicates": []}]
+    db.commit()
+    prd = prd_svc.create_prd(db, title=f"{mark} prd", project_id=world["a"],
+                             body=f"## {mark} heading\n\n{mark} body\n")
+    db.commit()
     link = db.get(ProjectLink, "pjl_nk")
-    link_actions.write_lists(link, back=["read_tickets"])
+    link_actions.write_lists(link, back=["read_tickets", "read_prds"])
     db.commit()
     _, key = _key(db, world, "to")
     seen = []
-    for tool, args in (("get_item_details", {"id": "nk-4"}),
-                       ("search_items", {"query": mark, "fields": "full"})):
-        out = _rpc(client, key, tool, args).json()["result"]
-        assert not out.get("isError"), out
-        seen.append(out["structuredContent"])
+    reads = (
+        ("get_item_details", {"id": item_id}),
+        ("search_items", {"query": mark, "fields": "full", "project_id": world["a"]}),
+        ("get_backlog", {"fields": "full", "project_id": world["a"]}),
+        ("related_work", {"id": peer["id"]}),
+        ("get_prd", {"prd_id": prd.id}),
+        ("get_contract", {"counterparty_project_id": world["a"]}),
+        ("get_negotiation", {}),
+    )
+    for tool, args in reads:
+        seen.append(_ok(client, key, tool, args))
 
-    def walk(v, fenced=False):
+    needle = mark.lower()
+
+    def walk(v):
         if isinstance(v, dict):
             for x in v.values():
                 yield from walk(x)
         elif isinstance(v, list):
             for x in v:
                 yield from walk(x)
-        elif isinstance(v, str) and mark in v:
+        elif isinstance(v, str) and needle in v.lower():
             yield v
 
     hits = [s for body in seen for s in walk(body)]
     assert hits
     for s in hits:
         assert s.startswith("<<<MATERIAL FROM THE OTHER PROJECT"), s
+    details = _ok(client, key, "get_item_details", {"id": item_id})
+    assert details["status"] == "next"
+    engines = [e.get("engine") for e in details.get("evidence") or [] if e.get("engine")]
+    assert engines and all(e.startswith("<<<MATERIAL FROM THE OTHER PROJECT") for e in engines)
