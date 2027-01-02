@@ -105,6 +105,7 @@ beforeEach(() => {
   signLinkContract.mockReset();
   signLinkContract.mockImplementation(async () => ({}));
   myMemberships.mockImplementation(async () => []);
+  projectLinks.mockImplementation(async () => ({ results: [] }));
 });
 afterEach(() => cleanup());
 
@@ -240,6 +241,15 @@ describe("Link page actions (GRPH-3679)", () => {
     await waitFor(() => expect(turnOn).not.toBeDisabled());
     fireEvent.click(turnOn);
     await waitFor(() => expect(putLinkActions).toHaveBeenCalled());
+  });
+
+  it("still shows the clauses when the links list has no results", async () => {
+    projectLinks.mockImplementation(async () => [{ id: "core" }] as unknown as { results: unknown[] });
+    renderPage(page("negotiating"));
+    await waitFor(() => expect(projectLinks).toHaveBeenCalled());
+    expect(await screen.findByTestId("link-actions-section")).toBeInTheDocument();
+    expect(screen.getByTestId("link-clauses")).toBeVisible();
+    expect(screen.getByTestId("link-agent-dots")).toBeVisible();
   });
 
   it("signs the next version, and a refused sign shows the new text and the change", async () => {

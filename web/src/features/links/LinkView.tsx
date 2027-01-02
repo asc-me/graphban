@@ -106,7 +106,7 @@ function ActionsSection({ page, canSee }: { page: LinkPage; canSee: boolean }) {
   const { active } = useProjectCtx();
   const links = useProjectLinks(active?.id ?? "");
   const put = usePutLinkActions(page.link.id);
-  const state = links.data?.results.find((r) => r.id === page.link.id)?.actions;
+  const state = links.data?.results?.find((r) => r.id === page.link.id)?.actions;
   const list = (rows?: { action: string; on: boolean }[]) => (rows ?? []).filter((r) => r.on).map((r) => r.action);
   const [draft, setDraft] = useState<LinkLists | null>(null);
   const saved: LinkLists = {
@@ -204,7 +204,7 @@ function Actions({ page }: { page: LinkPage }) {
   const back = useSendBackLinkContract(id);
   const put = usePutLinkActions(id);
   const clause = page.state === "needs_person" ? page.clauses.find((c) => c.state === "needs_person") : undefined;
-  const actionState = links.data?.results.find((r) => r.id === page.link.id)?.actions;
+  const actionState = links.data?.results?.find((r) => r.id === page.link.id)?.actions;
   let cards: QuestionCard[] = [];
   if (clause) {
     cards = positionsFromClause(page, clause).map((c) => {

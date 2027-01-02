@@ -1041,7 +1041,7 @@ function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow })
       ...(named ? { chosenBy: named } : {}),
     };
   });
-  const actionState = links.data?.results.find((r) => r.id === row.link_id)?.actions;
+  const actionState = links.data?.results?.find((r) => r.id === row.link_id)?.actions;
   const needed = row.action ?? null;
   let missing: MissingAction | null = null;
   if (needed) {
@@ -1055,7 +1055,7 @@ function NegotiationQuestionCard({ row }: { row: TriageNegotiationQuestionRow })
       missing = {
         name, whoCan: null, pending: put.isPending,
         onTurnOn: () => {
-          const link = links.data?.results.find((r) => r.id === row.link_id);
+          const link = links.data?.results?.find((r) => r.id === row.link_id);
           const current = (can === "forward" ? link?.forward_actions : link?.back_actions) ?? [];
           const next = current.includes(needed) ? current : [...current, needed];
           const needs = LINK_ACTIONS.find((a) => a.key === needed)?.needs;
