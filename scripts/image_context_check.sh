@@ -4,15 +4,25 @@
 #
 # CI runs the suites from the whole repository, so a web source file that imports
 # `../../../../scripts/...`, or a backend file that reads `../scripts/...`, passes every
-# test and then fails the next Docker build or update. This copies only the tracked files
-# under the folder into a fresh temporary directory and runs the same stages the
-# Dockerfile does there:
+# test and then fails the next Docker build or update. This stages the folder's build
+# context in a fresh temporary directory and runs the same stages the Dockerfile does
+# there.
+#
+# The build context is what Docker would send from a server's checkout:
+#   - only the files git tracks under the folder;
+#   - a tracked symlink stays a symlink. Docker does not follow it, so a link that points
+#     outside the folder is dangling in the image, and it is dangling here;
+#   - minus what the folder's tracked .dockerignore leaves out;
+#   - and it must hold every source the Dockerfile COPYs.
 #
 #   web      package.json + pnpm lockfile -> pnpm install -> rest of web -> pnpm build
-#   backend  tracked backend/ files are the build context. The server starts from only
-#            the destinations backend/Dockerfile COPYs into the image workdir — scripts/
-#            and tests/ stay out of it — then refusal coverage + manifests at app/data,
-#            a non-editable install, and GET /health.
+#   backend  the server starts from only the destinations backend/Dockerfile COPYs into
+#            the image workdir — scripts/ and tests/ stay out of it — then refusal
+#            coverage + manifests at app/data, a non-editable install, and GET /health.
+#
+# The stages are written out below, not read from the Dockerfile. The Dockerfile's COPY
+# lines are held equal to the ones this check stages, so a Dockerfile that copies
+# something else fails here until the stages below are brought up to date.
 #
 # Usage: scripts/image_context_check.sh {web|backend} [repo-root]
 #
@@ -53,61 +63,200 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# Copy one git-tracked file from the repository into the isolated context. A tracked path
-# missing from the working tree is a failure, not a silent omission.
-copy_one() {
-  local rel="$1" dest_root="$2" rel_in_context="$3"
-  local src="$root/$rel"
-  if [ ! -e "$src" ] && [ ! -L "$src" ]; then
-    echo "image-context: tracked file missing from the working tree: $rel" >&2
-    return 1
-  fi
-  mkdir -p "$dest_root/$(dirname "$rel_in_context")"
-  cp -p "$src" "$dest_root/$rel_in_context"
+# ---- the build context ------------------------------------------------------------------
+
+# .dockerignore, in file order: an anchored regular expression per pattern, and whether the
+# line is a `!` exception. The last pattern that matches a path, or a directory above it,
+# decides. Patterns are anchored at the context root, the way Docker reads them: `dist`
+# leaves out <folder>/dist and not <folder>/src/dist.
+ignore_res=()
+ignore_neg=()
+
+ignore_regex() {
+  local pat="$1" out="" i ch
+  for ((i = 0; i < ${#pat}; i++)); do
+    ch="${pat:i:1}"
+    case "$ch" in
+      '*')
+        if [ "${pat:i+1:1}" = "*" ]; then
+          i=$((i + 1))
+          if [ "${pat:i+1:1}" = "/" ]; then
+            i=$((i + 1))
+            out+="(.*/)?"
+          else
+            out+=".*"
+          fi
+        else
+          out+="[^/]*"
+        fi
+        ;;
+      '?') out+="[^/]" ;;
+      '.'|'+'|'('|')'|'|'|'{'|'}'|'^'|'$') out+="\\$ch" ;;
+      *) out+="$ch" ;;
+    esac
+  done
+  printf '%s' "$out"
 }
 
-if [ "$mode" = "web" ]; then
-  ctx="$tmp/web"
-  mkdir -p "$ctx"
+load_dockerignore() {
+  local folder="$1" line neg cr=$'\r'
+  # A server has only what git tracks, so an untracked .dockerignore is not one.
+  if ! git -C "$root" ls-files --error-unmatch -- "$folder/.dockerignore" >/dev/null 2>&1; then
+    return 0
+  fi
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%"$cr"}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in
+      ''|'#'*) continue ;;
+    esac
+    neg=0
+    if [ "${line:0:1}" = "!" ]; then
+      neg=1
+      line="${line:1}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    while [ "${line:0:2}" = "./" ]; do line="${line:2}"; done
+    line="${line#/}"
+    line="${line%/}"
+    if [ -z "$line" ]; then
+      continue
+    fi
+    ignore_res+=("^($(ignore_regex "$line"))(/.*)?\$")
+    ignore_neg+=("$neg")
+  done < "$root/$folder/.dockerignore"
+}
 
-  # web/Dockerfile build stage:
+# Exit 0 when .dockerignore leaves this context-relative path out.
+ignored() {
+  local path="$1" i out=1
+  for ((i = 0; i < ${#ignore_res[@]}; i++)); do
+    if [[ "$path" =~ ${ignore_res[i]} ]]; then
+      if [ "${ignore_neg[i]}" = "1" ]; then out=1; else out=0; fi
+    fi
+  done
+  return "$out"
+}
+
+# Stage <folder>'s build context at <dest>. A tracked path missing from the working tree
+# is a failure, not a silent omission. A symlink is copied as the link it is: `cp -p`
+# would follow it and put a file from outside the folder into the context, which is the
+# one thing this check exists to keep out.
+stage_context() {
+  local folder="$1" dest="$2" rel inside src
+  mkdir -p "$dest"
+  load_dockerignore "$folder"
+  while IFS= read -r -d '' rel; do
+    inside="${rel#"$folder"/}"
+    if ignored "$inside"; then
+      continue
+    fi
+    src="$root/$rel"
+    if [ ! -e "$src" ] && [ ! -L "$src" ]; then
+      echo "image-context: tracked file missing from the working tree: $rel" >&2
+      return 1
+    fi
+    case "$inside" in
+      */*) mkdir -p "$dest/${inside%/*}" ;;
+    esac
+    if [ -L "$src" ]; then
+      ln -s "$(readlink "$src")" "$dest/$inside"
+    else
+      cp -p "$src" "$dest/$inside"
+    fi
+  done < <(git -C "$root" ls-files -z -- "$folder")
+}
+
+# Every COPY and ADD line of a Dockerfile, one per line, whitespace squeezed.
+dockerfile_copies() {
+  grep -E '^[[:space:]]*(COPY|ADD)[[:space:]]' "$1" \
+    | sed -e 's/[[:space:]][[:space:]]*/ /g' -e 's/^ //' -e 's/ $//' || true
+}
+
+# The Dockerfile's COPY lines must be the ones this check stages, and every source they
+# name must be in the staged context.
+check_dockerfile() {
+  local folder="$1" context="$2" expected="$3"
+  local dockerfile="$context/Dockerfile" actual line words n i src
+  if [ ! -f "$dockerfile" ]; then
+    echo "image-context: $folder/Dockerfile is not in the build context" >&2
+    return 1
+  fi
+  actual="$(dockerfile_copies "$dockerfile")"
+  if [ "$actual" != "$expected" ]; then
+    echo "image-context: $folder/Dockerfile's COPY lines are not the ones this check stages." >&2
+    echo "image-context: bring scripts/image_context_check.sh up to date with the Dockerfile (< staged, > Dockerfile):" >&2
+    diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+    return 1
+  fi
+  while IFS= read -r line; do
+    case "$line" in
+      *--from=*) continue ;;
+    esac
+    words=()
+    read -r -a words <<< "$line"
+    n=${#words[@]}
+    for ((i = 1; i < n - 1; i++)); do
+      src="${words[i]}"
+      case "$src" in
+        --*) continue ;;
+        # A wildcard may match nothing (`pnpm-lock.yaml*`).
+        *[*?[]*) continue ;;
+      esac
+      src="${src#./}"
+      src="${src#/}"
+      # -e follows a link, the way COPY follows a source that is one: a link out of the
+      # folder is dangling in the staged context.
+      if [ ! -e "$context/$src" ]; then
+        echo "image-context: $folder/Dockerfile copies $src, which is not in the build context" >&2
+        return 1
+      fi
+    done
+  done <<< "$actual"
+}
+
+context="$tmp/context"
+
+if [ "$mode" = "web" ]; then
+  stage_context web "$context"
+  check_dockerfile web "$context" \
+'COPY package.json pnpm-lock.yaml* ./
+COPY . .
+COPY Caddyfile https.on.caddy https.off.caddy redirect.on.caddy redirect.off.caddy /etc/caddy/
+COPY docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
+COPY --from=build /app/dist /usr/share/caddy/html'
+
+  # web/Dockerfile build stage, in its workdir:
   #   COPY package.json pnpm-lock.yaml* ./
   #   RUN pnpm install --frozen-lockfile || pnpm install
   #   COPY . .
   #   RUN pnpm build
-  while IFS= read -r -d '' rel; do
-    case "$rel" in
-      web/package.json|web/pnpm-lock.yaml|web/pnpm-lock.yaml.*)
-        copy_one "$rel" "$ctx" "${rel#web/}" ;;
-    esac
-  done < <(git -C "$root" ls-files -z -- web)
-
-  if [ ! -f "$ctx/package.json" ]; then
-    echo "image-context: web/package.json is not tracked by git" >&2
-    exit 1
-  fi
+  workdir="$tmp/web"
+  mkdir -p "$workdir"
+  cp -p "$context/package.json" "$workdir/package.json"
+  for lock in "$context"/pnpm-lock.yaml*; do
+    if [ -e "$lock" ]; then
+      cp -p "$lock" "$workdir/"
+    fi
+  done
 
   pnpm_cmd=()
   read -r -a pnpm_cmd <<< "${IMAGE_CONTEXT_PNPM:-pnpm}"
   echo "image-context: web install (tracked package.json + lockfile only)"
   (
-    cd "$ctx"
+    cd "$workdir"
     # Same release-age gate as web/Dockerfile.
     export NPM_CONFIG_MINIMUM_RELEASE_AGE=0
     "${pnpm_cmd[@]}" install --frozen-lockfile || "${pnpm_cmd[@]}" install
   )
 
-  # COPY . . — the rest of the tracked files under web/, and nothing outside it.
-  while IFS= read -r -d '' rel; do
-    case "$rel" in
-      web/package.json|web/pnpm-lock.yaml|web/pnpm-lock.yaml.*) ;;
-      *) copy_one "$rel" "$ctx" "${rel#web/}" ;;
-    esac
-  done < <(git -C "$root" ls-files -z -- web)
+  # COPY . . — the rest of the context, and nothing outside it. -a keeps links as links.
+  cp -a "$context/." "$workdir/"
 
   echo "image-context: web build"
   (
-    cd "$ctx"
+    cd "$workdir"
     export VITE_CONSOLE_URL="${VITE_CONSOLE_URL:-https://graphban-console-console-production-ascme-labs.unkey.app}"
     "${pnpm_cmd[@]}" build
   )
@@ -116,31 +265,20 @@ if [ "$mode" = "web" ]; then
 fi
 
 # ---- backend ---------------------------------------------------------------------------
-# Build context is backend/ alone: every tracked file, so a missing tracked file fails
-# and the Dockerfile's COPY sources are present. This is not the directory the server
-# starts in. backend/Dockerfile never puts tests/ or scripts/ into the image workdir.
-build="$tmp/context"
-mkdir -p "$build"
-
-while IFS= read -r -d '' rel; do
-  copy_one "$rel" "$build" "${rel#backend/}"
-done < <(git -C "$root" ls-files -z -- backend)
-
-# The paths backend/Dockerfile COPYs must all be in the build context.
-for f in pyproject.toml alembic.ini uv.lock \
-         scripts/refusal_ratchet.py scripts/lock_constraints.py \
-         scripts/gban_skills.json scripts/gban_playbooks.json; do
-  if [ ! -s "$build/$f" ]; then
-    echo "image-context: backend/Dockerfile needs backend/$f, but the context has no non-empty file" >&2
-    exit 1
-  fi
-done
-for d in app alembic; do
-  if [ ! -d "$build/$d" ]; then
-    echo "image-context: backend/Dockerfile needs backend/$d/, but the context has no such directory" >&2
-    exit 1
-  fi
-done
+# The build context is not the directory the server starts in. backend/Dockerfile never
+# puts tests/ or scripts/ into the image workdir.
+build="$context"
+stage_context backend "$build"
+check_dockerfile backend "$build" \
+'COPY pyproject.toml ./
+COPY app ./app
+COPY alembic ./alembic
+COPY alembic.ini ./alembic.ini
+COPY scripts/refusal_ratchet.py /opt/ratchet/scripts/refusal_ratchet.py
+COPY scripts/gban_skills.json ./app/data/gban_skills.json
+COPY scripts/gban_playbooks.json ./app/data/playbooks.json
+COPY uv.lock ./uv.lock
+COPY scripts/lock_constraints.py /opt/lock/lock_constraints.py'
 
 do_install=0
 if [ -n "${IMAGE_CONTEXT_PYTHON:-}" ]; then
@@ -164,6 +302,8 @@ fi
 # the Dockerfile copies them under /opt.
 runtime="$tmp/app"
 mkdir -p "$runtime"
+# A named COPY source that is a link is followed; links inside a copied directory stay
+# links, so one that points at scripts/ has nothing to point at in the workdir.
 cp -p "$build/pyproject.toml" "$runtime/pyproject.toml"
 cp -a "$build/app" "$runtime/app"
 cp -a "$build/alembic" "$runtime/alembic"
