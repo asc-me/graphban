@@ -608,7 +608,7 @@ def clear_child_tmp(child: Child) -> bool:
     A directory holding a git checkout with work on no remote is kept and reported. Only the
     directory `spawn` made for this child is ever touched.
     """
-    tmp = child.tmpdir
+    tmp = getattr(child, "tmpdir", None)
     if tmp is None or child.running or not tmp.is_dir() or tmp.is_symlink():
         return True
     kept = _unpushed_checkouts(tmp)

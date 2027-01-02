@@ -595,6 +595,11 @@ def subagent_clause(subagents: int | None, *, batch: bool = False) -> str:
             f"integrate their edits, commit, and move the item to review. {own}")
 
 
+#: GRPH-3781. Appended to every child's instruction.
+TMPDIR_NOTE = ("\nMake scratch checkouts and test trees under $TMPDIR (your own temp directory, "
+               "removed after you exit), never at a fixed /tmp path.")
+
+
 def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                     behind_ref: str = "", conflicts: list[str] | None = None,
                     subagents: int | None = None,
@@ -633,8 +638,7 @@ def instruction_for(seat: Seat, worktree: Path, branch: str, *,
                        branches=", ".join(f"{i} on {on[i]}" for i, _ in batch),
                        step="; ".join(f"`{c}`" for c in
                                       batch_step_commands("<branch>", trunk)))
-    text += ("\nMake scratch checkouts and test trees under $TMPDIR (your own temp directory, "
-             "removed after you exit), never at a fixed /tmp path.")
+    text += TMPDIR_NOTE
     if seat.declare or seat.entitlements:
         # Spliced into the SAME sentence as the code, worktree and branch — the one every
         # vendor's child has delivered correctly — rather than a template placeholder, so the
