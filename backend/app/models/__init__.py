@@ -6498,6 +6498,40 @@ class Release(Base):
                                                   nullable=False)
 
 
+class ReleaseStoryDraft(Base):
+    """The saved draft of one release's story (GRPH-3779, P177). One row per (project, version).
+
+    `state` is `running`, `ready`, `partial` (some cards plain), `stopped`, `timed_out` or
+    `failed`. `cards` are the drafted cards in release order; `edited` are the tickets a person
+    changed, which a redraft keeps. `commits` are the commit ids the release will hold, so a
+    draft can be made before the release is recorded."""
+
+    __tablename__ = "release_story_drafts"
+    __table_args__ = (UniqueConstraint("project_id", "version", name="uq_release_story_draft"),)
+
+    id: Mapped[str] = mapped_column(
+        String, primary_key=True, default=lambda: __import__("uuid").uuid4().hex)
+    project_id: Mapped[str] = mapped_column(
+        String, ForeignKey("projects.id", ondelete="CASCADE"), index=True, nullable=False)
+    version: Mapped[str] = mapped_column(String, nullable=False)
+    state: Mapped[str] = mapped_column(String, nullable=False, default="running",
+                                       server_default="running")
+    tickets_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                              server_default="0")
+    cards_done: Mapped[int] = mapped_column(Integer, nullable=False, default=0,
+                                            server_default="0")
+    cards: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    edited: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    commits: Mapped[list] = mapped_column(JSON, nullable=False, default=list)
+    stop_requested: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False,
+                                                 server_default=sql_text("false"))
+    error: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_by: Mapped[str] = mapped_column(String, nullable=False, default="", server_default="")
+    started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow,
+                                                 nullable=False)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class InstallationCatalog(Base):
     """What this box knows about the org's installations catalog (GRPH-2846, GRPH-P136).
 

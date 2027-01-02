@@ -8,9 +8,10 @@ from sqlalchemy.orm import Session
 from app import errors
 from app.db import get_db
 from app.models import User
-from app.schemas import ReleaseRecord
+from app.schemas import ReleaseDraftCard, ReleaseDraftStart, ReleaseRecord
 from app.security import authz
 from app.security.deps import get_user_or_agent_key
+from app.services import release_story_runs as runs_svc
 from app.services import releases as releases_svc
 
 router = APIRouter(prefix="/projects/{project_id}", tags=["releases"])
@@ -71,3 +72,63 @@ def one(project_id: str, version: str, db: Session = Depends(get_db),
     except errors.NotFound as e:
         raise HTTPException(404, str(e))
     return releases_svc.release_tasks(db, row)
+
+
+def _draft_check(principal, project_id: str, db: Session) -> str:
+    """Starting, stopping and reading a draft: the project's owner or an admin, or the release
+    script's key for the project (a key that can write it). Anyone else is refused."""
+    if isinstance(principal, User):
+        authz.require_writable(db, principal.id, project_id, "project")
+        if authz.project_role(db, principal.id, project_id) not in ("owner", "admin"):
+            raise HTTPException(403, "drafting a release story needs an owner or admin")
+        return principal.id
+    return _check(principal, project_id, db, write=True)
+
+
+@router.post("/releases/{version}/draft")
+def draft_start(project_id: str, version: str, body: ReleaseDraftStart,
+                db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    """Start drafting the story (returns at once), or return the draft already running."""
+    who = _draft_check(principal, project_id, db)
+    try:
+        row, started = runs_svc.start(
+            db, project_id, version, body.commits, started_by=who, ticket=body.ticket,
+            replace_edited=body.replace_edited)
+    except runs_svc.NeedsConfirm as e:
+        raise HTTPException(409, str(e))
+    except runs_svc.DraftInvalid as e:
+        raise HTTPException(422, str(e))
+    return JSONResponse(status_code=202 if started else 200,
+                        content={**runs_svc.draft_dict(row), "started": started})
+
+
+@router.get("/releases/{version}/draft")
+def draft_read(project_id: str, version: str, db: Session = Depends(get_db),
+               principal=Depends(get_user_or_agent_key)):
+    _draft_check(principal, project_id, db)
+    try:
+        return runs_svc.draft_dict(runs_svc.get_draft(db, project_id, version))
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+
+
+@router.post("/releases/{version}/draft/stop")
+def draft_stop(project_id: str, version: str, db: Session = Depends(get_db),
+               principal=Depends(get_user_or_agent_key)):
+    _draft_check(principal, project_id, db)
+    try:
+        return runs_svc.draft_dict(runs_svc.stop(db, project_id, version))
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+
+
+@router.put("/releases/{version}/draft/card")
+def draft_card(project_id: str, version: str, body: ReleaseDraftCard,
+               db: Session = Depends(get_db), principal=Depends(get_user_or_agent_key)):
+    _draft_check(principal, project_id, db)
+    try:
+        return runs_svc.draft_dict(runs_svc.edit_card(db, project_id, version, body.card))
+    except errors.NotFound as e:
+        raise HTTPException(404, str(e))
+    except runs_svc.DraftInvalid as e:
+        raise HTTPException(422, str(e))

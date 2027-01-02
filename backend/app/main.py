@@ -118,6 +118,17 @@ async def lifespan(app: FastAPI):
         finally:
             db.close()
 
+    # A release-story draft still `running` has no thread after a restart (GRPH-3779).
+    db = SessionLocal()
+    try:
+        from app.services import release_story_runs
+
+        release_story_runs.mark_interrupted(db)
+    except Exception:  # noqa: BLE001
+        logger.warning("release story draft recovery failed", exc_info=True)
+    finally:
+        db.close()
+
     # The installed rule pack (GRPH-1329): every worker re-verifies and registers it, since
     # the library is per-process. Never fatal: a pack that no longer verifies is refused with
     # its reason (shown in the Library group) and the server serves without it.

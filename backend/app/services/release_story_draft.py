@@ -166,7 +166,8 @@ def _ask_bounded(ask, prompt: str, seconds: float):
 
 
 def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | None = None,
-                should_stop=lambda: False, on_progress=lambda done, total: None) -> dict:
+                should_stop=lambda: False, on_progress=lambda done, total: None,
+                on_batch=lambda cards: None) -> dict:
     """Draft cards for `entries` (ticket_entry dicts, in release order) 10 tickets at a time.
 
     `ask(prompt, timeout=seconds)` returns the model's JSON for one batch; `clock()` gives seconds. A batch that
@@ -213,6 +214,7 @@ def draft_cards(entries: list[dict], facts: dict, ask, *, clock, kept: dict | No
         for c in got:
             cards[c["ticket"]] = c
         on_progress(len(cards), len(entries))
+        on_batch(dict(cards))
     for e in entries:
         if e["ticket"] not in cards:
             cards[e["ticket"]] = plain_card(e, orders[e["ticket"]], facts)
