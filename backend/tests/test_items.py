@@ -582,6 +582,7 @@ FILERS = {
     "app/routers/public.py": "test_phase5.py",
     "app/services/assistant_tools.py": "test_assistant_tools.py",
     "app/services/bench.py": "test_bench_runs.py",
+    "app/services/contributions.py": "test_contributions.py",
     "app/services/delegation.py": "test_delegation.py",
     "app/services/evals.py": "test_evals.py",
     "app/services/gitops.py": "test_gitops.py",

@@ -845,31 +845,15 @@ def notice_targets(client, *, repo: Path | str, directory: Path | str,
             repo, repo=origin, target_repo=str(target), target_branch=branch,
             integration_branch=integration,
         )
-        sent: dict | None = {}
-        sent_unread = False
-        if not look.failed and str(look.target_commit or "").strip():
-            go = bool(client is not None)
-            getter = getattr(client, "get_sent_files", None) if go else None
-            if callable(getter):
-                try:
-                    sent = getter(repo=origin) or {}
-                except Exception as exc:  # noqa: BLE001 — unread is not empty
-                    sent_unread = True
-                    log(f"watcher: sent file versions could not be read ({exc}); "
-                        "leaving the update for the next pass")
-                    sent = None
-        if not sent_unread:
-            save_look(directory, look, key_branch=configured_branch)
-            log(f"watcher: {describe_look(look)}")
+        save_look(directory, look, key_branch=configured_branch)
+        log(f"watcher: {describe_look(look)}")
         looks.append(look)
         if on_look is not None:
             on_look(project, setting, look)
-        if not sent_unread and sent is not None and not look.failed \
-                and str(look.target_commit or "").strip():
+        if not look.failed and str(look.target_commit or "").strip():
             try:
                 outcome = clean_update(client, repo=repo, directory=directory,
-                                       setting=setting, look=look, sent=sent,
-                                       log=log)
+                                       setting=setting, look=look, log=log)
                 if outcome.status in (UPDATE_NEEDS_WORK, UPDATE_FAILED):
                     log(f"watcher: update for {look.target_repo} {look.target_branch}: "
                         f"{outcome.status}: {outcome.reason}")
@@ -895,6 +879,7 @@ class ConflictResolution:
     kept: tuple[str, ...] = ()
     ticket: tuple[str, ...] = ()
     tree: str = ""
+    sent_error: str = ""
 
     @property
     def clean(self) -> bool:
@@ -1002,6 +987,8 @@ def _tree_keeping_ours(repo_path: Path | str, tree: str, ours_ref: str,
 def resolve_squash_conflicts(
     repo_path: Path | str, target_ref: str, ours_ref: str,
     sent: dict[str, str | list[str]] | None = None,
+    *,
+    sent_loader: Callable[[], dict] | None = None,
 ) -> ConflictResolution:
     """Resolve a target merge after the target squash-merged our work (GRPH-3561).
 
@@ -1009,13 +996,23 @@ def resolve_squash_conflicts(
     file: when the target's version is exactly the version we sent (`sent[path]`), our
     version is kept and no ticket is needed; otherwise the file is named in `ticket`. When
     every conflict is kept (or the merge is clean) `tree` is the resulting merge tree, ready
-    for a real two-parent merge commit.
+    for a real two-parent merge commit. `sent_loader` is asked for the sent versions only
+    when the trial merge actually conflicts; a failed read leaves `checked` false with
+    `sent_error`, so no ticket is filed for files that may have been sent.
     """
-    sent = sent or {}
     files = _conflicted_paths(repo_path, ours_ref, target_ref)
     if files is None:
         return ConflictResolution(checked=False)
     conflicts = tuple(files)
+    if conflicts and sent is None and sent_loader is not None:
+        try:
+            sent = sent_loader() or {}
+        except Exception as exc:  # noqa: BLE001 — unread is not empty
+            return ConflictResolution(
+                checked=False, conflicts=conflicts,
+                sent_error=f"sent file versions could not be read: {type(exc).__name__}",
+            )
+    sent = sent or {}
     kept: list[str] = []
     ticket: list[str] = []
     for path in conflicts:
@@ -1070,6 +1067,9 @@ UPDATE_BRANCH_PREFIX = "gbfleet/target-update-"
 UPDATE_MARKER = "<!-- gbfleet:target-update -->"
 #: How long the project's test command may run on the watcher's machine.
 UPDATE_TEST_TIMEOUT = 3600.0
+#: Rollup states that mean the repository has CI. `unknown` is not one of them:
+#: an unreadable first read followed by `no_checks` is still a repository with no CI.
+_REPO_CI_STATES = frozenset({"green", "red", "pending", "external"})
 
 #: Statuses a clean-update attempt can end in.
 UPDATE_MERGED = "merged"
@@ -1393,6 +1393,46 @@ def _report_update_problem(client, *, repo: str, look: TargetLook,
     return str(reply.get("item") or "")
 
 
+def _merge_integration_into_head(
+        repo_path: Path, *, head: str, integration_head: str,
+        integration_branch: str, look: TargetLook, target_commit: str, branch: str,
+        url: str) -> tuple[str, UpdateOutcome | None]:
+    """Merge our integration commit into an open update head. Does not push.
+
+    Returns ``(new_head, None)`` when the two-parent merge commit was written, or
+    ``("", outcome)`` when our branch conflicts or the merge could not be written.
+    """
+    # A concurrent look can fetch a new tip between any two Git calls. The
+    # conflict check, tree and second parent must all use the same commit.
+    conflicts = _conflicted_paths(repo_path, head, integration_head)
+    if conflicts is None:
+        return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                 branch=branch, url=url,
+                                 reason="the merge with our branch could not be checked")
+    if conflicts:
+        return "", UpdateOutcome(
+            status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
+            url=url, ticket=tuple(conflicts),
+            reason="our branch conflicts with the update in " + ", ".join(conflicts),
+        )
+    code, integration_tree = _merge_tree(repo_path, head, integration_head)
+    if code not in (0, 1) or not integration_tree:
+        return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                 branch=branch, url=url,
+                                 reason="the merge with our branch wrote no tree")
+    integration_message = (
+        f"Merge {integration_branch} ({integration_head[:12]}) into update "
+        f"{look.target_repo} {look.target_branch} ({target_commit[:12]})"
+    )
+    integrated = commit_merge(
+        repo_path, integration_tree, head, integration_head, integration_message)
+    if not integrated:
+        return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
+                                 branch=branch, url=url,
+                                 reason="the merge with our branch could not be written")
+    return integrated, None
+
+
 def clean_update(client, *, repo: Path | str, directory: Path | str,
                  setting: dict, look: TargetLook,
                  sent: dict[str, str | list[str]] | None = None,
@@ -1431,13 +1471,22 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
     if not integration_head:
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                              reason=f"integration branch {integration_branch!r} is not fetched")
+    sent_loader = None
+    if sent is None and client is not None:
+        read_sent = getattr(client, "get_sent_files", None)
+        if callable(read_sent):
+            sent_loader = lambda: read_sent(repo=repo_key)
+
+    # The stored command is the suite only where the repository has no CI.
+    command = (project_test_command(client) if test_command is None
+               else str(test_command or "").strip())
 
     existing, unread = find_open_update_pr(repo_path, integration_branch)
     if unread:
         return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit, reason=unread)
     url = ""
     branch = ""
-    base_ref = integration_ref
+    base_ref = integration_head
     previous_head = ""
     if existing:
         branch = str(existing.get("headRefName") or "").strip()
@@ -1456,11 +1505,14 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
         head = previous_head
         resolved = ConflictResolution(checked=True)
     else:
-        resolved = resolve_squash_conflicts(repo_path, target_ref, base_ref, sent or {})
+        resolved = resolve_squash_conflicts(
+            repo_path, target_ref, base_ref, sent, sent_loader=sent_loader)
         if not resolved.checked:
-            return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
-                                 branch=branch, url=url,
-                                 reason="the trial merge could not be checked")
+            return UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit,
+                branch=branch, url=url,
+                reason=resolved.sent_error or "the trial merge could not be checked",
+            )
         if not resolved.clean:
             maintenance = _report_update_problem(
                 client, repo=repo_key, look=look, target_commit=target_commit,
@@ -1483,6 +1535,42 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             return UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the update merge commit could not be written")
+
+    def integration_moved() -> UpdateOutcome | None:
+        if _commit(repo_path, integration_ref) == integration_head:
+            return None
+        return UpdateOutcome(
+            status=UPDATE_WAITING_TESTS, target_commit=target_commit, branch=branch,
+            head=head, url=url, test_command=command,
+            reason=f"integration branch {integration_branch} moved; retry on the next look",
+        )
+
+    # An open update PR can fall behind our integration branch after it was opened. Where
+    # the repository has no CI and the project stores a test command, merge our current
+    # branch into the update head before that command runs, so the combination that lands
+    # is the one tested (GRPH-3738). A repository with CI keeps its current behaviour: our
+    # branch moving does not push to the update PR. `early_state` is kept for the later
+    # read: an unknown first rollup must not be treated as proof the repository has CI.
+    early_state = ""
+    if (existing and command
+            and _is_ancestor(repo_path, integration_head, head) is not True):
+        early_state, early_head = "unknown", ""
+        try:
+            early_state, early_head, _early_failing = propose_mod.ci_rollup(
+                repo_path, url, for_update=True)
+        except Exception:  # noqa: BLE001 — unreadable CI is not "no CI"
+            early_state, early_head = "unknown", ""
+        if early_state == "no_checks" and propose_mod.same_commit(early_head, previous_head):
+            integrated, blocked = _merge_integration_into_head(
+                repo_path, head=head,
+                integration_head=integration_head, integration_branch=integration_branch,
+                look=look, target_commit=target_commit, branch=branch, url=url,
+            )
+            if blocked is not None:
+                return blocked
+            head = integrated
+            if moved := integration_moved():
+                return moved
 
     # Publish the branch when it is new or its head moved.
     if not existing or head != previous_head:
@@ -1510,11 +1598,8 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  reason=f"update PR was not opened: {opened.reason}")
         url = opened.url
 
-    # The stored command is the suite only where the repository has no CI. A command that
-    # passes does not override a red, pending or third-party result, and it is not run
-    # when CI has already spoken for this head.
-    command = (project_test_command(client) if test_command is None
-               else str(test_command or "").strip())
+    # A command that passes does not override a red, pending or third-party CI result, and
+    # it is not run when CI has already spoken for this head.
     auto_merge = setting.get("auto_merge") is True
     try:
         ci_state, ci_head, failing = propose_mod.ci_rollup(repo_path, url, for_update=True)
@@ -1556,22 +1641,64 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             tests_text = "waiting for repository CI"
             status_reason = tests_text
     elif command:
-        result = run_update_tests(repo_path, head, command, timeout=test_timeout)
-        if not result["ran"]:
+        # The early rollup can be unknown while this one is no_checks. That skipped
+        # the integration and then ran the stored command and merged the stale head,
+        # including past a conflict (GRPH-3738). Both the command and the merge require
+        # our integration commit to already be in `head`, whichever read said no_checks.
+        # A read that already saw repository CI does not grow the update branch.
+        if _is_ancestor(repo_path, integration_head, head) is not True:
+            if early_state in _REPO_CI_STATES:
+                tests_passed = None
+                tests_text = (
+                    "the update head does not contain our branch; "
+                    "not running the stored command"
+                )
+                status_reason = tests_text
+            else:
+                integrated, blocked = _merge_integration_into_head(
+                    repo_path, head=head,
+                    integration_head=integration_head,
+                    integration_branch=integration_branch, look=look,
+                    target_commit=target_commit, branch=branch, url=url,
+                )
+                if blocked is not None:
+                    return blocked
+                head = integrated
+                if moved := integration_moved():
+                    return moved
+                pushed, push_detail = _push_update_branch(repo_path, head, branch)
+                if not pushed:
+                    return UpdateOutcome(
+                        status=UPDATE_FAILED, target_commit=target_commit,
+                        branch=branch, head=head, url=url,
+                        reason=f"update branch was not pushed: {push_detail}",
+                    )
+        if _is_ancestor(repo_path, integration_head, head) is True:
+            if moved := integration_moved():
+                return moved
+            result = run_update_tests(repo_path, head, command, timeout=test_timeout)
+            if not result["ran"]:
+                tests_passed = None
+                tests_text = f"`{command}` could not run: {result['detail']}"
+                status_reason = tests_text
+            elif result["passed"]:
+                tests_passed = True
+                tests_text = f"`{command}` passed"
+                status_reason = ""
+            else:
+                tests_passed = False
+                tests_text = f"`{command}` failed (exit {result['returncode']})"
+                status_reason = tests_text
+                failing_problems = parse_failing_tests(
+                    result.get("output") or result.get("detail") or ""
+                ) or [f"`{command}` failed (exit {result['returncode']})"]
+        elif early_state not in _REPO_CI_STATES:
             tests_passed = None
-            tests_text = f"`{command}` could not run: {result['detail']}"
+            tests_text = (
+                "the update head does not contain our branch; "
+                "not running the stored command"
+            )
             status_reason = tests_text
-        elif result["passed"]:
-            tests_passed = True
-            tests_text = f"`{command}` passed"
-            status_reason = ""
-        else:
-            tests_passed = False
-            tests_text = f"`{command}` failed (exit {result['returncode']})"
-            status_reason = tests_text
-            failing_problems = parse_failing_tests(
-                result.get("output") or result.get("detail") or ""
-            ) or [f"`{command}` failed (exit {result['returncode']})"]
     else:
         tests_passed = None
         tests_text = "no CI and no test command; waiting for a person"
@@ -1605,7 +1732,14 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
             url=url, tests_passed=tests_passed, test_command=command, reason=edit_detail,
         )
 
-    if tests_passed is True and auto_merge:
+    # A stored-command pass is not a reason to merge a head that lacks our branch.
+    # CI green on the published head is unchanged: that path is not `no_ci`.
+    local_has_our_branch = (
+        not no_ci or _is_ancestor(repo_path, integration_head, head) is True
+    )
+    if tests_passed is True and auto_merge and local_has_our_branch:
+        if no_ci and (moved := integration_moved()):
+            return moved
         merged = propose_mod.merge_update(
             repo_path, url, branch=branch, base=integration_branch, head=head,
             item_id=repo_key or branch,
