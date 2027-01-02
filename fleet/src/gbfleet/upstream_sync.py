@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
@@ -1036,6 +1036,42 @@ def resolve_squash_conflicts(
         checked=True, conflicts=conflicts, kept=tuple(kept), ticket=(), tree=tree)
 
 
+def _resolve_integration_conflicts(
+        repo_path: Path | str, *, head: str, integration_head: str, target_ref: str,
+        sent: dict[str, str | list[str]] | None = None,
+        sent_loader: Callable[[], dict] | None = None) -> ConflictResolution:
+    """Conflicts between an open update PR's head and our current integration branch.
+
+    Files whose target version is one we sent are `kept`: our branch's version wins there.
+    The sent record is read only when there is an actual conflict; a failed read leaves
+    `checked` false with `sent_error`, so nothing is filed from an unread record.
+    """
+    files = _conflicted_paths(repo_path, head, integration_head)
+    if files is None:
+        return ConflictResolution(checked=False)
+    conflicts = tuple(files)
+    if not conflicts:
+        return ConflictResolution(checked=True)
+    if sent is None and sent_loader is not None:
+        try:
+            sent = sent_loader() or {}
+        except Exception as exc:  # noqa: BLE001 — unread is not empty
+            return ConflictResolution(
+                checked=False, conflicts=conflicts,
+                sent_error=f"sent file versions could not be read: {type(exc).__name__}",
+            )
+    sent = sent or {}
+    kept: list[str] = []
+    ticket: list[str] = []
+    for path in conflicts:
+        if _sent_matches(repo_path, target_ref, path, sent.get(path)):
+            kept.append(path)
+        else:
+            ticket.append(path)
+    return ConflictResolution(
+        checked=True, conflicts=conflicts, kept=tuple(kept), ticket=tuple(ticket))
+
+
 def commit_merge(repo_path: Path | str, tree: str, ours_ref: str, target_ref: str,
                  message: str) -> str:
     """Write a real merge commit over `tree` with two parents (ours then target)."""
@@ -1396,11 +1432,13 @@ def _report_update_problem(client, *, repo: str, look: TargetLook,
 def _merge_integration_into_head(
         repo_path: Path, *, head: str, integration_head: str,
         integration_branch: str, look: TargetLook, target_commit: str, branch: str,
-        url: str) -> tuple[str, UpdateOutcome | None]:
+        url: str, kept: tuple[str, ...] = ()) -> tuple[str, UpdateOutcome | None]:
     """Merge our integration commit into an open update head. Does not push.
 
     Returns ``(new_head, None)`` when the two-parent merge commit was written, or
     ``("", outcome)`` when our branch conflicts or the merge could not be written.
+    `kept` are conflicted files whose target version we sent: our branch's version is
+    kept there instead of naming them in a ticket.
     """
     # A concurrent look can fetch a new tip between any two Git calls. The
     # conflict check, tree and second parent must all use the same commit.
@@ -1409,17 +1447,28 @@ def _merge_integration_into_head(
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the merge with our branch could not be checked")
-    if conflicts:
+    kept_set = set(kept)
+    remaining = [path for path in conflicts if path not in kept_set]
+    if remaining:
         return "", UpdateOutcome(
             status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
-            url=url, ticket=tuple(conflicts),
-            reason="our branch conflicts with the update in " + ", ".join(conflicts),
+            url=url, ticket=tuple(remaining),
+            reason="our branch conflicts with the update in " + ", ".join(remaining),
         )
     code, integration_tree = _merge_tree(repo_path, head, integration_head)
     if code not in (0, 1) or not integration_tree:
         return "", UpdateOutcome(status=UPDATE_FAILED, target_commit=target_commit,
                                  branch=branch, url=url,
                                  reason="the merge with our branch wrote no tree")
+    if conflicts:
+        integration_tree = _tree_keeping_ours(
+            repo_path, integration_tree, integration_head,
+            [path for path in conflicts if path in kept_set],
+        )
+        if not integration_tree:
+            return "", UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit, branch=branch,
+                url=url, reason="the merge with our branch wrote no tree")
     integration_message = (
         f"Merge {integration_branch} ({integration_head[:12]}) into update "
         f"{look.target_repo} {look.target_branch} ({target_commit[:12]})"
@@ -1536,6 +1585,48 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                                  branch=branch, url=url,
                                  reason="the update merge commit could not be written")
 
+    # An open update PR can conflict with our current integration branch even before a
+    # merge is attempted: a repository with CI never merges our branch into the PR, and a
+    # repository without CI must report before it can retry. File or update the one
+    # maintenance ticket for the files that still need work; files whose target version
+    # we sent are kept out of it.
+    integration_kept: tuple[str, ...] = ()
+    if existing and _is_ancestor(repo_path, integration_head, head) is not True:
+        resolution = _resolve_integration_conflicts(
+            repo_path, head=head, integration_head=integration_head,
+            target_ref=target_ref, sent=sent, sent_loader=sent_loader,
+        )
+        if not resolution.checked:
+            if resolution.sent_error:
+                log(f"watcher: {resolution.sent_error}")
+            return UpdateOutcome(
+                status=UPDATE_FAILED, target_commit=target_commit, branch=branch, url=url,
+                reason=resolution.sent_error
+                or "the merge with our branch could not be checked",
+            )
+        if resolution.ticket:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=resolution.ticket, log=log,
+            )
+            return UpdateOutcome(
+                status=UPDATE_NEEDS_WORK, target_commit=target_commit, branch=branch,
+                url=url, ticket=resolution.ticket, maintenance_ticket=maintenance,
+                reason="our branch conflicts with the update in "
+                       + ", ".join(resolution.ticket),
+            )
+        integration_kept = resolution.kept
+
+    def blocked_outcome(outcome: UpdateOutcome) -> UpdateOutcome:
+        if outcome.status == UPDATE_NEEDS_WORK and outcome.ticket:
+            maintenance = _report_update_problem(
+                client, repo=repo_key, look=look, target_commit=target_commit,
+                conflict_files=outcome.ticket, log=log,
+            )
+            if maintenance:
+                return replace(outcome, maintenance_ticket=maintenance)
+        return outcome
+
     def integration_moved() -> UpdateOutcome | None:
         if _commit(repo_path, integration_ref) == integration_head:
             return None
@@ -1565,9 +1656,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                 repo_path, head=head,
                 integration_head=integration_head, integration_branch=integration_branch,
                 look=look, target_commit=target_commit, branch=branch, url=url,
+                kept=integration_kept,
             )
             if blocked is not None:
-                return blocked
+                return blocked_outcome(blocked)
             head = integrated
             if moved := integration_moved():
                 return moved
@@ -1660,9 +1752,10 @@ def clean_update(client, *, repo: Path | str, directory: Path | str,
                     integration_head=integration_head,
                     integration_branch=integration_branch, look=look,
                     target_commit=target_commit, branch=branch, url=url,
+                    kept=integration_kept,
                 )
                 if blocked is not None:
-                    return blocked
+                    return blocked_outcome(blocked)
                 head = integrated
                 if moved := integration_moved():
                     return moved

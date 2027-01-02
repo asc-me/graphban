@@ -2737,6 +2737,141 @@ def test_a_conflict_with_a_failing_sent_read_files_nothing_and_throttles_the_loo
     assert any("sent file versions could not be read" in line for line in logs)
 
 
+@pytest.mark.parametrize("has_ci", [False, True])
+def test_an_open_update_pr_in_conflict_files_one_ticket_with_or_without_ci(
+        monkeypatch, tmp_path, has_ci):
+    """GRPH-3563: a conflict between an open update PR's head and our integration branch
+    files (or updates) the one maintenance ticket, with CI and without, without pushing."""
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    if has_ci:
+        monkeypatch.setattr(propose_mod, "ci_rollup", _ci_for_open_head(fake, "pending"))
+    else:
+        monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    clock = {"now": NOW}
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock["now"])
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    setting = _fork_setting(auto_merge=False)
+    problems: list[dict] = []
+    writes: list[dict] = []
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            return {}
+
+        def post_update_problem(self, **kw):
+            problems.append(dict(kw))
+            changed = not writes or writes[-1] != kw
+            if changed:
+                writes.append(dict(kw))
+            return {"item": "CORE-14", "created": changed, "updated": False}
+
+        def call(self, tool, **kw):
+            assert tool == "get_context"
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "" if has_ci else "exit 0"}
+
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(fake.prs) == 1 and fake.prs[0]["state"] == "OPEN"
+    head1 = fake.prs[0]["headRefOid"]
+    assert problems == []
+
+    _commit_file(fork, "target-only.txt", "ours too\n", "our conflicting edit")
+    _git(fork, "push", "-q", "origin", "main")
+    clock["now"] = NOW + timedelta(minutes=40)
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(problems) == 1
+    assert problems[0]["conflict_files"] == ["target-only.txt"]
+    assert problems[0]["target_commit"] == _git(target, "rev-parse", "trunk")
+    assert fake.prs[0]["state"] == "OPEN"
+    assert _git(origin, "rev-parse", f"refs/heads/{fake.prs[0]['headRefName']}") == head1
+
+    # The next due look reports the same problem again; the server writes nothing new.
+    clock["now"] = NOW + timedelta(minutes=80)
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(problems) == 2 and problems[1] == problems[0]
+    assert len(writes) == 1
+    assert fake.prs[0]["state"] == "OPEN"
+
+
+def test_an_open_update_pr_conflict_keeps_files_whose_target_version_we_sent(
+        monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
+    fork, target, sent_blob = _squash_conflict_repo(tmp_path)
+    fake = _FakeUpdatePRs(tmp_path / "origin.git").install(monkeypatch)
+    monkeypatch.setattr(propose_mod, "ci_rollup", _no_ci_at_remote(fake))
+    clock = {"now": NOW}
+    monkeypatch.setattr(upstream_sync, "wall_now", lambda: clock["now"])
+    monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
+    monkeypatch.setattr(upstream_sync, "integration_branch_for", lambda _c, _r: "main")
+    monkeypatch.setattr(upstream_sync, "_target_url", lambda _repo: str(target))
+    setting = _fork_setting(auto_merge=False)
+    problems: list[dict] = []
+
+    class Client:
+        project_id = "core"
+
+        def get_contributions(self, project, *, repo=None):
+            return {"contributions": [setting]}
+
+        def get_sent_files(self, *, repo):
+            return {"kept.txt": [sent_blob]}
+
+        def post_update_problem(self, **kw):
+            problems.append(kw)
+            return {"item": "CORE-15", "created": True}
+
+        def call(self, tool, **kw):
+            return {"gitops": {"base_branch": {"value": "main", "source": "project"}},
+                    "test_command": "exit 0"}
+
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert len(fake.prs) == 1 and problems == []
+    head1 = fake.prs[0]["headRefOid"]
+    branch = fake.prs[0]["headRefName"]
+
+    # Move the open update branch and our integration branch apart on the same file, so
+    # the next look really conflicts there.
+    _git(fork, "checkout", "-q", "-b", "edit-update", head1)
+    _commit_file(fork, "kept.txt", "update branch edit\n", "edit open update branch")
+    _git(fork, "push", "-q", "origin", f"HEAD:refs/heads/{branch}")
+    _git(fork, "checkout", "-q", "main")
+    _commit_file(fork, "kept.txt", "ours later still\n", "our later edit")
+    _git(fork, "push", "-q", "origin", "main")
+    clock["now"] = NOW + timedelta(minutes=40)
+    upstream_sync.notice_targets(
+        Client(), repo=fork, directory=tmp_path / "state", project_id="core",
+        log=lambda _line: None,
+    )
+    assert problems == [], "a file whose target version we sent stays out of the ticket"
+    assert len(fake.prs) == 1 and fake.prs[0]["state"] == "OPEN"
+    head2 = _git(tmp_path / "origin.git", "rev-parse", f"refs/heads/{branch}")
+    assert head2 != head1
+    assert _git(tmp_path / "origin.git", "show", f"{head2}:kept.txt") == "ours later still"
+
+
 def test_target_moved_cycle_posts_each_look_to_the_look_report_route(monkeypatch, tmp_path):
     monkeypatch.setattr(upstream_sync, "wall_now", lambda: NOW)
     monkeypatch.setattr(upstream_sync, "local_origin", lambda _repo: REPO)
