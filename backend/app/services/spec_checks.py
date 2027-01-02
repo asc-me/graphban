@@ -106,3 +106,65 @@ def judge_verdicts(verdicts: list[dict]) -> dict:
                        "matches_by_reading": sum(r["label"] == "matches by reading" for r in shown),
                        "differs": sum(r["verdict"] == "differs" for r in shown),
                        "not_verified": sum(r["verdict"] == "not verified" for r in shown)}}
+
+
+_FRESH = ("cited_code_hash", "test_hash", "deps_hash")
+
+
+def plan_final_check(rules: list[str], prior: dict[str, dict], current: dict[str, dict],
+                     run_test) -> dict:
+    """Decide, per rule of the approved spec, whether the final check reuses an earlier
+    verdict or checks the rule again (GRPH-3475, P165).
+
+    An earlier verdict is reused only when it was `matches` with a test, the hash of the code
+    it cites, of its test and of the project's locked dependencies are all unchanged, and
+    `run_test(test)` passes again at this commit. A verdict by reading has no test and is
+    always checked again. Every rule gets an entry: none is skipped."""
+    plan: list[dict] = []
+    for rule in rules:
+        old, now = prior.get(rule), current.get(rule) or {}
+        why = None
+        if old is None:
+            why = "no earlier verdict"
+        elif old.get("verdict") != "matches":
+            why = f"earlier verdict was {old.get('verdict')}"
+        elif not str(old.get("test") or "").strip():
+            why = "earlier verdict was by reading; it has no test"
+        else:
+            for key in _FRESH:
+                if not old.get(key) or old.get(key) != now.get(key):
+                    why = f"{key.replace('_hash', '').replace('_', ' ')} changed"
+                    break
+            else:
+                if not run_test(old["test"]):
+                    why = "its test does not pass at this commit"
+        plan.append({"rule": rule, "action": "check again" if why else "reuse",
+                     "reason": why or "code, test and dependencies unchanged; test passes"})
+    return {"plan": plan, "reused": sum(p["action"] == "reuse" for p in plan),
+            "checked_again": sum(p["action"] == "check again" for p in plan)}
+
+
+def unresolved_rules(verdicts: list[dict]) -> list[dict]:
+    """The rules a closing person must see: those that differ or were not verified."""
+    return [{"rule": v["rule"], "verdict": v["verdict"]}
+            for v in judge_verdicts(verdicts)["verdicts"]
+            if v["verdict"] in ("differs", "not verified")]
+
+
+def rule_decisions_for_close(verdicts: list[dict], decisions: list[dict]) -> list[dict]:
+    """Every differing or unverified rule needs the person's decision before a PRD closes.
+    Returns the decisions to record; raises `errors.Validation` naming any rule left out."""
+    by_rule = {_s(d, "rule"): d for d in decisions}
+    out: list[dict] = []
+    missing: list[str] = []
+    for u in unresolved_rules(verdicts):
+        d = by_rule.get(u["rule"])
+        if d is None or not _s(d, "decision"):
+            missing.append(f"{u['rule']} ({u['verdict']})")
+            continue
+        out.append({"rule": u["rule"], "verdict": u["verdict"],
+                    "decision": _s(d, "decision"), "decided_by": _s(d, "decided_by")})
+    if missing:
+        raise errors.Validation(
+            "decide these rules before closing: " + "; ".join(missing))
+    return out

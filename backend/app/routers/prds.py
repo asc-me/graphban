@@ -349,7 +349,9 @@ def prd_close(prd_id: str, payload: CloseIn, db: Session = Depends(get_db),
         return prd_svc.close_prd(db, prd, dispositions=payload.dispositions,
                                  closed_by=f"user:{user.id}", created_by=user.id, verdict=payload.verdict,
                                  judge_reachable=payload.judge_reachable,
-                                 spec_live=payload.spec_live or None)
+                                 spec_live=payload.spec_live or None,
+                                 final_verdicts=payload.final_verdicts or None,
+                                 rule_decisions=payload.rule_decisions or None)
     except (prd_svc.CloseRefused, prd_svc.PrdClosed) as e:
         raise HTTPException(409, str(e))
     except ValueError as e:

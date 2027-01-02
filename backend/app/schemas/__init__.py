@@ -2056,6 +2056,10 @@ class CloseIn(BaseModel):
     # Per version the PRD produced, `slug@major.minor` -> whether it is live (GRPH-3268).
     # Asked of the person closing with deferred work; unanswered, the version stays approved.
     spec_live: dict[str, bool] = {}
+    # GRPH-3475: the final check's verdicts, and the person's decision per rule that differs
+    # or was not verified: `{rule, decision, decided_by}`.
+    final_verdicts: list[dict] = []
+    rule_decisions: list[dict] = []
     # A judge that WAS configured and did not answer blocks the close (GRPH-311); one that
     # was never configured does not. Liveness is an input, not something probed here.
     judge_reachable: bool = True

@@ -3492,8 +3492,13 @@ def close_prd(
     db: Session, prd: Prd, *, dispositions: list[dict], closed_by: str,
     verdict: str = "", judge_reachable: bool = True, created_by: str | None = None,
     spec_live: dict[str, bool] | None = None,
+    final_verdicts: list[dict] | None = None,
+    rule_decisions: list[dict] | None = None,
 ) -> dict:
     """Close a PRD — the terminal state (GRPH-244).
+
+    `final_verdicts` are the final check's verdicts (GRPH-3475): each rule that differs or
+    was not verified needs a decision in `rule_decisions`, recorded on the close record.
 
     Closing with deferred work does not make the versions the PRD produced live
     (GRPH-3268): `spec_live` is the closing person's answer per version
@@ -3557,6 +3562,16 @@ def close_prd(
         raise CloseRefused(
             "these were delivered, so there is nothing to disposition: " + ", ".join(stray))
 
+    rules_decided: list[dict] = []
+    if final_verdicts:
+        from app.services import spec_checks
+
+        try:
+            rules_decided = spec_checks.rule_decisions_for_close(
+                final_verdicts, rule_decisions or [])
+        except errors.Validation as e:
+            raise CloseRefused(str(e))
+
     # Validate every disposition BEFORE creating anything.
     for d in dispositions:
         kind = d.get("disposition")
@@ -3595,6 +3610,8 @@ def close_prd(
         "disclosure": ready["disclosure"],
         "dispositions": recorded,
     }
+    if rules_decided:
+        prd.close_record["rule_decisions"] = rules_decided
     prd.status = "closed"
     from app.services import documents as documents_svc
 
