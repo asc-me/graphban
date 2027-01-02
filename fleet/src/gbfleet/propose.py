@@ -1161,29 +1161,31 @@ def open_prs(repo: Path) -> list[dict]:
 
 
 _CLOSED_PR_FIELDS = (
-    "number,url,headRefName,headRefOid,baseRefName,isCrossRepository,state,body"
+    "number,url,state,body,headRefName,headRefOid,baseRefName,isCrossRepository"
 )
+CLOSED_UPDATE_LIMIT = 100
 
 
-def closed_prs_read(repo: Path) -> tuple[list[dict] | None, str]:
-    """`(rows, why unread)` for every closed PR in this repository.
+def closed_prs_read(repo: Path, base: str) -> tuple[list[dict] | None, str]:
+    """Search closed, unmerged update PRs for this base (GRPH-3739).
 
-    Complete across pages: a caller deciding whether to open an update PR needs proof
-    that no closed PR of ours names the target commit (GRPH-3739). GitHub's `state=closed`
-    includes merged pulls; the caller filters on `state`. None is not "no closed PR".
+    A full page can prove a decline but cannot prove its absence. The caller checks
+    for the target commit before deciding whether the search was complete.
     """
+    from .upstream_sync import UPDATE_BRANCH_PREFIX
+
+    unread = "the closed update PR search could not be read"
     try:
-        from . import github_budget
-
-        def _run(argv, timeout=120.0):
-            return _gh(repo, *argv[1:], timeout=timeout)
-
-        rows, line = github_budget.listing(
-            repo, "closed", _CLOSED_PR_FIELDS, None, run=_run)
+        done = _gh(repo, "pr", "list", "--state", "closed", "--base", base,
+                   "--search", f"head:{UPDATE_BRANCH_PREFIX} is:unmerged sort:updated-desc",
+                   "--limit", str(CLOSED_UPDATE_LIMIT), "--json", _CLOSED_PR_FIELDS)
+        if done.returncode:
+            return None, f"{unread}: {done.stderr.strip() or 'gh pr list failed'}"[:200]
+        rows = json.loads(done.stdout)
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
-        return None, f"the closed PR listing could not be read: {exc}"[:200]
-    if rows is None:
-        return None, (line or "the closed PR listing could not be read")[:200]
+        return None, f"{unread}: {exc}"[:200]
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        return None, f"{unread}: expected a list of PRs"
     return rows, ""
 
 

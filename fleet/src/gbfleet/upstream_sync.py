@@ -1162,7 +1162,7 @@ def find_closed_update_pr(repo_path: Path | str, integration_branch: str,
     from . import propose as propose_mod
 
     try:
-        rows, why = propose_mod.closed_prs_read(repo_path)
+        rows, why = propose_mod.closed_prs_read(repo_path, integration_branch)
     except Exception as exc:  # noqa: BLE001 — an unreadable list is not "open a sibling"
         return None, f"the closed PR listing could not be read: {type(exc).__name__}"
     if rows is None:
@@ -1176,6 +1176,8 @@ def find_closed_update_pr(repo_path: Path | str, integration_branch: str,
             continue
         if _body_names_target(str(row.get("body") or ""), target_commit):
             return row, ""
+    if len(rows) >= propose_mod.CLOSED_UPDATE_LIMIT:
+        return None, "the closed update PR search is incomplete (full page)"
     return None, ""
 
 

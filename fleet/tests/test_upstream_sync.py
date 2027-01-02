@@ -1188,8 +1188,6 @@ class _FakeUpdatePRs:
         # Non-empty: the open listing was not read. `open_prs` still returns [], which is
         # what the real function does on a failed read; `open_prs_read` says so.
         self.listing_error = ""
-        # Non-empty: the closed listing was not read (GRPH-3739).
-        self.closed_listing_error = ""
 
     def _remote_head(self, branch: str) -> str:
         done = subprocess.run(
@@ -1213,9 +1211,7 @@ class _FakeUpdatePRs:
             return None, self.listing_error
         return self.open_prs(repo), ""
 
-    def closed_prs_read(self, repo):
-        if self.closed_listing_error:
-            return None, self.closed_listing_error
+    def closed_prs_read(self, repo, base):
         return [dict(row) for row in self.prs if row.get("state") == "CLOSED"], ""
 
     def propose(self, repo, branch, base, **kw):
@@ -1262,12 +1258,13 @@ class _FakeUpdatePRs:
     def ci_rollup(self, repo, branch, **kw):
         return self.ci or ("no_checks", self.prs[-1]["headRefOid"], "")
 
-    def install(self, monkeypatch, *, real_proposal=False):
+    def install(self, monkeypatch, *, real_proposal=False, real_search=False):
         from gbfleet import propose as propose_mod
 
         monkeypatch.setattr(propose_mod, "open_prs", self.open_prs)
         monkeypatch.setattr(propose_mod, "open_prs_read", self.open_prs_read)
-        monkeypatch.setattr(propose_mod, "closed_prs_read", self.closed_prs_read)
+        if not real_search:
+            monkeypatch.setattr(propose_mod, "closed_prs_read", self.closed_prs_read)
         monkeypatch.setattr(propose_mod, "view", self.view)
         if not real_proposal:
             monkeypatch.setattr(propose_mod, "propose", self.propose)
@@ -2672,10 +2669,56 @@ def test_a_pushed_head_that_merged_our_branch_recovers_without_a_pr(monkeypatch,
     assert len(fake.prs) == 1 and fake.prs[0]["headRefName"] == first.branch
 
 
-def test_an_unreadable_closed_listing_opens_nothing_and_says_so(monkeypatch, tmp_path):
+def test_closed_update_search_skips_over_a_thousand_unrelated_prs(monkeypatch, tmp_path):
+    from gbfleet import propose as propose_mod
+
     fork, target, origin = _update_repos(tmp_path)
-    fake = _FakeUpdatePRs(origin).install(monkeypatch)
+    _git(fork, "push", "origin", "main:release/main")
+    look = _clean_look(monkeypatch, fork, target, "release/main")
+    fake = _FakeUpdatePRs(origin).install(monkeypatch, real_search=True)
+    fake.prs.extend(
+        {"number": n, "url": f"https://github.com/acme/app/pull/{n}", "state": "CLOSED",
+         "headRefName": f"gb/work-{n}", "baseRefName": "release/main"}
+        for n in range(1, 1002)
+    )
+
+    def gh(repo, *args):
+        assert repo == fork
+        assert args == (
+            "pr", "list", "--state", "closed", "--base", "release/main",
+            "--search", "head:gbfleet/target-update- is:unmerged sort:updated-desc",
+            "--limit", "100", "--json",
+            "number,url,state,body,headRefName,headRefOid,baseRefName,isCrossRepository",
+        )
+        matches = [row for row in fake.prs
+                   if row["headRefName"].startswith("gbfleet/target-update-")]
+        return subprocess.CompletedProcess(args, 0, json.dumps(matches[:100]), "")
+
+    monkeypatch.setattr(propose_mod, "_gh", gh)
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0",
+    )
+    assert outcome.status == upstream_sync.UPDATE_MERGED
+    assert len(fake.proposed) == len(fake.merged) == 1
+    assert fake.proposed[0]["base"] == "release/main"
+
+
+@pytest.mark.parametrize("code, stdout, stderr", [
+    (1, "[]", "GitHub 502"),
+    (0, "{}", ""),
+    (0, "", ""),
+    (0, "invalid JSON", ""),
+])
+def test_an_unreadable_closed_listing_opens_nothing_and_says_so(
+        monkeypatch, tmp_path, code, stdout, stderr):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch, real_search=True)
     look = _clean_look(monkeypatch, fork, target)
+    monkeypatch.setattr(propose_mod, "_gh", lambda repo, *args:
+                        subprocess.CompletedProcess(args, 0, "[]", ""))
     first = upstream_sync.clean_update(
         None, repo=fork, directory=tmp_path / "state",
         setting=_fork_setting(auto_merge=False), look=look,
@@ -2684,7 +2727,8 @@ def test_an_unreadable_closed_listing_opens_nothing_and_says_so(monkeypatch, tmp
     assert first.status == upstream_sync.UPDATE_WAITING_PERSON and len(fake.prs) == 1
     fake.prs[0]["state"] = "CLOSED"
     fake.merged.clear()
-    fake.closed_listing_error = "the closed PR listing could not be read"
+    monkeypatch.setattr(propose_mod, "_gh", lambda repo, *args:
+                        subprocess.CompletedProcess(args, code, stdout, stderr))
 
     second = upstream_sync.clean_update(
         None, repo=fork, directory=tmp_path / "state",
@@ -2693,7 +2737,43 @@ def test_an_unreadable_closed_listing_opens_nothing_and_says_so(monkeypatch, tmp
     )
     assert second.status == upstream_sync.UPDATE_FAILED
     assert "could not be read" in second.reason
+    if stderr:
+        assert stderr in second.reason
     assert len(fake.prs) == 1 and len(fake.proposed) == 1 and fake.merged == []
+
+
+@pytest.mark.parametrize("declined", [False, True])
+def test_full_closed_update_page_requires_a_matching_decline(monkeypatch, tmp_path, declined):
+    from gbfleet import propose as propose_mod
+
+    fork, target, origin = _update_repos(tmp_path)
+    fake = _FakeUpdatePRs(origin).install(monkeypatch, real_search=True)
+    look = _clean_look(monkeypatch, fork, target)
+    body = f"- Target commit: `{look.target_commit}`"
+    rows = [
+        {"number": n, "url": f"https://github.com/acme/app/pull/{n}", "state": "CLOSED",
+         "baseRefName": "main", "headRefName": f"gbfleet/target-update-{n}",
+         "isCrossRepository": False, "body": f"{body} (superseded)"}
+        for n in range(1, 101)
+    ]
+    rows[0].update(body=body, isCrossRepository=True)
+    rows[1].update(body=body, baseRefName="other")
+    rows[2].update(body=body, state="MERGED")
+    if declined:
+        rows[-1]["body"] = body
+    monkeypatch.setattr(propose_mod, "_gh", lambda repo, *args:
+                        subprocess.CompletedProcess(args, 0, json.dumps(rows), ""))
+    outcome = upstream_sync.clean_update(
+        None, repo=fork, directory=tmp_path / "state", setting=_fork_setting(),
+        look=look, test_command="exit 0",
+    )
+    if declined:
+        assert outcome.status == upstream_sync.UPDATE_WAITING_PERSON
+        assert outcome.url == rows[-1]["url"]
+    else:
+        assert outcome.status == upstream_sync.UPDATE_FAILED
+        assert "incomplete" in outcome.reason
+    assert not fake.proposed and not fake.merged
 
 
 def test_noticing_runs_a_clean_update_for_a_new_target_commit(monkeypatch, tmp_path):
