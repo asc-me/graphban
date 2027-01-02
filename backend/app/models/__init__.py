@@ -6837,6 +6837,7 @@ from app.models.drain import (  # noqa: E402,F401
 # after `_key_of` is defined because `MemoryShard` uses it.
 from app.models.knowledge import (  # noqa: E402,F401
     AppTopology,
+    StackFirstSeen,
     CodeEdge,
     CodeNode,
     CodeRef,

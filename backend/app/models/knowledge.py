@@ -366,3 +366,27 @@ class AppTopology(Base):
     # What the producer read and did not read (GRPH-2171). None = not reported, which
     # is not "complete": a consumer cannot tell a partial map from a full one without it.
     coverage: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=None)
+
+
+class StackFirstSeen(Base):
+    """The commit range in which a Stack map part or connection first appeared (GRPH-3732, P176).
+
+    Written by `replace_app_topology` in the same transaction as the map it came with, for each
+    part or connection the replaced map did not hold. `from_sha`/`to_sha` are the two maps'
+    commits and `from_at`/`to_at` when they were posted. `files` are the provenance files the
+    producer named for it, the files that prove it. First write wins. A part already mapped
+    before this shipped has no row, which reads as an unknown range.
+    """
+
+    __tablename__ = "stack_first_seen"
+    __table_args__ = (UniqueConstraint("project_id", "kind", "key", name="uq_stack_first_seen"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # part | connection
+    key: Mapped[str] = mapped_column(String(400))
+    from_sha: Mapped[str] = mapped_column(String, default="")
+    to_sha: Mapped[str] = mapped_column(String, default="")
+    from_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    to_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    files: Mapped[list] = mapped_column(JSON, default=list)
