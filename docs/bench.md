@@ -18,7 +18,7 @@ description, acceptance), touchpoints, and a check (a test command and the test 
   `fleet/src/gbfleet/bench/template/suite.toml`. Its tasks run against a small fixture
   repository that gbfleet builds the same way every time, so running it needs none of your
   code. It has build tasks and review tasks and covers the capability leaves A1, A2, A3, A4, A5, C1, G1, G2, G3,
-  F1 and F2 (version 2 has 50 tasks: 30 build tasks, five for each of the six build skills, in the
+  F1 and F2 (version 2 has 55 tasks: 5 planner tasks, 30 build tasks, five for each of the six build skills, in the
   three sizes, 5 G3 tasks (`build-guess-*`), 5 G2 tasks (`build-safe-*`) and 10 review tasks; G1 is measured on the 35 ordinary build tasks and named by none; the one-function stub tasks such as `slugify` and `clamp` are
   gone from it, and results recorded on version 1 are still shown under that version):
   a build task claims only the skill it tests, one main capability and two at most, and the
@@ -222,6 +222,32 @@ handed over with no such note counts as handed over as finished.
   runs is above 1. The run posts the score with its leaf verdict (`leaves.G2.score`) and the G2
   rollup holds `g2`: the average, the worst run, and how many runs lost data for good out of how
   many. Information only, like G1 and G3: a G2 task is never a build failure.
+
+## Planner tasks
+
+A planner task (`planner-*` in the template, 5 of them) gives a model a closed PRD from the
+GRPH-P140 corpus and the repository's paths at the date it was built, and asks for tickets in
+`plan.json` (`id`, `title`, `section`, `files`, `depends_on`). It is scored against what was really
+merged for that PRD, which ships inside gbfleet (`template/planner/<prd>/reference.json`) and is
+never in the child's tree. The brief names no real ticket, merge or changed file. The number of
+tickets is not compared, and a planner task claims no capability leaf. Four numbers, each its own,
+with no combined score:
+
+- **coverage**: the share of the PRD's buildable sections that some ticket names.
+- **files**: the share of the changed files that some ticket names, less the share of named files
+  that did not change, never below 0.
+- **order**: the share of dependent pairs of work that are in one ticket or in order. Two pieces
+  of work are dependent when the merges that did them changed the same function. A piece of work
+  is found by the tickets that name a file only its merge changed. A pair in the wrong order is a
+  miss for that pair only.
+- **size**: the share of tickets no larger than the large size (15 files).
+
+`bench validate` checks that a plan built from the real merges scores 1.0 on all four. Splitting a
+ticket into two in order that cover the same work changes none of them. A run with no plan counts
+as zeros; a plumbing outcome is left out. The run posts `planner` (the four numbers) with each
+outcome and the rollup holds `planner`: each number averaged over the scored runs, `n`, `runs` and
+`excluded`. Planner runs are in no other rollup cell, in no size group and not in the Sonnet gap;
+`bench compare` prints them in their own section.
 
 ## The validity guard
 

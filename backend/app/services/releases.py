@@ -215,6 +215,9 @@ def release_tasks(db: Session, release: Release) -> dict:
     from app.services import audit_export  # local: it imports a wide service graph
 
     releases = list_releases(db, release.project_id)
+    if all(r.version != release.version for r in releases):
+        # A release not recorded yet (its story is drafted before it is published).
+        releases = sorted([*releases, release], key=lambda r: (_aware(r.published_at), r.version))
     index = ReleaseIndex(releases)
     first_published = _first_published(releases)
     merged = merged_tasks(db, release.project_id)

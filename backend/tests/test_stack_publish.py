@@ -1367,7 +1367,8 @@ def test_design_results_follow_their_own_capability_and_carry_no_names(db, monke
     every = pub.build_report(db, "core", head_sha="h1",
                              advertised=frozenset(ev.DESIGN_CAPABILITIES.values()))
     design = every["health"]["design"]
-    assert set(design) == {"approval", "currency", "match", "rules", "labels"}
+    assert set(design) == {"approval", "currency", "match", "rules", "labels",
+                           "security_review"}
     assert design["approval"]["counts"]["verified"] == 1
     assert design["currency"]["counts"]["changed"] == 1
     assert "SECRET" not in json.dumps(every)
@@ -1407,3 +1408,56 @@ def test_a_receipt_listing_design_rules_sends_only_that_result(db):
     assert one is not None
     assert one["health"]["design"] == ev.design_sent(db, "core", ["rules"])
     assert set(one["health"]["design"]) == {"rules"}
+
+
+def test_security_review_follows_its_capability_and_carries_no_names(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "security_review_sent", lambda _db, _pid: {
+        "status": "measured",
+        "counts": {k: 1 for k in ev.SECURITY_REVIEW_SENT_COUNTS},
+        "summary": "SECRET-finding-text",
+        "slug": "SECRET-slug",
+        "rule": "SECRET-rule",
+        "reviewer": "SECRET-person",
+    })
+    plain = pub.build_report(db, "core", head_sha="h1", advertised=frozenset())
+    assert "design" not in plain["health"]
+    omitted = pub.build_report(db, "core", head_sha="h1",
+                               advertised=frozenset({"design_rules"}))
+    assert "security_review" not in omitted["health"]["design"]
+    sent = pub.build_report(db, "core", head_sha="h1",
+                            advertised=frozenset({"design_security_review"}))
+    got = sent["health"]["design"]["security_review"]
+    assert set(sent["health"]["design"]) == {"security_review"}
+    assert got["status"] == "measured"
+    assert set(got["counts"]) == set(ev.SECURITY_REVIEW_SENT_COUNTS)
+    assert "SECRET" not in json.dumps(sent)
+
+
+def test_unreviewed_and_uncomputable_security_review_send_status_and_no_counts(db, monkeypatch):
+    from app.services import spec_evidence as ev
+
+    monkeypatch.setattr(ev, "security_review_sent",
+                        lambda _db, _pid: {"status": "not reviewed"})
+    none = pub.build_report(db, "core", head_sha="h1",
+                            advertised=frozenset({"design_security_review"}))
+    assert none["health"]["design"]["security_review"] == {"status": "not reviewed"}
+
+    monkeypatch.setattr(ev, "security_review_sent",
+                        lambda _db, _pid: {"status": "not_computable"})
+    failed = pub.build_report(db, "core", head_sha="h1",
+                              advertised=frozenset({"design_security_review"}))
+    assert failed["health"]["design"]["security_review"] == {"status": "not_computable"}
+    assert "counts" not in failed["health"]["design"]["security_review"]
+
+
+def test_a_receipt_listing_design_security_review_sends_only_that_result(db):
+    from app.services import spec_evidence as ev
+
+    _receipt(["design_security_review"], db)
+    db.expire_all()
+    one = pub.build_report(db, "core", head_sha="h1")
+    assert one is not None
+    assert one["health"]["design"] == ev.design_sent(db, "core", ["security_review"])
+    assert set(one["health"]["design"]) == {"security_review"}

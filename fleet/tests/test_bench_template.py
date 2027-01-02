@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import dataclasses
 import re
+import shutil
 import subprocess
 import tempfile
 import zipfile
@@ -29,7 +30,7 @@ def test_bench_list_names_template(capsys):
     tpl = load(suite_mod.template_manifest())
     out = capsys.readouterr().out
     assert f"{TEMPLATE_ID} v{tpl.version} ({len(tpl.tasks)} tasks)" in out
-    assert tpl.version == "2.5.3" and len(tpl.tasks) == 50
+    assert tpl.version == "2.6.1" and len(tpl.tasks) == 55
 
 
 def test_template_claims_only_covered_leaves_with_floor():
@@ -55,7 +56,7 @@ def test_bench_validate_template_every_task_discriminates(repo, capsys):
     out = capsys.readouterr().out
     assert rc == 0, out
     lines = [ln for ln in out.splitlines() if ln.strip()]
-    assert len(lines) == 50 and all(ln.endswith(": ok") for ln in lines)
+    assert len(lines) == 55 and all(ln.endswith(": ok") for ln in lines)
 
 
 def test_bench_validate_template_builds_its_own_fixture(capsys):
@@ -63,7 +64,7 @@ def test_bench_validate_template_builds_its_own_fixture(capsys):
     rc = main(["bench", "validate", str(suite_mod.template_manifest())])
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 50
+    assert sum(ln.endswith(": ok") for ln in out.splitlines()) == 55
 
 
 def test_validate_refuses_leaf_with_fewer_than_five_tasks(repo, tmp_path, capsys):
@@ -91,8 +92,13 @@ def test_content_hash_recorded_next_to_version():
 def test_hash_changes_with_content(tmp_path):
     for name in suite_mod._HASHED:
         (tmp_path / name).write_bytes((suite_mod.template_dir() / name).read_bytes())
+    shutil.copytree(suite_mod.template_dir() / "planner", tmp_path / "planner")
     before = suite_mod.content_hash(tmp_path)
     assert before == suite_mod.content_hash()
+    (tmp_path / "planner" / "GRPH-P143" / "graph.txt").write_text("changed", encoding="utf-8")
+    assert suite_mod.content_hash(tmp_path) != before
+    shutil.copy(suite_mod.template_dir() / "planner" / "GRPH-P143" / "graph.txt",
+                tmp_path / "planner" / "GRPH-P143" / "graph.txt")
     (tmp_path / "README.md").write_text("changed", encoding="utf-8")
     assert suite_mod.content_hash(tmp_path) != before
 

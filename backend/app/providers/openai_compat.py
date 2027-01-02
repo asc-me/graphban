@@ -9,20 +9,16 @@ import time
 
 import httpx
 
-from app.config import settings
 from app.providers.base import StreamDeadline, call_deadline, deadline_lines, require_answer
 from app.providers.toolcall import ToolCall, ToolResult, ToolSpec, ToolTurn
-
-
-def _timeout() -> httpx.Timeout:
-    return httpx.Timeout(settings.llm_timeout_seconds, connect=5.0)
 
 
 def _now() -> float:
     return time.monotonic()
 
 
-def _deadline(*, provider: str, model: str) -> StreamDeadline:
+def _deadline(*, provider: str, model: str,
+              timeout: float | None = None) -> StreamDeadline:
     """`llm_timeout_seconds` as a WALL-CLOCK budget across a whole streamed call.
 
     httpx's timeout is per-read, so a stream that keeps sending tokens resets it on every
@@ -30,8 +26,9 @@ def _deadline(*, provider: str, model: str) -> StreamDeadline:
     quiet ran to twice the limit (GRPH-3791). A partial answer is never returned as ok:
     `deadline_lines` raises the same retryable error a read timeout becomes, so the span
     records ok=false and the failover/retry path runs. The seconds are capped by any
-    request budget in force (GRPH-3792)."""
-    return call_deadline(provider=provider, model=model, clock=_now)
+    request budget in force (GRPH-3792). A caller that names `timeout` uses that limit
+    in place of `llm_timeout_seconds` (GRPH-3779)."""
+    return call_deadline(provider=provider, model=model, clock=_now, timeout=timeout)
 
 
 def _messages(system: str, context: str, question: str) -> list[dict]:
@@ -58,7 +55,7 @@ class OpenAICompatChat:
         return h
 
     def chat(self, *, system: str, context: str, question: str,
-             temperature: float | None = None) -> str:
+             temperature: float | None = None, timeout: float | None = None) -> str:
         """Full completion as a string — assembled from the STREAM, not a blocking POST.
 
         A non-streaming completion returns nothing until the whole generation finishes,
@@ -67,8 +64,9 @@ class OpenAICompatChat:
         `grill_apply` is the worst case — gets severed mid-thought. Streaming makes the
         first byte immediate, so only the *total* duration matters, while callers keep
         the identical `-> str` contract."""
+        extra = {} if timeout is None else {"timeout": timeout}
         text = "".join(self.stream(system=system, context=context, question=question,
-                                   temperature=temperature))
+                                   temperature=temperature, **extra))
         # Blank is a failure, not an answer (see `EmptyAnswer`). Whether the stream reached
         # `[DONE]` is the one fact that separates "the model said nothing" from "something
         # upstream cut the stream" — the live case was the latter.
@@ -82,9 +80,10 @@ class OpenAICompatChat:
     last_stream_complete: bool = False
 
     def stream(self, *, system: str, context: str, question: str,
-               temperature: float | None = None):
+               temperature: float | None = None, timeout: float | None = None):
         self.last_stream_complete = False
-        deadline = _deadline(provider=self.base_url or "openai-compat", model=self.model)
+        deadline = _deadline(provider=self.base_url or "openai-compat", model=self.model,
+                             timeout=timeout)
         # include_usage was already the tool-session convention (AL-179); the plain
         # stream is where most spend happens, and the tail chunk costs nothing extra.
         # A compat endpoint that rejects the field would surface here as a provider

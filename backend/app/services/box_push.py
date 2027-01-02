@@ -105,6 +105,7 @@ SCAN_CATEGORY_CAPABILITIES = {
     "design_match": "design_match",
     "design_labels": "design_labels",
     "design_rules": "design_rules",
+    "design_security_review": "design_security_review",
 }
 #: Projects whose first work summary (up to 52 weeks) the console has taken in full. Every
 #: later push in this process sends the 9-week window. A restart backfills again, which the
