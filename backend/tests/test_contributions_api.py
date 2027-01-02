@@ -779,11 +779,26 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
     assert stale.status_code == 409, stale.text
     assert stale.json()["detail"] == "the preview changed; check it again"
 
+    if field == "title":
+        # Restoring the original content must not revive the first Send.
+        restored = client.post(preview_path, json={**changed, "title": old_preview["title"]},
+                               headers=auth)
+        assert restored.status_code == 200, restored.text
+        assert restored.json()["preview"]["preview_id"] == old_preview["preview_id"]
+        delayed = client.post(opened_path, json=body, headers=auth)
+        assert delayed.status_code == 422, delayed.text
+        assert restored.json()["approved"] is False
+        assert restored.json()["approval"] is None
+        assert client.post(preview_path, json=changed, headers=auth).status_code == 200
+
     # A new press on the changed preview opens it.
-    assert client.post(send_path,
-                       json={"repo": REPO, "commit": current["commit"],
-                             "preview_id": current["preview_id"]},
-                       headers=auth).status_code == 200
+    resent = client.post(send_path, json={"repo": REPO, "commit": current["commit"],
+                                          "preview_id": current["preview_id"]}, headers=auth)
+    assert resent.status_code == 200, resent.text
+    identical = client.post(preview_path, json=changed, headers=auth)
+    assert identical.status_code == 200, identical.text
+    assert identical.json()["approved"] is True
+    assert identical.json()["approval"] == resent.json()["approval"]
     # The first watcher finished after the second Send. Its PR cannot mark B's files sent.
     delayed = client.post(opened_path, json=body, headers=auth)
     assert delayed.status_code == 422, delayed.text

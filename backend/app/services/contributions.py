@@ -1523,8 +1523,8 @@ def _target_problem(row: Contribution, setting: RepoContribution | None) -> str:
 def _approval_matches(row: Contribution, setting: RepoContribution | None = None) -> bool:
     """Whether the stored Send press is for this contribution's current preview and target.
 
-    A preview re-reported after Send differs here, so it is not opened until a person
-    presses Send again (GRPH-3567). `failed` and `requested` have nothing ready to open.
+    A changed preview clears the press when stored, even if the original content later
+    returns (GRPH-3567). `failed` and `requested` have nothing ready to open.
     The approval names the target repository and branch stored with the preview, never
     the setting's: changing the setting's target after Send invalidates the press until
     another Send. A blank setting names the target's default branch, which the preview
@@ -2081,6 +2081,20 @@ def record_contribution_preview(
     row.size = size
     row.dependencies = merged
     row.prepared_at = _aware(prepared_at or utcnow()).astimezone(timezone.utc)
+
+    # The preview ID identifies content. Returning to the same content must not
+    # revive a Send invalidated by an intervening preview.
+    if row.approved_at is not None and row.approved_preview_id != _preview_id(row):
+        row.approved_at = None
+        row.approved_by = None
+        row.approved_branch = None
+        row.approved_commit = None
+        row.approved_target_commit = None
+        row.approved_title = None
+        row.approved_description = None
+        row.approved_target_repo = None
+        row.approved_target_branch = None
+        row.approved_preview_id = None
 
     db.execute(
         delete(ContributionSentFile).where(
