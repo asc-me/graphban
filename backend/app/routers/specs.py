@@ -443,6 +443,19 @@ def reviews_checks(project_id: str, path: list[str] = Query(default=[]), prd_id:
                  prd_id=prd_id)
 
 
+class VerdictsIn(BaseModel):
+    project_id: str
+    verdicts: list[dict]
+
+
+@router.post("/reviews/verdicts")
+def reviews_verdicts(body: VerdictsIn, db: Session = Depends(get_db),
+                     who: User | ApiKey = Depends(get_user_or_agent_key)):
+    """Validate and label the verdicts on the rules a change affects (GRPH-3474). Read-only."""
+    _require_access(db, who, body.project_id, write=False)
+    return _call(checks_svc.judge_verdicts, body.verdicts)
+
+
 @router.get("/{slug}/security-review")
 def get_security_review(slug: str, project_id: str, db: Session = Depends(get_db),
                         user: User = Depends(get_current_user)):
