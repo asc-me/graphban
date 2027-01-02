@@ -282,6 +282,7 @@ KIND_GATE_FILES = frozenset({
     "test_assistant_tools.py",
     "test_bench_key_limits.py",         # bench.open_run
     "test_bench_runs.py",
+    "test_contributions.py",            # contributions.file_update_problem
     "test_decompose.py",                # decompose_prd, splits, walk items
     "test_decompose_blocks.py",
     "test_decompose_prd.py",
