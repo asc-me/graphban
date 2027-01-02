@@ -1466,10 +1466,11 @@ def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
 def _preview_id(row: Contribution) -> str:
     """A hash of the whole displayed preview, so Send binds to what the person saw.
 
-    It covers the prepared commit, target commit, target branch, title, description and
-    file list (GRPH-3567). Any change to one of them changes the id.
+    The watcher reports the changed line count separately from the file list, so both
+    must match the preview the person approved (GRPH-3567).
     """
     payload = {
+        "branch": row.branch or "",
         "commit": row.commit or "",
         "target_commit": row.target_commit or "",
         "target_repo": row.target_repo or "",
@@ -1477,6 +1478,7 @@ def _preview_id(row: Contribution) -> str:
         "title": row.title or "",
         "description": row.description or "",
         "files": list(row.files or []),
+        "size": int(row.size or 0),
     }
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")

@@ -730,6 +730,7 @@ def test_opening_needs_a_person_send_and_marks_the_pr_in_the_same_transaction(cl
     ("target_commit", "d" * 40, None),
     ("title", "A different title", None),
     ("description", "A different description.", None),
+    ("size", 99, None),
 ])
 def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
         client, auth, field, value, new_commit):
@@ -755,18 +756,25 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
     changed[field] = value
     preview = client.post(preview_path, json=changed, headers=auth)
     assert preview.status_code == 200, preview.text
-    assert preview.json()["approved"] is False
-    current_commit = preview.json()["preview"]["commit"]
-    current_preview_id = preview.json()["preview"]["preview_id"]
+    current = preview.json()["preview"]
+    assert current[field] == value
 
     refused = client.post(opened_path, json=body, headers=auth)
     assert refused.status_code == 422, refused.text
     assert "Send" in refused.text
+    assert preview.json()["approved"] is False
+
+    stale = client.post(send_path, json={
+        "repo": REPO, "commit": old_preview["commit"],
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth)
+    assert stale.status_code == 409, stale.text
+    assert stale.json()["detail"] == "the preview changed; check it again"
 
     # A new press on the changed preview opens it.
     assert client.post(send_path,
-                       json={"repo": REPO, "commit": current_commit,
-                             "preview_id": current_preview_id},
+                       json={"repo": REPO, "commit": current["commit"],
+                             "preview_id": current["preview_id"]},
                        headers=auth).status_code == 200
     opened = client.post(opened_path, json=body, headers=auth)
     assert opened.status_code == 200, opened.text
