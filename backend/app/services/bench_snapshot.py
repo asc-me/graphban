@@ -98,10 +98,13 @@ def _cell(c: dict) -> dict:
     """One capability cell: scored `n`, `green`, the `excluded` plumbing count, and what is
     shown — a rate only at `n >= FLOOR`, else "not enough data" with `rate` null."""
     n, green = int(c.get("n", 0)), int(c.get("green", 0))
-    enough = n >= FLOOR
-    rate = round(green / n, 3) if enough else None
-    return {"n": n, "green": green, "excluded": int(c.get("excluded", 0)), "rate": rate,
-            "shown": f"{round(100 * green / n)}%" if enough else NOT_ENOUGH_DATA}
+    runs = int(c["runs"]) if "runs" in c else n
+    enough = n >= FLOOR and runs > 0
+    rate = round(green / runs, 3) if enough else None
+    repeats = {"runs": runs, "mixed": int(c.get("mixed", 0))} if "runs" in c else {}
+    return {"n": n, **repeats, "green": green,
+            "excluded": int(c.get("excluded", 0)), "rate": rate,
+            "shown": f"{round(100 * green / runs)}%" if enough else NOT_ENOUGH_DATA}
 
 
 def _cells(rollups: dict | None) -> dict:
