@@ -85,6 +85,19 @@ change is one `change_link_actions` event on both projects' activity.
 
 A link is asked for with an action list for each direction and a choice to agree a contract (defaults: all eight, yes). A link is live once an owner of each project has agreed (GRPH-3740). Asking counts as agreeing for each project the signed-in asker owns, so a person who owns both projects gets a live link; anyone else gets a request that waits on an owner of each project they do not own, and the asker may change or withdraw it until it is answered. Widening a list after an owner of a project the asker does not own has agreed asks that owner again. An API key or an agent never agrees for anyone. The request shows in Triage and on the Linked projects panel of each project that has yet to answer, and not of one that has; either owner's decline ends it, and asking again (even after a removal) starts the agreement over. A link that was live before this change stays live and is not asked about again. Either owner may turn actions off when accepting (what each turns off is kept), never on one that was not asked for, and the asker's Activity names what was turned off. `GET /api/projects/{id}/links` shows A→B and B→A as one link, and removing it removes both rows.
 
+### The link setup page (GRPH-3677)
+
+`links/new` (opened by "Link a project" on Linked projects) is the one screen for asking: pick a
+project (radio rows: "You own it", "Its owner will be asked", or why it cannot be picked), set the
+eight actions each way, choose whether two agents agree a contract, and press "Link projects"
+(the person owns both) or "Ask <project>'s owner". It posts `POST /api/projects/{id}/links` with
+`forward_actions`, `back_actions` and `agree_contract`. `LinkActionsList` is the table (grouped Read,
+Open, Change; one switch per action per direction; turning one off turns off and disables what needs
+it; an action held off by a rule is disabled and names it). Triage renders the same list for a
+link request with the actions not asked for off and disabled; Accept sends what is left on as
+`forward_actions` and `back_actions`. After linking it returns to Linked projects until a page for
+the link exists. The page is checked at 1280 and 390 px by `web/e2e/link-setup.play.ts`.
+
 ## Contract negotiation (GRPH-3668)
 
 A project link can carry one open contract negotiation: clauses and turns stored in

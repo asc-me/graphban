@@ -42,6 +42,9 @@ export const VIEWS: { id: TriageView; label: string; key: string }[] = [
 ];
 
 /** Same membership the server counts with (`services/triage.py`): a row carries its own view. */
+/** What the answering owner left on, by request id. The detail card writes it; Accept reads it (GRPH-3677). */
+export const projectLinkTrim = new Map<string, { forward: string[]; back: string[] }>();
+
 export function inView(row: TriageFeedRow, view: TriageView): boolean {
   return view === "all" || row.view === view;
 }
@@ -275,6 +278,11 @@ export function actionsFor(
   // (GRPH-2810); the server says who that is. The first decision is final, so there is no undo.
   if (row.kind === "project_link") {
     if (!row.can_decide) return [];
+    // What is still on after the owner trimmed the list (GRPH-3677); untouched sends what was asked.
+    // Read when Accept runs, not when the action is built: the card changes it without a render here.
+    const leftOn = () => row.forward_actions && row.back_actions
+      ? (projectLinkTrim.get(row.id) ?? { forward: row.forward_actions, back: row.back_actions })
+      : null;
     const pair = `${row.from.id} → ${row.to.id}`;
     const noUndo: Undo = () => Promise.reject(new Error("a decision on a project link request is final"));
     return [
@@ -282,7 +290,10 @@ export function actionsFor(
         key: "a", label: "Accept", primary: true,
         confirm: `Link ${pair}? ${row.reason} This can't be undone from Triage.`,
         run: async () => {
-          await api.answerProjectLink(row.id, true);
+          const left = leftOn();
+          await (left
+            ? api.answerProjectLink(row.id, true, { forward_actions: left.forward, back_actions: left.back })
+            : api.answerProjectLink(row.id, true));
           return { result: `Accepted — ${pair} linked`, undo: noUndo };
         },
       },
