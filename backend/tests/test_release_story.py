@@ -298,4 +298,7 @@ def test_approved_page_still_shows_after_a_ticket_in_it_is_edited(client, auth, 
     db.commit()
     body = client.get("/api/platform/release-story/v", headers=auth).json()
     assert body["state"] == "present"
-    assert body["story"]["cards"][0]["ticket"] == held
+    card = body["story"]["cards"][0]
+    assert card["ticket"] == held
+    assert card["what_changed"].startswith("Takes 2 ms")
+    assert not card.get("reasons")
