@@ -773,32 +773,147 @@ def test_a_preview_changed_after_send_is_not_opened_until_sent_again(
     assert opened.json()["status"] == "opened"
 
 
-def test_changing_the_target_branch_after_send_needs_another_send(client, auth):
+TARGET_CHANGED = "the target changed after this preview was made; prepare it again"
+
+
+@pytest.mark.parametrize("change,new_value", [
+    ("target_repo", "github.com/stranger/other"),
+    ("target_branch", "release"),
+])
+def test_changing_the_target_before_send_refuses_send_with_the_plain_409(
+        client, auth, change, new_value):
+    """Fault D: a target changed after the preview was made cannot be approved unseen."""
     request_id = _ready_request(client, auth)
-    preview_id = _preview_of(client, auth, request_id)["preview_id"]
+    old_preview = _preview_of(client, auth, request_id)
     send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
-    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
-    body = {"repo": REPO, "pr_number": 8,
-            "pr_url": "https://github.com/upstream/project/pull/8"}
-    assert client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
-                                        "preview_id": preview_id},
-                       headers=auth).status_code == 200
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    changed_body = {**_fork_body(), change: new_value}
     changed = client.put("/api/projects/core/contributions",
-                         json={**_fork_body(), "target_branch": "release"}, headers=auth)
+                         json=changed_body, headers=auth)
     assert changed.status_code == 200, changed.text
     listed = client.get("/api/projects/core/contributions/requests",
                         params={"status": "prepared"}, headers=auth).json()["requests"]
     assert listed[0]["approved"] is False
-    refused = client.post(opened_path, json=body, headers=auth)
+    assert listed[0]["target_problem"] == TARGET_CHANGED
+    refused = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth)
+    assert refused.status_code == 409, refused.text
+    assert refused.json()["detail"] == TARGET_CHANGED
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["approval"] is None
+
+    # Preparing the preview again against the new target changes its id and can be sent.
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": changed_body["target_repo"],
+        "target_branch": changed_body["target_branch"],
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    assert new_preview["target_repo"] == changed_body["target_repo"]
+    assert new_preview["target_branch"] == changed_body["target_branch"]
+    assert reprepared.json()["target_problem"] == ""
+    sent = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": new_preview["preview_id"],
+    }, headers=auth)
+    assert sent.status_code == 200, sent.text
+    assert sent.json()["approved"] is True
+    assert sent.json()["approval"]["target_repo"] == changed_body["target_repo"]
+    assert sent.json()["approval"]["target_branch"] == changed_body["target_branch"]
+
+
+@pytest.mark.parametrize("change,new_value", [
+    ("target_repo", "github.com/stranger/other"),
+    ("target_branch", "release"),
+])
+def test_changing_the_target_after_send_keeps_approved_false_and_shows_the_plain_text(
+        client, auth, change, new_value):
+    """Fault D: a changed target after Send invalidates approval and shows why on the page."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    send_path = f"/api/projects/core/contributions/requests/{request_id}/send"
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    opened_path = f"/api/projects/core/contributions/requests/{request_id}/opened"
+    old_body = {"repo": REPO, "pr_number": 8,
+                "pr_url": "https://github.com/upstream/project/pull/8"}
+    assert client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": old_preview["preview_id"],
+    }, headers=auth).status_code == 200
+    changed_body = {**_fork_body(), change: new_value}
+    changed = client.put("/api/projects/core/contributions",
+                         json=changed_body, headers=auth)
+    assert changed.status_code == 200, changed.text
+    listed = client.get("/api/projects/core/contributions/requests",
+                        params={"status": "prepared"}, headers=auth).json()["requests"]
+    assert listed[0]["approved"] is False
+    assert listed[0]["target_problem"] == TARGET_CHANGED
+    # The old approval still names the target stored with the preview, not the setting's.
+    assert listed[0]["approval"]["target_repo"] == TARGET
+    assert listed[0]["approval"]["target_branch"] == "trunk"
+    refused = client.post(opened_path, json=old_body, headers=auth)
     assert refused.status_code == 422, refused.text
 
-    resent = client.post(send_path, json={"repo": REPO, "commit": "e" * 40,
-                                          "preview_id": preview_id},
-                         headers=auth)
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": changed_body["target_repo"],
+        "target_branch": changed_body["target_branch"],
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    resent = client.post(send_path, json={
+        "repo": REPO, "commit": "e" * 40,
+        "preview_id": new_preview["preview_id"],
+    }, headers=auth)
     assert resent.status_code == 200, resent.text
-    assert resent.json()["approval"]["target_branch"] == "release"
-    opened = client.post(opened_path, json=body, headers=auth)
+    assert resent.json()["approved"] is True
+    assert resent.json()["approval"]["target_repo"] == changed_body["target_repo"]
+    assert resent.json()["approval"]["target_branch"] == changed_body["target_branch"]
+    link = (
+        "https://github.com/upstream/project/pull/8"
+        if changed_body["target_repo"] == TARGET
+        else "https://github.com/stranger/other/pull/8"
+    )
+    opened = client.post(opened_path, json={
+        "repo": REPO, "pr_number": 8, "pr_url": link,
+    }, headers=auth)
     assert opened.status_code == 200, opened.text
+
+
+def test_preview_id_changes_when_only_the_preview_target_repository_changes(client, auth):
+    """Fault D: target_repo is part of the preview id hash."""
+    request_id = _ready_request(client, auth)
+    old_preview = _preview_of(client, auth, request_id)
+    preview_path = f"/api/projects/core/contributions/requests/{request_id}/preview"
+    reprepared = client.post(preview_path, json={
+        "repo": REPO, "branch": "gbfleet/contribute/" + request_id,
+        "commit": "e" * 40, "target_commit": "c" * 40,
+        "target_repo": "github.com/stranger/other",
+        "target_branch": "trunk",
+        "files": old_preview["files"], "size": old_preview["size"],
+        "title": old_preview["title"], "description": old_preview["description"],
+        "file_versions": {"work.py": "a" * 40},
+    }, headers=auth)
+    assert reprepared.status_code == 200, reprepared.text
+    new_preview = reprepared.json()["preview"]
+    assert new_preview["preview_id"] != old_preview["preview_id"]
+    assert new_preview["target_repo"] == "github.com/stranger/other"
+    assert reprepared.json()["target_repo"] == "github.com/stranger/other"
 
 
 @pytest.mark.parametrize("pr_url,pr_number", [

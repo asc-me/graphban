@@ -1596,6 +1596,7 @@ def test_a_prepared_preview_records_exact_file_versions_and_reads_them_back(db):
         "branch": "gbfleet/contribute/" + req["id"],
         "commit": "e" * 40,
         "target_commit": "c" * 40,
+        "target_repo": TARGET,
         "target_branch": "trunk",
         "preview_id": saved["preview"]["preview_id"],
     }

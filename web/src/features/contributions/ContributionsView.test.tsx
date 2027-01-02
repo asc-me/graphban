@@ -516,4 +516,58 @@ describe("ContributionsView", () => {
     expect(problem).toHaveTextContent("could not be pushed: refused");
     expect(screen.queryByTestId("contribution-sent-req1")).not.toBeInTheDocument();
   });
+
+  it("shows the target-changed text instead of Send after a sent preview's target moved", async () => {
+    requests.mockResolvedValue({
+      requests: [
+        previewRequest({
+          approved: false,
+          approval: {
+            by: "u1",
+            at: "2027-01-02T12:00:00+00:00",
+            branch: "gbfleet/contribute/req1",
+            commit: "e".repeat(40),
+            target_commit: "c".repeat(40),
+            title: "Add a feature",
+            description: "Adds the feature in plain words.",
+            target_repo: "github.com/upstream/project",
+            target_branch: "trunk",
+          },
+          target_problem: "the target changed after this preview was made; prepare it again",
+        }),
+      ],
+    });
+    show();
+    const changed = await screen.findByTestId("contribution-target-changed-req1");
+    expect(changed).toHaveTextContent(
+      "the target changed after this preview was made; prepare it again",
+    );
+    expect(screen.queryByTestId("send-contribution-req1")).not.toBeInTheDocument();
+  });
+
+  it("still offers Send before approval and shows the target-changed 409 refusal", async () => {
+    requests.mockResolvedValue({
+      requests: [
+        previewRequest({
+          target_problem: "the target changed after this preview was made; prepare it again",
+        }),
+      ],
+    });
+    sendRequest.mockRejectedValueOnce(
+      Object.assign(
+        new Error(
+          JSON.stringify({
+            detail: "the target changed after this preview was made; prepare it again",
+          }),
+        ),
+        { status: 409 },
+      ),
+    );
+    show();
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("send-contribution-req1"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "the target changed after this preview was made; prepare it again",
+    );
+  });
 });

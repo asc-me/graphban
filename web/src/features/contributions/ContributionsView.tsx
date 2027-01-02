@@ -93,6 +93,15 @@ function RequestCard({
           </div>
           <p className="mt-2 font-mono text-xs text-muted">{preview.branch}</p>
           <p
+            data-testid={`contribution-preview-target-repo-${request.id}`}
+            className="mt-1 text-xs text-muted"
+          >
+            Target repository:{" "}
+            <span className="font-mono">
+              {preview.target_repo || request.target_repo || ""}
+            </span>
+          </p>
+          <p
             data-testid={`contribution-preview-target-${request.id}`}
             className="mt-1 text-xs text-muted"
           >
@@ -101,7 +110,18 @@ function RequestCard({
               {preview.target_branch || request.target_branch || ""}
             </span>
           </p>
-          {request.status === "prepared" && !request.approved && (
+          {request.status === "prepared" && !request.approved && request.approval && request.target_problem && (
+            <p
+              role="alert"
+              data-testid={`contribution-target-changed-${request.id}`}
+              className="mt-3 text-sm text-red-600"
+            >
+              {request.target_problem}
+            </p>
+          )}
+          {request.status === "prepared" &&
+            !request.approved &&
+            !(request.approval && request.target_problem) && (
             <button
               type="button"
               data-testid={`send-contribution-${request.id}`}

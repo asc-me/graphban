@@ -1130,6 +1130,7 @@ class ContributionPreviewReport(BaseModel):
     branch: str
     commit: str
     target_commit: str
+    target_repo: str = ""
     target_branch: str = ""
     files: list[dict] = Field(default_factory=list)
     size: int = Field(default=0, ge=0)
@@ -1150,10 +1151,11 @@ def report_contribution_preview(
 ):
     """The watcher reports the branch and preview it prepared (GRPH-3566, P170).
 
-    The preview carries the branch's own commit id, the file list, its size, and the
-    plain-language title and description, never ticket ids or links to this box. Each
-    file's exact version is stored with the contribution. An API key with write reach or a
-    signed-in writer may report.
+    The preview carries the target repository and branch the watcher really built from,
+    the branch's own commit id, the file list, its size, and the plain-language title and
+    description, never ticket ids or links to this box. Each file's exact version is
+    stored with the contribution. An API key with write reach or a signed-in writer may
+    report.
     """
     if isinstance(who, User):
         authz.require_writable(db, who.id, project_id)
@@ -1163,10 +1165,10 @@ def report_contribution_preview(
         saved = contributions_svc.record_contribution_preview(
             db, project_id, contribution_id, repo=body.repo, branch=body.branch,
             commit=body.commit, target_commit=body.target_commit,
-            target_branch=body.target_branch, files=body.files,
-            size=body.size, title=body.title, description=body.description,
-            dependencies=body.dependencies, file_versions=body.file_versions,
-            prepared_at=body.prepared_at,
+            target_repo=body.target_repo, target_branch=body.target_branch,
+            files=body.files, size=body.size, title=body.title,
+            description=body.description, dependencies=body.dependencies,
+            file_versions=body.file_versions, prepared_at=body.prepared_at,
         )
     except Validation as e:
         raise HTTPException(422, str(e)) from e

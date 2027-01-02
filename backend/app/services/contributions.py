@@ -1450,6 +1450,12 @@ class ContributionPreviewChanged(Exception):
     """The Send named a prepared commit the preview no longer holds (GRPH-3567)."""
 
 
+#: The plain words for a setting whose target moved after the preview was made.
+TARGET_CHANGED_MESSAGE = (
+    "the target changed after this preview was made; prepare it again"
+)
+
+
 def _plain_title(title: str, *, keys: list[str] | tuple[str, ...] = (),
                  project_tags: list[str] | tuple[str, ...] = (),
                  box_url: str = "") -> str:
@@ -1466,6 +1472,7 @@ def _preview_id(row: Contribution) -> str:
     payload = {
         "commit": row.commit or "",
         "target_commit": row.target_commit or "",
+        "target_repo": row.target_repo or "",
         "target_branch": row.target_branch or "",
         "title": row.title or "",
         "description": row.description or "",
@@ -1476,14 +1483,34 @@ def _preview_id(row: Contribution) -> str:
     ).hexdigest()
 
 
+def _target_problem(row: Contribution, setting: RepoContribution | None) -> str:
+    """Plain words when the setting's target no longer matches the stored preview's (D).
+
+    The preview's target repository and branch are what the person saw; a later change to
+    the setting means a new Send would name a target they did not see.
+    """
+    if row.status != "prepared":
+        return ""
+    if setting is None or setting.method not in SENDING_METHODS:
+        return ""
+    if (setting.target_repo or "") != (row.target_repo or ""):
+        return TARGET_CHANGED_MESSAGE
+    setting_branch = str(setting.target_branch or "").strip()
+    stored_branch = str(row.target_branch or "").strip()
+    if setting_branch and setting_branch != stored_branch:
+        return TARGET_CHANGED_MESSAGE
+    return ""
+
+
 def _approval_matches(row: Contribution, setting: RepoContribution | None = None) -> bool:
     """Whether the stored Send press is for this contribution's current preview and target.
 
     A preview re-reported after Send differs here, so it is not opened until a person
     presses Send again (GRPH-3567). `failed` and `requested` have nothing ready to open.
-    The current repository setting's target is compared too: changing the target branch
-    after Send invalidates the press until another Send. A blank setting names the
-    target's default branch, which is the preview's stored target branch and its approval.
+    The approval names the target repository and branch stored with the preview, never
+    the setting's: changing the setting's target after Send invalidates the press until
+    another Send. A blank setting names the target's default branch, which the preview
+    resolved and stored.
     """
     if row.approved_at is None or row.status not in ("prepared", "opened"):
         return False
@@ -1491,13 +1518,15 @@ def _approval_matches(row: Contribution, setting: RepoContribution | None = None
         return False
     if setting is None or setting.method not in SENDING_METHODS:
         return False
-    target_repo = setting.target_repo or ""
-    setting_branch = setting.target_branch or ""
-    approved_branch = row.approved_target_branch or ""
-    if setting_branch:
-        branch_ok = approved_branch == setting_branch
-    else:
-        branch_ok = bool(approved_branch) and approved_branch == (row.target_branch or "")
+    target_repo = row.target_repo or ""
+    target_branch = row.target_branch or ""
+    if not target_repo or not target_branch:
+        return False
+    setting_branch = str(setting.target_branch or "").strip()
+    if (setting.target_repo or "") != target_repo:
+        return False
+    if setting_branch and setting_branch != target_branch:
+        return False
     return (
         (row.approved_branch or "") == (row.branch or "")
         and (row.approved_commit or "") == (row.commit or "")
@@ -1506,7 +1535,7 @@ def _approval_matches(row: Contribution, setting: RepoContribution | None = None
         and (row.approved_description or "") == (row.description or "")
         and (row.approved_preview_id or "") == _preview_id(row)
         and (row.approved_target_repo or "") == target_repo
-        and branch_ok
+        and (row.approved_target_branch or "") == target_branch
     )
 
 
@@ -1531,6 +1560,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
     """The public shape of a contribution request and its prepared preview."""
     from app.config import settings
 
+    setting = row_for(db, row.project_id, row.repo)
     preview = None
     if row.status in ("prepared", "opened"):
         preview = {
@@ -1541,6 +1571,7 @@ def contribution_view(db: Session, row: Contribution) -> dict:
             "branch": row.branch or "",
             "commit": row.commit or "",
             "target_commit": row.target_commit or "",
+            "target_repo": row.target_repo or "",
             "target_branch": row.target_branch or "",
             "preview_id": _preview_id(row),
         }
@@ -1575,7 +1606,8 @@ def contribution_view(db: Session, row: Contribution) -> dict:
         "box_urls": [settings.app_base_url] if settings.app_base_url else [],
         "file_versions": _contribution_versions(db, row),
         "approval": _approval_view(row),
-        "approved": _approval_matches(row, row_for(db, row.project_id, row.repo)),
+        "approved": _approval_matches(row, setting),
+        "target_problem": _target_problem(row, setting),
         "pr_number": row.pr_number,
         "pr_url": row.pr_url,
         "opened_at": _aware(row.opened_at).isoformat() if row.opened_at else None,
@@ -1824,6 +1856,14 @@ def approve_contribution(
         raise Validation("a Send must name the preview id shown on the page")
     if shown_preview != _preview_id(row):
         raise ContributionPreviewChanged("the preview changed; check it again")
+    # A Send approves the target stored with the preview, never the setting's current one.
+    # A setting whose target repository moved, or whose named branch now differs from the
+    # stored preview branch, must have the preview prepared again.
+    if (setting.target_repo or "") != (row.target_repo or ""):
+        raise ContributionPreviewChanged(TARGET_CHANGED_MESSAGE)
+    setting_branch = str(setting.target_branch or "").strip()
+    if setting_branch and setting_branch != (row.target_branch or ""):
+        raise ContributionPreviewChanged(TARGET_CHANGED_MESSAGE)
     row.approved_at = utcnow()
     row.approved_by = approved_by
     row.approved_branch = row.branch
@@ -1832,11 +1872,10 @@ def approve_contribution(
     row.approved_title = row.title
     row.approved_description = row.description or ""
     row.approved_preview_id = shown_preview
-    row.approved_target_repo = setting.target_repo or row.target_repo or ""
+    row.approved_target_repo = row.target_repo or ""
     # A blank setting names the target's default branch, which the preview resolved and
-    # stored; a named setting uses the branch it names (and must still match the approval).
-    row.approved_target_branch = (
-        (setting.target_branch if setting.target_branch else row.target_branch) or "")
+    # stored with the contribution.
+    row.approved_target_branch = row.target_branch or ""
     db.flush()
     return contribution_view(db, row)
 
@@ -1949,6 +1988,7 @@ def record_contribution_preview(
     size: int,
     title: str,
     description: str,
+    target_repo: str | None = None,
     target_branch: str | None = None,
     dependencies: list[dict] | None = None,
     file_versions: dict[str, str] | None = None,
@@ -1956,10 +1996,11 @@ def record_contribution_preview(
 ) -> dict:
     """Store the branch and preview the watcher built, and its exact file versions.
 
-    The preview records the target branch the watcher really built from (a blank setting
-    resolves to the target's default branch), so the page can show it and Send can
-    approve it. The contribution can read its versions immediately. Re-reporting replaces
-    the preview's versions until the target PR opens.
+    The preview records the target repository and branch the watcher really built from (a
+    blank setting resolves to the target's default branch), so the page can show them and
+    Send can approve them from the preview rather than the setting. The contribution can
+    read its versions immediately. Re-reporting replaces the preview's versions until the
+    target PR opens.
     """
     row = _contribution_for_report(db, project_id, contribution_id, repo)
     if row.status == "opened":
@@ -1968,6 +2009,10 @@ def record_contribution_preview(
     if not branch_name or any(ch.isspace() for ch in branch_name):
         raise Validation("branch must be one branch name")
     setting = row_for(db, project_id, row.repo)
+    preview_repo = (
+        _key(target_repo, field="target repository")
+        if target_repo and str(target_repo).strip() else ""
+    )
     preview_branch = str(target_branch or "").strip()
     if not preview_branch and setting is not None:
         preview_branch = str(setting.target_branch or "").strip()
@@ -2005,6 +2050,8 @@ def record_contribution_preview(
     row.branch = branch_name
     row.commit = prepared_commit
     row.target_commit = target
+    if preview_repo:
+        row.target_repo = preview_repo
     if preview_branch:
         row.target_branch = preview_branch
     row.title = plain_title

@@ -5959,6 +5959,8 @@ export interface ContributionPreview {
   /** The prepared branch's own commit id; Send approves this exact commit. */
   commit: string;
   target_commit: string;
+  /** The target repository the watcher really built against. */
+  target_repo?: string;
   /** The target branch the watcher really built from (a blank setting resolves here). */
   target_branch: string;
   /** Opaque id of this exact preview (commit, target, title, description, files); Send sends it. */
@@ -5994,6 +5996,8 @@ export interface ContributionRequest {
   approval?: ContributionApproval | null;
   /** True when the stored Send is for this exact preview and target. */
   approved?: boolean;
+  /** Plain words when the setting's target changed after this preview was made. */
+  target_problem?: string;
   pr_number?: number | null;
   pr_url?: string | null;
   opened_at?: string | null;

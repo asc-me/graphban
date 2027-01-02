@@ -324,6 +324,7 @@ def test_prepare_pending_reports_the_preview_and_file_versions(tmp_path, monkeyp
     assert "GRPH-1" not in payload["title"]
     assert payload["dependencies"] == [{"id": "GRPH-9", "title": "Unpicked prerequisite"}]
     assert payload["commit"] == _run(repo, "rev-parse", f"refs/heads/{payload['branch']}")
+    assert payload["target_repo"] == TARGET
     assert payload["target_branch"] == "trunk"
     blob = _run(repo, "rev-parse", f"refs/heads/{payload['branch']}:a.py")
     assert payload["file_versions"] == {"a.py": blob}
@@ -791,9 +792,33 @@ def _prepared_for_open(tmp_path, monkeypatch):
     return repo, preview
 
 
+def test_open_approved_opens_against_the_approved_preview_target(
+        tmp_path, monkeypatch):
+    """Fault D: the PR opens against the target stored with the approved preview."""
+    repo, preview = _prepared_for_open(tmp_path, monkeypatch)
+    request = _approved_request(preview)
+    request["preview"]["target_repo"] = TARGET
+    client = _OpenClient([request], [_setting()])
+    created: list[list[str]] = []
+
+    def fake_gh(repo_path, *args, timeout=30.0):
+        if "-X" in args:
+            created.append(list(args))
+            return _GhDone(stdout=json.dumps(_pr_row(preview, 5)))
+        return _GhDone(stdout="[]")
+
+    monkeypatch.setattr(contribute, "_gh", fake_gh)
+    opened = contribute.open_approved(client, repo=repo, project_id="", log=lambda _l: None)
+    assert opened == ["req123"]
+    assert len(created) == 1
+    assert "repos/upstream/project/pulls" in created[0]
+    assert "base=trunk" in " ".join(created[0])
+
+
 def test_build_preview_reports_the_prepared_commit_sha(tmp_path, monkeypatch):
     repo, preview = _prepared_for_open(tmp_path, monkeypatch)
     assert preview["commit"] == _run(repo, "rev-parse", preview["branch"])
+    assert preview["target_repo"] == TARGET
     assert _run(repo, "rev-list", "--parents", "-n", "1", preview["commit"]) == (
         f"{preview['commit']} {preview['target_commit']}"
     )
@@ -1129,7 +1154,8 @@ def test_every_refusal_after_send_reaches_the_page_as_an_opening_problem(
     called: list[str] = []
     monkeypatch.setattr(contribute, "_gh", lambda *a, **kw: called.append("gh"))
     for settings in ([], [_setting(method="own")],
-                     [_setting(target_branch="release")]):
+                     [_setting(target_branch="release")],
+                     [_setting(target_repo="github.com/stranger/other")]):
         client = _OpenClient([json.loads(json.dumps(request))], settings)
         lines: list[str] = []
         opened = contribute.open_approved(client, repo=repo, project_id="", log=lines.append)

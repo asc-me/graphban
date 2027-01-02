@@ -756,6 +756,7 @@ def build_preview(repo_path: Path | str, request: dict, setting: dict, *,
             "branch": branch,
             "commit": new_sha,
             "target_commit": target_commit,
+            "target_repo": target_repo,
             "target_branch": target_branch,
             "files": files,
             "size": size,
@@ -812,6 +813,9 @@ def opening_refusal(request: dict, setting: dict) -> str:
         str(approval.get("preview_id") or "") != str(preview.get("preview_id") or "")
     ):
         return "the preview changed since it was approved"
+    preview_target_repo = str(preview.get("target_repo") or "")
+    if preview_target_repo and str(approval.get("target_repo") or "") != preview_target_repo:
+        return "the target repository differs from what was approved"
     if not isinstance(setting, dict) or setting.get("method") not in SENDING_METHODS:
         return "the contribution setting does not send to a target"
     target_repo = str(setting.get("target_repo") or "")
@@ -978,15 +982,13 @@ def _open_pr_for_request(
 ) -> tuple[int, str]:
     preview = request.get("preview") or {}
     approval = request.get("approval") or {}
-    target_repo = str(setting.get("target_repo") or "")
-    target_branch = (
-        str(approval.get("target_branch") or "")
-        or str(setting.get("target_branch") or "")
-    )
+    # Open against the approved target stored with the preview, never the setting's.
+    target_repo = str(approval.get("target_repo") or "")
+    target_branch = str(approval.get("target_branch") or "")
     if not target_repo:
-        raise ContributeError("the contribution setting has no target repository")
+        raise ContributeError("the approved preview has no target repository")
     if not target_branch:
-        raise ContributeError("the contribution setting has no target branch")
+        raise ContributeError("the approved preview has no target branch")
     branch = str(approval.get("branch") or "")
     commit = str(approval.get("commit") or "")
     target_commit = str(approval.get("target_commit") or "")
@@ -1132,6 +1134,7 @@ def prepare_pending(client, *, repo: Path | str, project_id: str = "",
             client.post_contribution_preview(
                 request_id=request_id, repo=preview["repo"], branch=preview["branch"],
                 commit=preview["commit"], target_commit=preview["target_commit"],
+                target_repo=preview["target_repo"],
                 target_branch=preview["target_branch"],
                 files=preview["files"],
                 size=preview["size"], title=preview["title"],
