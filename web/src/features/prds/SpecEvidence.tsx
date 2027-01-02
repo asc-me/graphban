@@ -151,7 +151,7 @@ function keyNames(rules: SpecRuleCheck[], level: "enforce" | "observe"): string 
     : `${head}. Breaking it is recorded, but nothing is refused.`;
 }
 
-const SECURITY_ENFORCED = "Security review: an open critical or high finding or a missing required review holds approval. A rule that differs holds a sign-off.";
+const SECURITY_ENFORCED = "Security review: an open critical or high finding, or a required review that is missing or not independent, holds approval. A rule that differs holds a sign-off.";
 
 function enforceKey(rules: SpecRuleCheck[], secEnforced: boolean): string {
   const named = keyNames(rules, "enforce");

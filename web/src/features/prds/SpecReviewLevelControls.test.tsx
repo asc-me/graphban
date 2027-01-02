@@ -65,7 +65,7 @@ describe("review level controls", () => {
     const says = (await screen.findByTestId("level-says")).textContent ?? "";
     expect(says).toMatch(/off.*nothing is held/i);
     expect(says).toMatch(/advise.*Nothing is held/);
-    expect(says).toMatch(/enforce.*holds approval/);
+    expect(says).toMatch(/enforce.*missing or not independent, holds approval/);
     expect(says).toMatch(/holds a sign-off/);
     expect(says).not.toMatch(/holds approval and sign-off/);
     await waitFor(() => expect(m.specEnforceHolds).toHaveBeenCalled());

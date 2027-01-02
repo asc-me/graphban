@@ -626,7 +626,7 @@ describe("Evidence tab at each security review level", () => {
     expect(tag.textContent).toBe("Enforced");
     expect(screen.getByTestId("key-enforce").textContent).toMatch(/Security review/);
     expect(screen.getByTestId("key-enforce").textContent).not.toMatch(/No rules/);
-    expect(screen.getByTestId("key-enforce").textContent).toMatch(/holds approval/);
+    expect(screen.getByTestId("key-enforce").textContent).toMatch(/missing or not independent, holds approval/);
     expect(screen.getByTestId("key-enforce").textContent).toMatch(/holds a sign-off/);
   });
 

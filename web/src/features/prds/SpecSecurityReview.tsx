@@ -105,7 +105,7 @@ const LEVELS = ["off", "advise", "enforce"] as const;
 const LEVEL_SAYS: Record<(typeof LEVELS)[number], string> = {
   off: "Nothing is asked for and nothing is held.",
   advise: "Findings are shown. Nothing is held.",
-  enforce: "An open critical or high finding or a missing required review holds approval. A rule that differs holds a sign-off.",
+  enforce: "An open critical or high finding, or a required review that is missing or not independent, holds approval. A rule that differs holds a sign-off.",
 };
 
 const ENFORCE_HOLD_SHOWN = 8;

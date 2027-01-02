@@ -293,6 +293,30 @@ def test_missing_review_is_one_blocking_row_with_the_agent_action(db, pid, monke
     assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
 
 
+def test_not_independent_review_is_the_same_one_blocking_row(db, pid, monkeypatch):  # noqa: F811
+    """GRPH-3796's hold folds into the row a missing review uses: one Blocking row, no
+    separate approval_held row, and the row says why."""
+    _idea(db, pid, SPEC)
+    _accept(db, pid)
+    _required(db, pid)
+    _row(db, pid, independent=False)
+    e = _evidence(db, pid, monkeypatch)
+    assert e["holds"]["approval"] == [reviews.NOT_INDEPENDENT_HOLD]
+    assert e["holds"]["approval"] == reviews.approval_holds(db, project_id=pid, slug="auth-flow")
+    keys = [t["key"] for t in e["todo"]]
+    assert keys.count("security_review") == 1 and "approval_held" not in keys
+    row = e["todo"][0]
+    assert row["key"] == "security_review" and row["blocking"] is True
+    assert row["who"] == "agent" and row["why"] == reviews.NOT_INDEPENDENT_HOLD
+    assert e["blocking"] is True and e["security_review"]["not_independent"] is True
+    # At advise the row stays, says the review is not independent, and blocks nothing.
+    _level(db, pid, "advise")
+    e = _evidence(db, pid, monkeypatch)
+    row = next(t for t in e["todo"] if t["key"] == "security_review")
+    assert not row.get("blocking") and "not independent" in row["why"]
+    assert e["blocking"] is False and e["holds"]["approval"] == []
+
+
 def test_evidence_differing_rules_empty_once_the_risk_is_accepted(db, pid, monkeypatch):  # noqa: F811
     _idea(db, pid, SPEC)
     _accept(db, pid)

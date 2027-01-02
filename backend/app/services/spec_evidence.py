@@ -1058,21 +1058,21 @@ def design_evidence(db: Session, project_id: str, slug: str, *,
     level = reviews.review_level(db, project_id)
     a_holds = reviews.approval_holds(db, project_id=project_id, slug=slug)
     s_holds = reviews.signoff_holds(db, project_id=project_id, commit=head) if head else []
-    # A missing required review is one Blocking row: the hold, with the agent's action
-    # and button, not a hold row plus a later "Get the security review done" (GRPH-3795).
-    missing = reviews.MISSING_REVIEW_HOLD in a_holds
-    finding_holds = [h for h in a_holds if h != reviews.MISSING_REVIEW_HOLD]
+    # A required review that does not count (missing, or not independent) is one Blocking
+    # row: the hold, with the agent's action and button, not a hold row plus a later
+    # "Get the security review done" (GRPH-3795, GRPH-3796).
+    review_hold = next((h for h in a_holds if h in reviews.REVIEW_HOLDS), None)
+    finding_holds = [h for h in a_holds if h not in reviews.REVIEW_HOLDS]
     review_row = None
     rest = []
     for t in todo:
-        if missing and t["key"] == "security_review":
-            review_row = {**t, "blocking": True, "who": "agent",
-                          "why": reviews.MISSING_REVIEW_HOLD}
+        if review_hold and t["key"] == "security_review":
+            review_row = {**t, "blocking": True, "who": "agent", "why": review_hold}
         else:
             rest.append(t)
-    if missing and review_row is None:
+    if review_hold and review_row is None:
         review_row = {"key": "security_review", "action": "Get the security review done",
-                      "why": reviews.MISSING_REVIEW_HOLD, "who": "agent", "blocking": True}
+                      "why": review_hold, "who": "agent", "blocking": True}
     todo = ([_hold("approval_held", "Approving this spec is held", h) for h in finding_holds]
             + ([review_row] if review_row else [])
             + [_hold("signoff_held", "Signing off work is held", h) for h in s_holds]
