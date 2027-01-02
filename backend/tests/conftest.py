@@ -291,6 +291,7 @@ KIND_GATE_FILES = frozenset({
     "test_delegation.py",               # the S attempt cap's wait
     "test_dropped_scope_promotion.py",  # prds.promote_dropped
     "test_evals.py",                    # eval fixtures
+    "test_negotiation_questions.py",    # negotiation_questions.ask's clause question
     "test_gitops.py",                   # gitops.file_migration_plan
     "test_item_kind.py",
     "test_line_intake.py",              # a bug request accepted onto the line
