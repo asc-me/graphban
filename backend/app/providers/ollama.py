@@ -198,7 +198,7 @@ class OllamaChat:
                   # predate the field ignore it.
                   "think": False,
                   **({"options": {"temperature": temperature}} if temperature is not None else {})},
-            timeout=deadline,
+            timeout=deadline, auth=deadline.on_connection(),
         ) as r:
             r.raise_for_status()
             for line in deadline_lines(r, deadline, where=f"ollama ({self.base_url})",

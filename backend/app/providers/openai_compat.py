@@ -96,7 +96,7 @@ class OpenAICompatChat:
                   "stream": True, "stream_options": {"include_usage": True},
                   **({"temperature": temperature} if temperature is not None else {}),
                   **self.extra_body},
-            timeout=deadline,
+            timeout=deadline, auth=deadline.on_connection(),
         ) as r:
             r.raise_for_status()
             for line in deadline_lines(r, deadline, where=self.base_url or "openai-compat",
@@ -138,8 +138,9 @@ class OpenAICompatChat:
         body: dict = {"model": self.model, "messages": messages, **self.extra_body}
         if tools:
             body["tools"] = self._tool_defs(tools)
+        deadline = _deadline()
         r = httpx.post(f"{self.base_url}/chat/completions", headers=self._headers(),
-                       json=body, timeout=_timeout())
+                       json=body, timeout=deadline, auth=deadline.on_connection())
         r.raise_for_status()
         return r.json()
 
@@ -192,7 +193,7 @@ class OpenAICompatToolSession:
         with httpx.stream("POST", f"{self._chat.base_url}/chat/completions",
                           headers=self._chat._headers(),
                           json=self._chat._stream_body(self.messages, tools),
-                          timeout=deadline) as r:
+                          timeout=deadline, auth=deadline.on_connection()) as r:
             r.raise_for_status()
             for line in deadline_lines(r, deadline,
                                        where=self._chat.base_url or "openai-compat",

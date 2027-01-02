@@ -730,3 +730,209 @@ def test_a_real_connection_that_goes_quiet_is_cut_at_the_limit(monkeypatch, quie
     assert f"exceeded the {limit}s total deadline" in str(exc.value)
     assert limit - 0.1 <= took < limit + 0.6, (
         f"took {took:.2f}s: a read after the line that waits the whole limit ends at 3s")
+
+
+# ---- a response that arrives a byte at a time (GRPH-3791, fourth defect) --------------------
+#
+# The limit was bound to the socket only once the response headers had arrived. httpcore reads
+# headers in a loop and gives every read the whole limit, so a provider that answered with its
+# status line and then one header byte at a time was never cut: 630s at a limit of 180. The
+# deadline is bound when the connection is opened now, so it covers the request, the headers,
+# an error body and the stream alike.
+
+
+@pytest.fixture()
+def trickling_server():
+    """An HTTP server on localhost that answers every connection the same way:
+    `serve(pieces, gap)` sends each of `pieces` as its own packet, `gap` seconds apart."""
+    import socket
+    import threading
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(8)
+    done = threading.Event()
+    plan: dict = {}
+
+    def answer(conn):
+        with conn:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.recv(1 << 20)
+            try:
+                for piece in plan["pieces"]:
+                    conn.sendall(piece)
+                    if done.wait(plan["gap"]):
+                        return
+                done.wait(30)
+            except OSError:
+                pass  # the client gave up, which is the point
+
+    def accept():
+        while not done.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                return
+            threading.Thread(target=answer, args=(conn,), daemon=True).start()
+
+    def serve(pieces: list[bytes], gap: float) -> str:
+        plan.update(pieces=pieces, gap=gap)
+        threading.Thread(target=accept, daemon=True).start()
+        return f"http://127.0.0.1:{listener.getsockname()[1]}"
+
+    yield serve
+    done.set()
+    listener.close()
+
+
+def _header_a_byte_at_a_time(extra: int = 6) -> list[bytes]:
+    """A status line, a header that is not finished, `extra` single bytes, then the rest."""
+    return ([b"HTTP/1.1 200 OK\r\nX-Note: "] + [b"x"] * extra
+            + [b"\r\nContent-Length: 0\r\n\r\n"])
+
+
+def test_headers_a_byte_at_a_time_still_answer_before_the_proxy_gives_up(
+        client, auth, db, monkeypatch, clock, trickling_server):
+    """The reviewer's case, whole: a real connection, a driven clock. Every read of the socket
+    that returns bytes costs 90s. Unbound, the eight reads of this response cost 720s an
+    attempt. Bound, the third read of each attempt finds nothing left."""
+    from httpcore._backends.sync import SyncStream
+
+    from app import providers
+    from app.config import settings
+    from app.services import failover
+    from app.services.platform import Resolved
+
+    limit = 180.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    real_read = SyncStream.read
+    reads = {"n": 0}
+
+    def read(self, max_bytes, timeout=None):
+        data = real_read(self, max_bytes, timeout)
+        if data:
+            reads["n"] += 1
+            clock["t"] += 90.0
+        return data
+
+    monkeypatch.setattr(SyncStream, "read", read)
+    base = trickling_server(_header_a_byte_at_a_time(), gap=0.05)
+    chat = providers.build_chat("openai", base_url=base, api_key="k", model="slow-model",
+                                project_id="core")
+    monkeypatch.setattr(prd_svc.platform_svc, "resolve_role",
+                        lambda *_a, **_k: Resolved("openai", chat, model="slow-model"))
+    key = client.post("/api/api-keys", json={"name": "header-trickle"},
+                      headers=auth).json()["plaintext"]
+    prd = prd_svc.create_prd(db, title="Spec", project_id="core",
+                             body="# Spec\n\n## 1. Overview\n\nSomething.\n")
+
+    started = clock["t"]
+    response = client.post(
+        "/api/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+              "params": {"name": "grill_prd", "arguments": {"prd_id": prd.id}}},
+        headers={"X-API-Key": key},
+    )
+    waited = clock["t"] - started
+
+    assert waited < _proxy_wait_seconds(limit), (
+        f"the API answered after {waited}s and the proxy waits {_proxy_wait_seconds(limit)}s")
+    assert waited <= failover.budget_seconds(prd_svc.CHAT_ATTEMPTS, limit)
+    assert response.status_code == 200, response.text
+    result = response.json()["result"]
+    assert result.get("isError") is True, result
+    err = result["structuredContent"]["error"]
+    assert err["code"] == "model_timeout", err
+    assert reads["n"] == 4, "two reads an attempt fit in 180s; the third is refused"
+    assert waited == prd_svc.CHAT_ATTEMPTS * limit
+
+
+def _chat_at(name: str, base: str):
+    from app.providers import ollama, openai_compat
+
+    if name == "ollama":
+        return ollama.chat(base_url=base, model="m", auth_key="")
+    return openai_compat.OpenAICompatChat(base, "k", "m")
+
+
+@pytest.mark.parametrize("name", ["openai-compat", "ollama"])
+@pytest.mark.parametrize("phase", ["headers", "error body"])
+def test_a_real_response_a_byte_at_a_time_is_cut_at_the_limit(
+        monkeypatch, trickling_server, name, phase):
+    """Real time, no driven clock. Limit 1s; the response needs 4s to arrive. The headers
+    case is a 200 whose headers trickle. The error-body case is a 500 whose body trickles,
+    which the Ollama adapter reads to say what the provider answered."""
+    import time
+
+    import httpx
+
+    from app.config import settings
+
+    limit = 1.0
+    monkeypatch.setattr(settings, "llm_timeout_seconds", limit)
+    if phase == "headers":
+        pieces = _header_a_byte_at_a_time(extra=20)
+    else:
+        pieces = ([b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 20\r\n\r\n"]
+                  + [b"x"] * 20)
+    chat = _chat_at(name, trickling_server(pieces, gap=0.2))
+
+    started = time.monotonic()
+    with pytest.raises((httpx.HTTPError, errors.Unavailable)) as exc:
+        chat.chat(system="s", context="c", question="q")
+    took = time.monotonic() - started
+
+    assert took < limit + 0.7, f"took {took:.2f}s; the whole response takes 4s to arrive"
+    if phase == "headers":
+        assert "timed out" in str(exc.value).lower() or isinstance(exc.value, httpx.ReadTimeout)
+
+
+def test_a_request_the_provider_will_not_read_is_cut_at_the_limit(clock):
+    """The write side. httpcore hands one timeout to every `send` of a buffer, so a provider
+    that takes the request a little at a time had no limit either. The body goes out in
+    pieces, and the clock is read before each."""
+    import httpx
+
+    from app.providers import base
+
+    wrote: list[int] = []
+
+    class Slow:
+        def read(self, max_bytes, timeout=None):
+            return b""
+
+        def write(self, buffer, timeout=None):
+            assert timeout is not None and timeout <= deadline.left() + 1e-9
+            wrote.append(len(buffer))
+            clock["t"] += 50.0
+
+    deadline = base.StreamDeadline(180.0, clock=lambda: clock["t"])
+    stream = Slow()
+    deadline._trace("connection.connect_tcp.complete", {"return_value": stream})
+
+    with pytest.raises(httpx.WriteTimeout):
+        stream.write(b"x" * (10 * base._WRITE_PIECE), timeout=180.0)
+
+    assert wrote == [base._WRITE_PIECE] * 4, "four pieces fit in 180s at 50s each"
+    with pytest.raises(httpx.ReadTimeout):
+        stream.read(1024, timeout=180.0)
+
+
+def test_a_url_with_a_password_in_it_still_authenticates():
+    """Carrying the deadline uses httpx's `auth=`, which turns off what httpx does with
+    none: basic auth from the URL. An Ollama behind a reverse proxy relies on that."""
+    import base64
+
+    import httpx
+
+    from app.providers import base
+
+    deadline = base.StreamDeadline(5.0)
+    request = httpx.Request("POST", "http://user:secret@ollama.example:11434/api/chat")
+    sent = next(deadline.on_connection().auth_flow(request))
+
+    assert sent.headers["Authorization"] == "Basic " + base64.b64encode(b"user:secret").decode()
+    assert sent.extensions["trace"] == deadline._trace
+    plain = next(deadline.on_connection().auth_flow(
+        httpx.Request("POST", "http://ollama.example:11434/api/chat")))
+    assert "Authorization" not in plain.headers
